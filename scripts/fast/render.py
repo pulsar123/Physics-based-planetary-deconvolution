@@ -1,0 +1,151 @@
+"""render: final images from the statistics of solve.py.  The only user input is the noise budget (sd of the noise on the target, % of its peak brightness); several budgets can be given at once.
+  1. colours      red, green and blue are solved together (image.py) on a grid F times finer than the camera's pixels, after red and blue have been moved onto green (atmospheric refraction)
+  2. smoothing    two rules fill in what the frames cannot decide: no negative light, and neighbouring SLOPES are similar except at edges (image.solve2; a rule on the brightness itself, BETA=0, turns the soft
+                  darkening towards a limb into steps).  The scale beta on which slopes may change is measured: at the allowed noise, the image made from one half of the frames must predict the other half best
+                  A step smaller than twice the allowed noise (per camera pixel) never counts as an edge, only as a gentle change: noise cannot draw contours
+  2b. blur error  where the blur was calibrated on a small planet it is known to a few percent only, the same error in all frames: it counts like noise (temper), so that the picture does not bend
+                  its outline to follow a wrong blur
+  3. noise        the rule is never stronger than what predicts the unseen half of the frames best (RULE=1; stronger looks plastered).  What is left above the budget is removed by frequency (FILT=1): every scale is
+                  kept according to signal and noise of the frames, 1/(1 + (mu noise/signal)^SOFT), mu from the budget; or by a wider beam where that keeps more.  Detail the frames do not support fades out
+  4. calibrated blur   (small planets) the beam is not finer than the edge width which the error of the blur leaves open, and red and blue are brought onto the outline of green
+  noise = sd((even - odd)/2) of the two independent halves of the frames, on the target's interior, for every colour
+usage: render.py label budget[,budget...] [name]     env F=2, FILT=1 (noise removed by frequency, signal/(signal + mu noise); 0: by a wider beam), FMIN=1.0 (px), RULE=1 (see 3), TGT=auto (or a fixed beam, e.g. G3w: Gaussian 3 px fwhm x band taper), BETA=auto (camera px; 0: rule on the brightness itself), EPS=auto (brightness per px), ITO=4000, CAPS
+writes out/s15/{name}_n{budget}_{G,R,B}.fits (planes all, even, odd; camera pixels), _rgb.{fits,png,tif} (camera pixels), _fine.{fits,png,tif} (F times finer),
+       _view.png (enlarged, linear brightness, to look at), _natural.png (the same with the settings' white reference).  All pictures are linear in brightness unless GAMMA is set (display only; default 1)
+white balance: _rgb, _fine, _view: red and blue scaled so that the target is grey on average;  _natural: red and blue divided by the colour of a white source in this camera ("white": [R/G, B/G] in the settings,
+       e.g. measured on moonlight), nothing assumed about the target"""
+import sys, os, time, json, math, numpy as np, torch, cv2
+sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
+from scipy import ndimage as ndi
+from astropy.io import fits
+import fmfbd as fm, zero, coarse, image, psfmodel as pm, provenance as prov; from fmfbd import dev
+E = os.environ; t0 = time.time(); label = sys.argv[1]; BUD = [float(v) for v in sys.argv[2].split(',')]; name = sys.argv[3] if len(sys.argv) > 3 else label; prov.guard({f'data/fast_{label}.npz': 'statistics of all frames (solve.py)'}); Z = np.load(f'data/fast_{label}.npz'); before = json.loads(str(Z['inputs'])) if 'inputs' in Z.files else None
+H, W = [int(v) for v in Z['crop'][2:]]; py_, px_ = [int(v) for v in Z['pad']]; g = fm.Grid(H, W) if Z['x'].shape[1:] == (fm.Grid(H, W).Hf, fm.Grid(H, W).Wf) else fm.Grid(H, W, *Z['x'].shape[1:]); assert (g.py, g.px) == (py_, px_); g.open = min(py_, px_) >= 30; TGT = E.get('TGT', 'auto'); F = int(E.get('F', 2)); ITO = int(E.get('ITO', 4000)); nk = len(Z['tags']); use = [int(v) for v in E['CAPS'].split(',')] if E.get('CAPS') else range(nk); FMIN = float(E.get('FMIN', 1.0)); os.makedirs('out/s15', exist_ok=True); pix = float(Z['pix']) if 'pix' in Z.files else 0.1054
+WHITE = [float(v) for v in E['WHITE'].split(',')] if E.get('WHITE') else [float(v) for v in Z['white']] if 'white' in Z.files else None; f64, c128 = torch.float64, torch.complex128; say = lambda *a: print(*a, f'  [{time.time() - t0:.0f}s]', flush=True); freq = lambda f: (torch.fft.fftfreq(g.Hf*f, device=dev, dtype=f64)[:, None]*f, torch.fft.rfftfreq(g.Wf*f, device=dev, dtype=f64)[None]*f); KY, KX = freq(1); ky, kx = freq(F); k2 = ky**2 + kx**2
+CH = [c for c, p in ((1, ''), (0, '0'), (2, '2')) if f'A{p}_0_0' in Z.files and str(c) in E.get('COL', '012')]; NAME = {0: 'R', 1: 'G', 2: 'B'}; P = {0: '0', 1: '', 2: '2'}; q = lambda n, h: g.fromq(torch.as_tensor(sum(Z[f'{n}_{h}_{k}'] for k in use), device=dev)); A, B, s2 = [], [], []
+for c in CH: a = [q('A' + P[c], h).to(c128) for h in (0, 1)]; b = [q('B' + P[c], h).double() for h in (0, 1)]; A.append(torch.stack([a[0] + a[1], *a])); B.append(torch.stack([b[0] + b[1], *b])); s2.append(float(Z['sig2' if c == 1 else f'sig2_{c}']))
+A, B = torch.stack(A, 1), torch.stack(B, 1)        # (all even odd, colour, frequencies)
+gauss = lambda f, kk: torch.exp(-2*math.pi**2*(f/2.3548)**2*kk); crop = lambda a, f: a[..., g.py*f:(g.py + H)*f, g.px*f:(g.px + W)*f]; blur = lambda a, T, f: torch.fft.irfft2(torch.fft.rfft2(a.double())*T, s=(g.Hf*f, g.Wf*f))
+# --- colours onto green: sub-pixel offset, brightness ratio
+def fshift(a, dy, dx): return np.fft.irfft2(np.fft.rfft2(a)*np.exp(-2j*np.pi*(np.fft.fftfreq(a.shape[0])[:, None]*dy + np.fft.rfftfreq(a.shape[1])[None]*dx)), s=a.shape)
+def onto(a, ref, its=25):        # least squares for shift, gain and offset on the target
+    d = np.array(ndi.center_of_mass(np.where(ref > .2*np.percentile(ref, 99.5), ref, 0))) - np.array(ndi.center_of_mass(np.where(a > .2*np.percentile(a, 99.5), a, 0))); d = d*(not g.open); m = ndi.binary_dilation(ndi.gaussian_filter(ref, 2) > .05*np.percentile(ref, 99.5), iterations=6)
+    if g.open: e_ = min(16, H//8, W//8); m[:e_] = m[-e_:] = False; m[:, :e_] = m[:, -e_:] = False          # the target is cut off at the border: shifted there, the picture shows its opposite side, which had stopped the alignment 1 px short on the Moon
+    for _ in range(its):
+        s_ = fshift(a, *d); gy, gx = (np.roll(s_, 1, 0) - np.roll(s_, -1, 0))/2, (np.roll(s_, 1, 1) - np.roll(s_, -1, 1))/2; M = np.stack([s_[m], np.ones(m.sum()), gy[m], gx[m]], 1); q_ = np.linalg.lstsq(M, ref[m], rcond=None)[0]; st = q_[2:]/q_[0]; d = d + np.clip(st, -1, 1)
+        if np.abs(st).max() < 1e-4: break
+    return d, 1/max(q_[0], 1e-6)
+zero.LEVEL = dict(zip((1, 0, 2), Z['dark'].tolist())) if 'dark' in Z.files else {}; zero.install()          # brightness of "no light" (scattered light over the Moon)
+def one(c): zero.now = [c]; return image
+X0 = torch.stack([one(CH[i]).solve(A[:1, i:i + 1], B[:1, i:i + 1], [s2[i]], [0.1], iters=1500)[0, 0] for i in range(len(CH))]); lo_ = crop(blur(X0, gauss(3.0, KY**2 + KX**2), 1), 1).cpu().numpy(); off = {1: (0.0, 0.0)}; scale = [1.0]; zero.now = [1]
+for i, c in list(enumerate(CH))[1:]: d, s_ = onto(lo_[i], lo_[0]); off[c] = d; scale.append(s_); A[:, i] = A[:, i]*torch.exp(-2j*math.pi*(KY*d[0] + KX*d[1])); X0[i] = torch.fft.irfft2(torch.fft.rfft2(X0[i].double())*torch.exp(-2j*math.pi*(KY*d[0] + KX*d[1])), s=(g.Hf, g.Wf)).float()
+if len(CH) > 1: say('onto green (dy dx px, brightness relative to green): ' + '  '.join(f'{NAME[c]} {off[c][0]:+.2f} {off[c][1]:+.2f}, {scale[i]:.3f}' for i, c in enumerate(CH) if c != 1))
+DIA, OBS, LAM = [float(Z[k]) if k in Z.files else v for k, v in (('D', 0.2), ('eps', 0.465), ('lam', 535e-9))]          # telescope and green wavelength of this solution (older files: this telescope)
+MERR = float(E['MERR']) if E.get('MERR') else float(Z['blurerr']) if 'blurerr' in Z.files else 0.0          # error of a blur that was calibrated on a small planet (outline.py measures it); 0: the frames themselves determined the blur
+def temper(err, dk=0.012):
+    """the blur is not known exactly, and its error is the same in all frames: more frames do not reduce it.  The contrast that a scale has left is K = exp(-D); D is known to the relative error err, so
+    the transfer is wrong by err*D: nothing at the coarsest scales (no light is lost), more where the blur takes more.  Every spatial frequency of the picture A/B then has the variance
+    noise + (err D)^2 S  with S = mean power of the picture at that scale, and the frames count with the weight  noise/(noise + (err D)^2 S)"""
+    kr = torch.sqrt(KY**2 + KX**2); kb = torch.linspace(0, .3, 140, device=dev, dtype=f64); W = torch.exp(-0.5*((kr[None] - kb[:, None, None])/dk)**2); i = (kr/.3*139).clamp(0, 138.999); j = i.long(); f = i - j; out = []
+    for c in range(len(CH)): b = B[0, c].double(); vn = 2*s2[c]*g.Hf*g.Wf/b.clamp(min=1e-12); w = W*(b > 1e-6*b.max()); p = ((A[0, c].abs()**2/b.clamp(min=1e-12)**2 - vn)[None]*w).sum((1, 2))/w.sum((1, 2)).clamp(min=1e-12); l = p.clamp(min=1e-6*float(p.max())).log(); P_ = torch.exp(l[j]*(1 - f) + l[j + 1]*f); D = 0.5*torch.log(b.max()/b.clamp(min=1e-8*b.max())); out.append(vn/(vn + (err*D)**2*P_))
+    return torch.stack(out)
+if MERR > 0: TM = temper(MERR); say(f'blur exponent known to {100*MERR:g} %: weight of the frames in green at 0.01 0.02 0.04 0.06 0.08 0.10 0.13 cycles/px ' + ' '.join(f'{float(TM[0][(torch.sqrt(KY**2 + KX**2) - q).abs() < .004].median()):.2g}' for q in (.01, .02, .04, .06, .08, .10, .13))); A, B = A*TM[None], B*TM[None]
+OPEN = 0.0                       # width (px fwhm) of an edge that the error of a calibrated blur leaves open: Gaussian whose exponent equals err*D, where the frames still count half
+if MERR > 0: kr_ = torch.sqrt(KY**2 + KX**2); D_ = 0.5*torch.log((B[0, 0]/TM[0]).max()/(B[0, 0]/TM[0]).clamp(min=1e-30)); m_ = (TM[0] < .75) & (TM[0] > .25) & (kr_ > .01); OPEN = float((MERR*D_/(2*math.pi**2*kr_**2))[m_].median().sqrt())*2.3548 if m_.any() else 0.0; FMIN = max(FMIN, math.hypot(FMIN, OPEN)); say(f'an edge is known to {OPEN:.1f} px fwhm: finest beam {FMIN:.2f} px')
+wk = torch.full((g.Wf//2 + 1,), 2.0, device=dev, dtype=f64); wk[0] = wk[-1] = 1
+def misfit(x, i, c=0): X = torch.fft.rfft2(x.double()); return float(((0.5*B[i, c]*X.abs()**2 - (X.conj()*A[i, c]).real)*wk).sum()/(g.Hf*g.Wf)/(2*s2[c]))       # -log likelihood of half i (up to a constant)
+MSK = {}
+HPF = float(E.get('HPF', 14.0))   # px fwhm: noise = grain, differences of the halves on scales finer than this.  Coarser differences (brightness of large areas, a slightly different geometry) are errors, not grain: no beam takes them out
+hp = lambda f: 1 - gauss(HPF, (KY**2 + KX**2) if f == 1 else k2)
+def mask(r, f):                   # interior of the target; a target that fills the window (Moon) has no outline: everything but the steepest quarter, where a shift of .1 px would count as noise
+    if f not in MSK and g.open:
+        a = ndi.gaussian_filter(r.cpu().numpy(), 2.0*f); q_ = ndi.maximum_filter(np.hypot(*np.gradient(a)), 5*f); e_ = 8*f; m = q_ < np.quantile(q_, .75); m[:e_] = m[-e_:] = False; m[:, :e_] = m[:, -e_:] = False; MSK[f] = torch.as_tensor(m, device=dev)
+    if f not in MSK:
+        a = r.cpu().numpy(); m0 = ndi.gaussian_filter(a, 3*f) > 0.2*np.percentile(a, 99.9)
+        for it in (6, 4, 3, 2, 1):
+            m = ndi.binary_erosion(m0, iterations=it*f)
+            if m.sum() > 80*f*f: break
+        MSK[f] = torch.as_tensor(m, device=dev)
+    return MSK[f]
+def noise(Y, T): R = crop(blur(Y, T, F), F); m = mask(R[0, 0], F); D_ = crop(blur(Y[1] - Y[2], T*hp(F), F), F)/2; noise.all = 100*float(((R[1, 0] - R[2, 0])/2)[m].std()/torch.quantile(R[0, 0].reshape(-1)[::3*F*F], 0.999)); return [100*float(D_[c][m].std()/torch.quantile(R[0, c].reshape(-1)[::3*F*F], 0.999)) for c in range(len(CH))]
+TB = gauss(FMIN, KY**2 + KX**2) if TGT == 'auto' else torch.as_tensor(pm.target_otf(TGT, torch.sqrt(KY**2 + KX**2).cpu().numpy(), 1, (torch.sinc(KY)*torch.sinc(KX)).cpu().numpy(), eps=OBS), device=dev); lod = LAM/DIA/math.radians(pix/3600)
+POS = bool(int(E['POS'])) if 'POS' in E else not g.open          # brightness below 0 forbidden?  Next to a black sky it is a strong help.  A target that fills the window has none, scattered light lies over it, and a small error of the blur
+                                                                 # makes deep shadows slightly negative: forbidden, the missing light piles up as a bright ring around the shadow
+def solver(a, b, sg, lam, beta, x0, **kw): f = image.solve2 if beta else image.solve; x = f(a, b, sg, lam, *([beta] if beta else []), x0, eps=eps, pos=POS, **kw); return x, f.state
+# --- scale of the slope rule: prediction of the other half at the allowed noise (green, camera pixels)
+peak = float(np.quantile(lo_[0], 0.999))
+def support(Y, dk=0.008):         # noise-to-signal power of the frames at every spatial frequency (green): noise from the statistics, signal = power of the picture at that scale, falling on smoothly where it drowns
+    kr = torch.sqrt(KY**2 + KX**2); b = B[0, 0].double(); X = torch.fft.rfft2(crop_in(Y)); vn = 2*s2[0]*g.Hf*g.Wf/b.clamp(min=1e-12*b.max()); kb = torch.linspace(0, .5, 200, device=dev, dtype=f64); W = torch.exp(-0.5*((kr[None] - kb[:, None, None])/dk)**2); av = lambda v: (v[None]*W).sum((1, 2))/W.sum((1, 2)); S_ = av(X.abs()**2); n_ = torch.exp(av(vn.log())); ok = (S_ > 3*n_) & (kb > .03); i0 = int(torch.nonzero(~ok & (kb > .03))[0]); fit = ok.clone(); fit[i0:] = False; x = kb[fit].log(); y = S_[fit].log(); p = float(((x - x.mean())*(y - y.mean())).sum()/((x - x.mean())**2).sum())
+    S_ = torch.where(kb < kb[i0], S_, S_[i0 - 1]*(kb/kb[i0 - 1]).clamp(min=1e-3)**p); i = (kr/.5*199).clamp(0, 198.999); j = i.long(); f = i - j; l = S_.log(); return vn/torch.exp(l[j]*(1 - f) + l[j + 1]*f), float(kb[i0])
+def crop_in(Y): y = Y[0, 0].double(); return torch.nn.functional.avg_pool2d(y[None, None], F)[0, 0] if F > 1 else y
+def gain(ns, mu):                 # weight of every spatial frequency on the fine grid: signal/(signal + mu noise)
+    q = 1/(1 + (mu*ns)**SOFT); h = g.Hf//2; o = torch.zeros(g.Hf*F, g.Wf*F//2 + 1, device=dev, dtype=f64); o[:h, :g.Wf//2 + 1] = q[:h]; o[-h:, :g.Wf//2 + 1] = q[-h:]; return o*gauss(FMIN, k2)
+FILT = int(E.get('FILT', 1)); SOFT = float(E.get('SOFT', 0.5));          # SOFT < 1: gentler fall-off than signal/(signal + noise), which would draw a thin bright line along sharp edges
+RULE = float(E.get('RULE', 1.0)); BM = [round(FMIN*1.12**i, 3) for i in range(20)]          # allowed strength of the rule relative to the best for prediction (0: no limit, always the finest beam); beams tried
+def curve(beta):                  # noise (%), score of the blurred and of the plain image for a range of lambda
+    ix = [i for l in LG for i in (1, 2)]; Y, _ = solver(A[ix][:, :1], B[ix][:, :1], s2[:1], [l/2 for l in LG for i in (1, 2)], beta, X0[None, :1].expand(len(ix), -1, -1, -1), iters=1200); R = blur(Y, TB, 1); m = mask(torch.as_tensor(lo_[0]), 1); h1 = hp(1); o = []
+    for j in range(len(LG)): d = crop(blur(Y[2*j, 0] - Y[2*j + 1, 0], TB*h1, 1), 1)/2; o.append((100*float(d[m].std())/peak, (misfit(R[2*j, 0], 2) + misfit(R[2*j + 1, 0], 1))/2, (misfit(Y[2*j, 0], 2) + misfit(Y[2*j + 1, 0], 1))/2, *[100*float((crop(blur(Y[2*j, 0] - Y[2*j + 1, 0], gauss(b, KY**2 + KX**2)*h1, 1), 1)/2)[m].std())/peak for b in BM]))
+    return np.array(o)
+LG = [0.004*2.2**i for i in range(12)]; BE = [round(v*lod, 2) for v in (.4, .8, 1.6)] if E.get('BETA', 'auto') == 'auto' else [float(E['BETA'])]
+def at(x, y, x0): o = np.argsort(x); return float(np.interp(x0, x[o], y[o]))
+def run(lam, om, its, warm=None): Y, run.state = solver(A, B, [v*o for v, o in zip(s2, om)], [lam, lam/2, lam/2], beta, X0[None].expand(3, -1, -1, -1), F=F, iters=its, scale=scale, warm=warm, keep=True); return Y          # om: a colour that would be too noisy counts less against the smoothing rule
+kc = DIA*np.radians(pix/3600)/LAM; w2 = torch.full((g.Wf*F//2 + 1,), 2.0, device=dev, dtype=f64); w2[0] = 1
+def halves(Y):                    # agreement of the two halves, band by band, in green on the target
+    f = torch.sqrt(k2); a, b = [torch.fft.rfft2(Y[i, 0].double()) for i in (1, 2)]; m = torch.zeros(g.Hf*F, g.Wf*F, dtype=torch.bool, device=dev); crop(m, F)[...] = torch.as_tensor(ndi.binary_dilation(mask(None, F).cpu().numpy(), iterations=8*F), device=dev); o = []
+    for l, h in ((.10, .13), (.13, .16), (.16, .19), (.19, .22), (.22, .26), (.26, .32)): w = torch.sigmoid((f - l)/.003)*torch.sigmoid((h - f)/.003); p, r = [torch.fft.irfft2(z*w, s=(g.Hf*F, g.Wf*F))[m] for z in (a, b)]; o.append(f'{pix/l:.2f}-{pix/h:.2f}": {float((p*r).mean()/(p.std()*r.std())):.2f}')
+    return '  '.join(o)
+rec = prov.record([before] if before else None); clean = bool(before) and prov.check(rec); u16 = lambda v, wp: (np.clip(v/wp, 0, 1)*65535 + .5).astype(np.uint16)
+for N in BUD:
+    fb = FMIN; T = gauss(fb, k2) if TGT == 'auto' else torch.as_tensor(pm.target_otf(TGT, torch.sqrt(k2).cpu().numpy(), 1, (torch.sinc(ky)*torch.sinc(kx)).cpu().numpy(), eps=OBS), device=dev)
+    wide = False; eps = 2*N/100*peak if E.get('EPS', 'auto') == 'auto' else float(E['EPS']); CU = {b: curve(b) for b in BE}; best = {b: LG[int(np.argmin(c[:, 2]))]/2 for b, c in CU.items()}          # (the halves were made with half of lambda: the same balance between frames and rule as in the image from all frames)
+    sc = {b: at(np.log(c[:, 0]), c[:, 1], math.log(N)) for b, c in CU.items()}; beta = min(sc, key=sc.get); lamc = best[beta]; lam = math.exp(at(np.log(CU[beta][:, 0]), np.log(LG), math.log(N))); om = [1.0]*len(CH)
+    if RULE and TGT == 'auto':     # the rule may not be stronger than what predicts unseen frames best: the rest of the noise is taken out by a wider beam, which flattens nothing
+        lim = {b: RULE*best[b] for b in BE}; pl = {b: float(c[:, 2].min()) for b, c in CU.items()}; b_ = min(pl, key=pl.get)
+        if lam > lim[beta]:
+            beta = b_; lamc = best[beta]; lam = lim[beta]; nb = [at(np.log(LG), np.log(CU[beta][:, 3 + i]), math.log(lam)) for i in range(len(BM))]; fb = float(np.interp(-math.log(N), -np.array(nb), BM)); T = gauss(fb, k2); say(f'budget {N:g} %: rule at {RULE:g} x the strength that predicts unseen frames best (slope scale {beta:g} px), beam widened to {fb:.2f} px')
+            if FILT: wide = True
+    say(f'budget {N:g} %: at this noise, -log likelihood of the other half above the best, for slope scale ' + '  '.join(f'{b:g} px: {v - min(sc.values()):.0f}' for b, v in sc.items()) + f' -> {beta:g} px; steps below {eps:.2g} are no edges; start with lambda {lam:.3g}'); Y = run(lam, om, 2000); ST = run.state
+    if wide:                      # what the frames support stays, what drowns in noise goes: mu from the noise budget
+        ns, klim = support(Y); lo, hi = -14.0, 14.0
+        for _ in range(26): mu = (lo + hi)/2; lo, hi = (mu, hi) if noise(Y, gain(ns, math.exp(mu)))[0] > N else (lo, mu)
+        Tb = T; T = gain(ns, math.exp(hi)); q_ = 1/(1 + (math.exp(hi)*ns)**SOFT); kr_ = torch.sqrt(KY**2 + KX**2); say(f'filter by frequency instead of a beam: mu {math.exp(hi):.3g}, signal above noise up to {klim:.3f} cycles/px ({pix/klim:.2f} arcsec); share kept at ' + ' '.join(f'{pix/k_:.2f}": {100*float(q_[(kr_ - k_).abs() < .004].median()):.0f}%' for k_ in (.05, .08, .10, .12, .14, .16, .18, .20)) + f'   (a {fb:.2f} px beam: ' + ' '.join(f'{100*math.exp(-2*math.pi**2*(fb/2.3548)**2*k_*k_):.0f}%' for k_ in (.05, .08, .10, .12, .14, .16, .18, .20)) + ')')
+    if wide:
+        kg = lambda t, k_: float(t[(torch.sqrt(k2) - k_).abs() < .004].median()); less = [f for f in (.15, .3, .45, .6, .75) if kg(T, f*klim) < kg(Tb, f*klim)]
+        if less: T = Tb; say('   the filter keeps less than the beam at a supported scale: beam used')
+    if MERR > 0 and len(CH) > 1:   # small planet, blur calibrated in green: an error of the blur in red or blue moves that colour (coloured rims).  All colours show the same disk: centres of the outlines are brought together
+        def centre(a): w = torch.sigmoid((a/torch.quantile(a.reshape(-1)[::3], .995) - .5)/.04); return np.array([float((w*torch.arange(a.shape[i], device=dev).view(-1, 1) if i == 0 else w*torch.arange(a.shape[1], device=dev)).sum()/w.sum())/F for i in (0, 1)])
+        for _ in range(4):
+            Q = crop(blur(Y, T, F), F)[0]; ce = [centre(q_) for q_ in Q]; mv = [ce[i] - ce[0] for i in range(len(CH))]
+            for i in range(1, len(CH)): A[:, i] = A[:, i]*torch.exp(2j*math.pi*(KY*mv[i][0] + KX*mv[i][1]))
+            say('   colours apart by (y, x px): ' + ' '.join(f'{NAME[c]} {mv[i][0]:+.2f} {mv[i][1]:+.2f}' for i, c in enumerate(CH) if i))
+            if max(abs(v).max() for v in mv) < .03: break
+            Y = run(lam, om, 1500, ST); ST = run.state
+    XM = math.log(50.0); L = [math.log(lam)]*len(CH); prev = None; last = False; trace = []        # smoothing strength of every colour (log); noise ~ exp(p L), p from the last two steps; red and blue are never smoothed less than green
+    for step in range(24):
+        n = noise(Y, T); ln = [math.log(v) for v in n]; trace.append(f'{n[0]:.2f}'); tol = [.015 if c == 0 else .03 for c in range(len(CH))]; act = [c for c in range(len(CH)) if (abs(ln[c] - math.log(N)) > tol[c] if (c == 0 or L[c] > L[0] + 1e-6) else ln[c] > math.log(N) + tol[c]) and not (c > 0 and L[c] > L[0] + XM - 1e-6 and ln[c] > math.log(N))]
+        if not act or L[0] < math.log(1e-7):
+            if last: break
+            last = True; Y = run(lam, om, ITO, ST); ST = run.state          # converged?  the noise must still be right after many more iterations
+            prev = None if not act else prev; continue
+        last = False; new = list(L)
+        for c in act: d = L[c] - prev[0][c] if prev else 0.0; p = min(max((ln[c] - prev[1][c])/d, -1.0), -.12) if abs(d) > .03 else -.3; new[c] = L[c] + max(min((math.log(N) - ln[c])/p, 2.5), -2.5)
+        prev = (L, ln); new = [new[0]] + [min(max(v if abs(ln[0] - math.log(N)) < .1 else new[0] + L[i + 1] - L[0], new[0]), new[0] + XM) for i, v in enumerate(new[1:])];      # green first, red and blue follow; at most exp(XM) times more smoothing than green
+        L = new; lam = math.exp(L[0]); om = [math.exp(v - L[0]) for v in L]; Y = run(lam, om, 1500, ST); ST = run.state
+    R = blur(Y, T, F); n = noise(Y, T)
+    if g.open and int(E.get('COARSE', 1)) and 'mean_0' in Z.files:          # contrast of the coarse scales against the plain mean frames (coarse.py)
+        px = lambda a: torch.nn.functional.avg_pool2d(a[None, None], F)[0, 0].cpu().numpy() if F > 1 else a.cpu().numpy(); sc_, g_, msg = coarse.gain(px(crop(R[0, 0], F)), [Z[f'mean_{k}'][g.py:g.py + H, g.px:g.px + W].astype(float) for k in use], [float(Z[f'r0_{k}']) for k in use], [Z[f'stat_{k}'] for k in use], [float(Z['n'][:, k].sum()) for k in use], DIA, OBS, LAM, pix)
+        if E.get('COARSEG'): g_ = np.array([float(v) for v in E['COARSEG'].split(',')]); msg += ' | contrast kept, given by hand: ' + ' '.join(f'{100*v:.0f}' for v in g_) + ' %'
+        R = blur(Y, T*torch.as_tensor(coarse.curve(torch.sqrt(k2).cpu().numpy(), sc_, g_), device=dev), F); say('coarse contrast: ' + msg)
+    pre = f'{name}_n{N:g}'; Rf = crop(R, F).float().cpu().numpy(); ker = torch.tensor([.25, .5, .25], device=dev, dtype=f64) if F == 2 else None
+    Rn = crop(torch.nn.functional.conv2d(torch.nn.functional.pad(R.reshape(-1, 1, g.Hf*F, g.Wf*F), (1, 1, 1, 1), mode='circular'), (ker[:, None]*ker[None])[None, None])[..., ::2, ::2].reshape(3, len(CH), g.Hf, g.Wf), 1).float().cpu().numpy() if F == 2 else crop(R, F)[..., ::F, ::F].float().cpu().numpy()      # camera pixels: mean over the pixel's area
+    S = torch.fft.rfft2(R[0, 0]); Pw = w2*S.abs()**2; share = 100*float(Pw[k2 > kc**2].sum()/Pw[k2 > .02**2].sum()); tgt = f'G{fb:.2f}' if TGT == 'auto' else TGT
+    say(f'budget {N:g} %: ' + (f'beam {fb:.2f} px fwhm ({fb*pix:.2f} arcsec), ' if TGT == 'auto' else f'beam {TGT}, ') + f'lambda {lam:.3g} ({lam/lamc:.2f} x the best for prediction), slope scale {beta:g} px, steps up to {eps:.2g} are no edges; noise ' + ' '.join(f'{NAME[c]} {n[i]:.2f}' for i, c in enumerate(CH)) + f' % (all differences of the halves, coarse ones too: {noise.all:.2f} %)' + (f'; extra smoothing R {om[1]:.2f} B {om[2]:.2f}' if len(CH) == 3 else '') + f'; {len(trace)} trials'); print(f'   detail beyond the telescope\'s limit {pix/kc:.2f}" in the green picture (from the rules, not measured): {share:.2f} % of all detail finer than {pix/.02:.1f}"'); print('   agreement of the two halves of the frames in green, by size of the detail: ' + halves(Y))
+    inp = f'out/s15/{pre}_inputs.json'; json.dump(rec, open(inp, 'w'), indent=1); hd = fits.Header(); hd['ORIGIN'] = 'measured frames only' if clean else 'not verified'; hd['INPUTS'] = inp; hd['BEAM'] = tgt; hd['BUDGET'] = N; hd['LAMBDA'] = lam; hd['SLOPE'] = (beta, 'px'); hd['STEP'] = (eps, 'smaller steps are no edges'); hd['BEYOND'] = (round(share, 3), '% of detail beyond the telescope limit')
+    for i, c in enumerate(CH): hd['NOISE'] = round(n[i], 4); fits.writeto(f'out/s15/{pre}_{NAME[c]}.fits', Rn[:, i], hd, overwrite=True)
+    order = [CH.index(c) for c in (0, 1, 2)] if len(CH) == 3 else [0, 0, 0]
+    for tag, a in (('rgb', Rn[0]), ('fine', Rf[0])):
+        G_ = a[0].astype(float); f = F if tag == 'fine' else 1; m = ndi.binary_erosion(ndi.gaussian_filter(G_, 3*f) > .5*np.percentile(G_, 99.5), iterations=5*f); m = m if m.sum() > 50 else G_ > .5*np.percentile(G_, 99.5); wb = [np.median(G_[m])/np.median(a[i][m]) for i in order]; rgb = np.stack([a[i]*w for i, w in zip(order, wb)], -1).astype(float)
+        fits.writeto(f'out/s15/{pre}_{tag}.fits', np.stack([a[i] for i in order]).astype(np.float32), hd, overwrite=True); v = u16(rgb, 1.05*np.percentile(rgb, 99.99))[..., ::-1]; [cv2.imwrite(f'out/s15/{pre}_{tag}.{e}', v) for e in ('png', 'tif')]
+    show_ = lambda v, f_: cv2.imwrite(f_, (255*np.clip((b_ := cv2.resize(v.astype(np.float32), None, fx=1.7, fy=1.7, interpolation=cv2.INTER_CUBIC) if max(v.shape) < 1200 else v)/(1.03*np.percentile(b_, 99.95)), 0, 1)[..., ::-1]**(1/float(E.get('GAMMA', 1))) + .5).astype(np.uint8)); show_(rgb, f'out/s15/{pre}_view.png'); hd['WB_R'], hd['WB_B'] = round(float(wb[0]), 4), round(float(wb[2]), 4)
+    if WHITE is not None and len(CH) == 3: show_(np.stack([Rf[0][order[0]]/WHITE[0], Rf[0][order[1]], Rf[0][order[2]]/WHITE[1]], -1), f'out/s15/{pre}_natural.png')
+say(f'origin: {"measured frames only" if clean else "not verified"}; wrote out/s15/{name}_n*')

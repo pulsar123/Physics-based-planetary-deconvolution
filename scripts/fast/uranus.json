@@ -1,0 +1,40 @@
+{
+ "telescope": {
+  "D": 0.2,
+  "eps": 0.465,
+  "pix": 0.1052
+ },
+ "crop": [
+  182,
+  172,
+  144,
+  160
+ ],
+ "J": 55,
+ "r0": 0.045,
+ "captures": [
+  {
+   "tag": "ura",
+   "setting": 485.0,
+   "texp": 200.0,
+   "dt": 201.82449342052152,
+   "start": 7593.6647986,
+   "path": "data/ura.npy",
+   "bayer": "GRBG",
+   "frames": 5000,
+   "middle": "2026-11-21T02:14:57"
+  }
+ ],
+ "white": [
+  1.295,
+  0.762
+ ],
+ "disk": {
+  "radius_px": [
+   18.128,
+   18.16
+  ],
+  "source": "uranus 2026-11-21T02:14:57: 1.9104 arcsec equatorial radius, latitude of the Earth +73.99, phase 0.26 deg",
+  "axis_deg": 84.1
+ }
+}

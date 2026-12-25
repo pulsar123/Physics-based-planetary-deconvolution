@@ -1,0 +1,40 @@
+{
+ "telescope": {
+  "D": 0.2,
+  "eps": 0.465,
+  "pix": 0.1052
+ },
+ "crop": [
+  194,
+  190,
+  128,
+  128
+ ],
+ "J": 55,
+ "r0": 0.045,
+ "captures": [
+  {
+   "tag": "nep",
+   "setting": 610.0,
+   "texp": 200.0,
+   "dt": 201.82449342052152,
+   "start": 6097.2053585,
+   "path": "data/nep.npy",
+   "bayer": "GRBG",
+   "frames": 5000,
+   "middle": "2026-11-21T01:50:01"
+  }
+ ],
+ "white": [
+  1.295,
+  0.762
+ ],
+ "disk": {
+  "radius_px": [
+   10.898,
+   11.067
+  ],
+  "source": "neptune 2026-11-21T01:50:01: 1.1642 arcsec equatorial radius, latitude of the Earth -19.07, phase 1.59 deg",
+  "axis_deg": 54.7
+ }
+}

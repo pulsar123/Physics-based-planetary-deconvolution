@@ -1,0 +1,100 @@
+"""rawio: raw captures as arrays, and the position of the target in every frame.  Everything a new capture needs before solve.py can run, without any setting that depends on the object.
+  open_raw(path)       .npy (N, H, W) uint8 or a SER file (8-bit raw Bayer): memory-mapped array; nothing is copied
+  convert(folder, out) folder of single raw frames (PNG/TIFF, 8 bit) -> one .npy (once; 16 threads)
+  settings(path)       numbers from the capture program's text file (SharpCap): gain setting, exposure, frame interval, start time
+  register(path, out)  position of the target in every frame, both green lattices separately, all on the GPU: every frame is matched to the mean image (maximum likelihood shift from the low
+                       spatial frequencies), the mean image is rebuilt from the registered frames, four times.  Works for a planet in a dark sky and for a piece of the Moon
+usage: rawio.py convert folder out.npy  |  rawio.py register capture reg.npz [y0,x0,H,W]"""
+import sys, os, glob, re, math, struct, time, numpy as np
+from concurrent.futures import ThreadPoolExecutor
+def open_raw(path):
+    if not path.lower().endswith('.ser'): return np.load(path, mmap_mode='r')
+    with open(path, 'rb') as f: h = f.read(178)
+    assert h[:14] == b'LUCAM-RECORDER', f'{path}: not a SER file'; col, end, W, H, depth, N = struct.unpack('<6i', h[18:42]); assert depth <= 8 and col < 100, f'{path}: only 8-bit raw frames are supported (depth {depth}, colour code {col})'
+    return np.memmap(path, np.uint8, 'r', 178, (min(N, (os.path.getsize(path) - 178)//(H*W)), H, W))
+def pattern(path, default='GRBG'):          # Bayer pattern stored in a SER file
+    if not path.lower().endswith('.ser'): return default
+    with open(path, 'rb') as f: return {8: 'RGGB', 9: 'GRBG', 10: 'GBRG', 11: 'BGGR'}.get(struct.unpack('<i', f.read(22)[18:22])[0], default)
+def convert(folder, out, threads=16):
+    import cv2
+    fs = sorted(sum((glob.glob(os.path.join(folder, e)) for e in ('*.png', '*.tif', '*.tiff')), []), key=lambda f: [int(v) if v.isdigit() else v for v in re.split(r'(\d+)', os.path.basename(f))]); a0 = cv2.imread(fs[0], cv2.IMREAD_UNCHANGED); assert a0.dtype == np.uint8 and a0.ndim == 2, 'single-channel 8-bit raw frames expected'; A = np.lib.format.open_memmap(out, 'w+', np.uint8, (len(fs), *a0.shape))
+    def rd(i): A[i] = cv2.imread(fs[i], cv2.IMREAD_UNCHANGED)
+    with ThreadPoolExecutor(threads) as ex: list(ex.map(rd, range(len(fs)), chunksize=32))
+    A.flush(); return len(fs), a0.shape
+def middle(path):                           # UTC time of the middle of a capture, from the capture program's text file ('' if there is none)
+    import datetime as dt; c = [path + '.txt', os.path.splitext(path)[0] + '.CameraSettings.txt', *glob.glob(os.path.join(path if os.path.isdir(path) else os.path.dirname(path), '*ettings*.txt'))]; f = next((q for q in c if os.path.exists(q)), None)
+    if f is None: return ''
+    t = dict(l.strip().split('=', 1) for l in open(f, errors='replace') if '=' in l); p = [dt.datetime.fromisoformat(t[k][:19]) for k in ('StartCapture', 'EndCapture') if k in t]; return (p[0] + (p[-1] - p[0])/2).isoformat(timespec='seconds') if p else ''
+def settings(path):                         # path: capture file or folder; looks for the text file next to it
+    c = [path + '.txt', os.path.splitext(path)[0] + '.CameraSettings.txt', *glob.glob(os.path.join(path if os.path.isdir(path) else os.path.dirname(path), '*ettings*.txt'))]; f = next((q for q in c if os.path.exists(q)), None)
+    if f is None: return {}
+    t = dict(l.strip().split('=', 1) for l in open(f, errors='replace') if '=' in l); g = lambda k: float(re.match(r'[-+0-9.]+', t[k]).group()) if k in t and re.match(r'[-+0-9.]+', t[k]) else None; o = {}
+    if g('Gain') is not None: o['setting'] = g('Gain')
+    if 'Exposure' in t: v = g('Exposure'); o['texp'] = v*(1e-3 if 'us' in t['Exposure'] or 'µs' in t['Exposure'] else 1 if 'ms' in t['Exposure'] else 1e3)
+    if g('ActualFrameRate'): o['dt'] = 1000/g('ActualFrameRate')
+    elif g('Duration') and g('FrameCount'): o['dt'] = 1000*g('Duration')/g('FrameCount')
+    if 'StartCapture' in t: m = re.search(r'T(\d+):(\d+):([\d.]+)', t['StartCapture']); o['start'] = int(m[1])*3600 + int(m[2])*60 + float(m[3]) if m else 0.0
+    return o
+def displacement(a, b):          # (dy, dx, correlation): where the target of picture a lies in picture b (same size).  Only structure of 6-60 px counts: a brightness gradient over the field (terminator of the Moon) must not decide
+    import torch
+    a, b = [torch.as_tensor(np.asarray(v, np.float32), device='cuda' if torch.cuda.is_available() else 'cpu') if not torch.is_tensor(v) else v.float() for v in (a, b)]; H, W = a.shape; ky = torch.fft.fftfreq(H, device=a.device)[:, None]; kx = torch.fft.rfftfreq(W, device=a.device)[None]; k2 = ky**2 + kx**2
+    bp = torch.exp(-k2/(2*0.04**2))*(1 - torch.exp(-k2/(2*0.012**2))); w = torch.hann_window(H, device=a.device)[:, None].clamp(min=0)**.25*torch.hann_window(W, device=a.device)[None].clamp(min=0)**.25
+    F, G = [torch.fft.rfft2((v - v.median())*w)*bp for v in (a, b)]; cc = torch.fft.irfft2(G*torch.conj(F), s=(H, W)); i = int(cc.argmax()); dy, dx = i//W, i % W; n = lambda q: float((torch.fft.irfft2(q, s=(H, W))**2).sum())**.5
+    return dy - H if dy > H//2 else dy, dx - W if dx > W//2 else dx, float(cc.max())/(n(F)*n(G))
+def track(path, i0, n=1024, q=4, jump=10, threads=8):          # coarse position (y, x: px, relative to frame i0; error about q px) of the target in every frame from the WHOLE frames: cannot lose the target when the mount is pushed.  n frames first, then every frame where neighbours differ
+    import torch
+    A = open_raw(path); N, FH, FW = A.shape; h, w = len(range(0, FH, q)), len(range(0, FW, q)); fd = os.open(path, os.O_RDONLY); dev = 'cuda'; ky = torch.fft.fftfreq(h, device=dev)[:, None]; kx = torch.fft.rfftfreq(w, device=dev)[None]; k2 = (ky**2 + kx**2)/q**2; bp = torch.exp(-k2/(2*0.03**2))*(1 - torch.exp(-k2/(2*0.012**2))); t = torch.hann_window(h, device=dev)[:, None]**.25*torch.hann_window(w, device=dev)[None]**.25; pos = {}
+    def rd(i): b = np.empty(FH*FW, np.uint8); os.preadv(fd, [memoryview(b)], A.offset + int(i)*FH*FW); return b.reshape(FH, FW)[::q, ::q].copy()
+    def spec(ix):
+        with ThreadPoolExecutor(threads) as ex: v = torch.as_tensor(np.stack(list(ex.map(rd, ix)))).to(dev).float()
+        return torch.fft.rfft2((v - v.mean((1, 2), keepdim=True))*t)*bp
+    R = spec([i0])[0]
+    def go(ix):
+        for a in range(0, len(ix), 64): C = torch.fft.irfft2(spec(ix[a:a + 64])*torch.conj(R), s=(h, w)).flatten(1).argmax(1).cpu().numpy(); pos.update({int(i): (((c//w + h//2) % h - h//2)*q, ((c % w + w//2) % w - w//2)*q) for i, c in zip(ix[a:a + 64], C)})
+    go(np.unique(np.linspace(0, N - 1, min(n, N)).astype(int)))
+    k = np.array(sorted(pos)); p = np.array([pos[i] for i in k]); more = [np.arange(a + 1, b) for a, b, d in zip(k[:-1], k[1:], np.abs(np.diff(p, axis=0)).max(1)) if d > jump and b > a + 1]
+    if more: go(np.concatenate(more))
+    os.close(fd); k = np.array(sorted(pos)); p = np.array([pos[i] for i in k], float); return np.stack([np.interp(np.arange(N), k, p[:, j]) for j in (0, 1)], 1), len(k)
+def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4, log=print):
+    """crop (y0, x0, H, W): use only this part of the sensor (extended objects).  -> shift (N, 2 green lattices, (x, y)) in px, relative to the mean position"""
+    import torch
+    dev = 'cuda'; t0 = time.time(); A = open_raw(path); N, FH, FW = A.shape; b_ = bayer or pattern(path); G = [(i//2, i % 2) for i, c in enumerate(b_) if c == 'G']; y0, x0, H, W = crop or (0, 0, FH, FW); y0, x0, H, W = [2*(v//2) for v in (y0, x0, H, W)]; h, w = H//2, W//2
+    ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2; kr = torch.sqrt(ky**2 + kx**2); sel = torch.nonzero((kr < kmax) & (kr > 0.7/min(H, W))); iy, ix = sel[:, 0], sel[:, 1]; KY, KX = ky[iy, 0], kx[0, ix]; wt = torch.where(ix > 0, 2.0, 1.0)
+    ty = torch.hann_window(h//4*2, periodic=False, device=dev); tx = torch.hann_window(w//4*2, periodic=False, device=dev); wy = torch.ones(h, device=dev); wx = torch.ones(w, device=dev); wy[:h//4], wy[-(h//4):] = ty[:h//4], ty[-(h//4):]; wx[:w//4], wx[-(w//4):] = tx[:w//4], tx[-(w//4):]
+    fd = os.open(path, os.O_RDONLY); off = A.offset
+    def load(idx, sh=None):                 # spectra (n, 2, K) of both green lattices at the low frequencies; sh: even integer window offsets (n, 2: y, x) already known
+        n = len(idx); buf = np.empty((n, H, FW), np.uint8); oy = np.zeros(n, int) if sh is None else np.clip(sh[:, 0], -y0, FH - H - y0).astype(int); ox = np.zeros(n, int) if sh is None else np.clip(sh[:, 1], -x0, FW - W - x0).astype(int)
+        def rd(j): os.preadv(fd, [memoryview(buf[j])], off + (int(idx[j])*FH + y0 + int(oy[j]))*FW)
+        with ThreadPoolExecutor(8) as ex: list(ex.map(rd, range(n), chunksize=16))
+        t = torch.as_tensor(buf).pin_memory().to(dev, non_blocking=True); o = []
+        for a, b in G: cols = (x0 + b + 2*torch.arange(w, device=dev))[None] + torch.as_tensor(ox, device=dev)[:, None]; q = torch.gather(t[:, a::2], 2, cols[:, None].expand(-1, h, -1)).float(); q = q - (q[:, ::4, ::4].flatten(1).median(1).values if crop is None else q.mean((1, 2)))[:, None, None]; F = torch.fft.rfft2(q if crop is None else q*wy[:, None]*wx[None]); o.append(F[:, iy, ix]*torch.exp(-2j*math.pi*(KY*a + KX*b)))
+        return torch.stack(o, 1), torch.as_tensor(np.stack([oy, ox], 1), device=dev, dtype=torch.float32)
+    def match(F, R, d=None, coarse=True):   # shift d (n, 2: y, x) that maximises the correlation of the frames with the reference spectrum R
+        C = F*torch.conj(R)*wt
+        if coarse: q = torch.zeros(len(C), h, w//2 + 1, dtype=torch.complex64, device=dev); q[:, iy, ix] = C; c = torch.fft.irfft2(q, s=(h, w)).flatten(1).argmax(1); d = torch.stack([(c//w + h//2) % h - h//2, (c % w + w//2) % w - w//2], 1).float()*2
+        for _ in range(6):
+            p = C*torch.exp(2j*math.pi*(d[:, :1]*KY + d[:, 1:]*KX)); u, v = p.imag, p.real; gy, gx = -(u*KY).sum(1), -(u*KX).sum(1); a, b, c = -(v*KY**2).sum(1), -(v*KY*KX).sum(1), -(v*KX**2).sum(1); det = a*c - b*b; s = torch.stack([-(c*gy - b*gx)/det, -(a*gx - b*gy)/det], 1)/(2*math.pi); ok = (a < 0) & (det > 0); d = d + torch.where(ok[:, None], s, torch.zeros_like(s)).clamp(-1, 1)
+        return d
+    bs = max(16, int(4e8/(H*FW))); ir = np.unique(np.linspace(0, N - 1, min(nref, N)).astype(int)); R = None; d = None
+    far = None
+    if crop is not None: far, k_ = track(path, int(ir[len(ir)//2])); log(f'coarse track from {k_} whole frames: y {far[:, 0].min():+.0f} to {far[:, 0].max():+.0f}, x {far[:, 1].min():+.0f} to {far[:, 1].max():+.0f} px   [{time.time() - t0:.0f}s]')
+    parts = [load(ir[a:a + bs], None if far is None else 2*np.round(far[ir[a:a + bs]]/2))[0].mean(1) for a in range(0, len(ir), bs)]; F = torch.cat(parts); R = F[len(F)//2]
+    for it in range(its): d = match(F, R); R = (F*torch.exp(2j*math.pi*((d - d.mean(0))[:, :1]*KY + (d - d.mean(0))[:, 1:]*KX))).mean(0)
+    S = np.zeros((N, 2, 2), np.float32); big = float(d.std(0).max()) > 0.02*min(H, W) or crop is not None; near = None
+    if far is not None: near = far
+    elif big: near = np.stack([np.interp(np.arange(N), ir, d[:, i].cpu().numpy()) for i in (0, 1)], 1)         # extended objects: the window follows the target
+    for pas in range(2 if big else 1):
+        if big: R2 = 0; m = 0
+        for a in range(0, N, bs):
+            idx = np.arange(a, min(a + bs, N)); f, o = load(idx, None if near is None else 2*np.round(near[idx]/2))
+            for k in range(2): dk = match(f[:, k], R) + o; S[idx, k] = dk.cpu().numpy()[:, ::-1]
+            if big and pas == 0: e = torch.as_tensor(S[idx].mean(1)[:, ::-1].copy(), device=dev) - o; R2 = R2 + (f.mean(1)*torch.exp(2j*math.pi*(e[:, :1]*KY + e[:, 1:]*KX))).sum(0); m += len(idx)
+        if far is not None: c_ = S.mean(1)[:, ::-1] - far; c_ = c_ - np.median(c_, 0); bad = (np.abs(c_).max(1) > 16) | (np.abs(S[:, 0] - S[:, 1]).max(1) > 4); S[bad] = (far[bad] + np.median(S.mean(1)[:, ::-1] - far, 0))[:, None, ::-1]; log(f'   {int(bad.sum())} frames without a clear match: position from the whole frame')
+        if big and pas == 0: R = R2/m; near = S.mean(1)[:, ::-1].astype(float)
+    os.close(fd); S -= S.mean((0, 1)); e = (S[:, 0] - S[:, 1]).std(0)/2; log(f'registration of {N} frames in {time.time() - t0:.0f}s: motion rms x {S[..., 0].std():.2f} y {S[..., 1].std():.2f} px, noise of a position x {e[0]:.3f} y {e[1]:.3f} px')
+    if out: np.savez(out, shift=S)
+    return S
+if __name__ == '__main__':
+    if sys.argv[1] == 'convert': print(convert(sys.argv[2], sys.argv[3]))
+    elif sys.argv[1] == 'register': register(sys.argv[2], sys.argv[3], [int(v) for v in sys.argv[4].split(',')] if len(sys.argv) > 4 else None)
+    elif sys.argv[1] == 'settings': print(settings(sys.argv[2]))
