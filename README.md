@@ -17,7 +17,7 @@ deconvolution).
 - **No invented detail.** There is no picture of the planet and no trained network in the solver. A guard
   (`provenance.py`) stops the program if it opens anything but the raw captures, and every result lists the files it was made from.
   Detail beyond the telescope's resolution limit can only come from the two rules of the image step (see below), not from the frames.
-  `render.py` prints its share for every picture (this Saturn: 0.01 %).
+  `render.py` prints its share for every picture (this Saturn: 2 %; the picture of the first version: 0.01 %).
 - **Meant to be general:** other planets, the Moon, other telescopes and cameras. So far it has been tested on one
   night, one telescope and one camera only.
 
@@ -37,7 +37,7 @@ uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install numpy scipy astropy opencv-python-headless
 export PATH=$PATH:/usr/local/cuda/bin
 bash scripts/fast/build.sh
-mkdir -p data/scratch_s15 out/s15
+mkdir -p data/scratch_s15 data/scratch_s16 out/s15
 ```
 
 ### Use
@@ -50,33 +50,38 @@ written by SharpCap next to them. Always start the programs from the main folder
 .venv/bin/python scripts/fast/newtarget.py TARGET --D 0.2 --eps 0.465 --pix 0.1054 TAG=CAPTURE
 # 2. solve: wavefronts of all frames and the object
 .venv/bin/python scripts/fast/solve.py scripts/fast/TARGET.json RUN
-# 3. optional: check and correct the blur at the finest scales (needs a dark sky around the target)
-.venv/bin/python scripts/fast/skyblur.py RUN RUN_c
+# 3. planets: measure what is left of the telescope's aberrations from the ringing beside the limb, and take it out
+.venv/bin/python scripts/fast/aberr.py RUN RUN_c saturn 2026-11-21T01:06:00
 # 4. picture for a noise budget of 0.44 %, written to out/s15/
 .venv/bin/python scripts/fast/render.py RUN_c 0.44 PICTURE
 ```
 
 `--D` is the aperture in m, `--eps` the central obstruction as a fraction of it, `--pix` the image scale in arcsec per pixel.
+Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only) to fit 16 numbers of the blur. It has been tried on Saturn only; without it, give RUN to step 4.
 Several captures of the same target can be given, each with its own tag. `cleanroom.sh` runs steps 2 and 4 without
 network and with nothing but the raw frames in sight. The settings of the Saturn run are in `scripts/fast/saturn.json`.
 
 - **Natural colours:** `white.py` measures the colour of moonlight in a Moon capture. Put its two numbers into the settings file as `"white"`.
 - **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --north ANGLE` in step 1. The
-  blur is then calibrated on the known apparent size of the planet. Leave out step 3.
-- **Targets larger than the sensor** (Moon): solve one piece (`--window y0,x0,H,W`), then use `stack.py`, `fitall.py`,
-  `whole.py` and `finish.py` for the full frame. This chain still contains settings of the one Moon data set it was written for.
+  blur is then calibrated on the known apparent size of the planet. Leave out step 3. The way the picture ends at the finest scales (`FADE=1`)
+  did not help these two: use `FADE=0`.
+- **Targets larger than the sensor** (Moon): `moonchain.sh` goes from the raw frames to the finished picture of the whole frame. It solves the
+  frame in 286 small windows, each with its own wavefronts, and starts from the picture of the stack. It needs the telescope's aberrations from an
+  earlier solution of one piece (`newtarget.py --window y0,x0,H,W`, then `solve.py`). `moon_ref.json` and `moon_full.json` are the settings of the one
+  data set it was written for.
 
 The first lines of every program describe what it does and its options. "FINDINGS" in the comments refers to
-laboratory notes that are not part of this repository.
+laboratory notes that are not part of this repository. Changes between versions: [CHANGELOG.md](CHANGELOG.md).
 
 ## Physical effects modelled
 
 | Where | Effect |
 |---|---|
-| Telescope | diffraction by the real pupil (aperture and central obstruction) over each colour band; fixed aberrations (focus, astigmatism, coma, trefoil, spherical and higher), measured from the frames |
+| Telescope | diffraction by the real pupil (aperture and central obstruction) over each colour band; fixed aberrations (focus, astigmatism, coma, trefoil, spherical and higher), measured from the frames; what is left of them (a few nm) from the ringing beside a planet's limb |
 | Air | wavefront of every frame in 54 statistically independent modes (Karhunen-Loève modes of von Kármán turbulence on the real pupil), smooth in time |
 | Air | finer turbulence that these modes leave out, as a computed correction |
 | Air | turbulence that changes during the exposure or differs across the target (partially coherent pupil) |
+| Air | different wavefronts in different directions: large targets are solved in small windows, each with its own wavefronts |
 | Air | image distortion by a distant layer, different at every point of the target |
 | Air | refraction that spreads the colours inside each colour band (what the dispersion corrector leaves) |
 | Mount | image motion and 16 Hz vibration within the exposure |
@@ -99,8 +104,11 @@ Not modelled: the rotation of the planet during the captures.
 - **Exact pixel likelihood.** Clipped pixels and pixels changed by the hot-pixel filter count as what they are, not as measured values.
 - **Image step (ADMM).** Red, green and blue are solved together on a grid twice as fine as the camera's. Two rules only: light is never
   negative, and neighbouring *slopes* are similar except at edges.
-- **Smoothing by prediction.** The rule is never stronger than what lets one half of the frames predict the other half best. The rest
-  of the noise is removed by frequency, according to signal and noise.
+- **Weak smoothing, then back to the frames** (`fade.py`). The rule is as weak as the noise budget allows, at its weakest what lets one half of the frames
+  predict the other half best. What it took away is then put back from the frames, frequency by frequency, until the budget is full.
+- **Ringing removed by its cause** (`aberr.py`). A leftover aberration of a few nm repeats every sharp edge as faint lines beside it. Its pattern is known
+  from physics for every colour. 16 numbers, the same for all colours, are fitted in the empty sky beside the limb.
+- **Model error counts as noise.** What one wavefront per frame cannot describe is measured by scale and added to the noise of the wavefront fit.
 - **Honest noise.** Two independent halves of the frames go through the whole solution. Their difference gives the noise.
 - **CUDA kernels** for the pupil transform, the distortion (Kaiser-Bessel interpolation), the pixel likelihood, the image step and the
   stacking. All in one process and in single precision where the error was measured to be harmless.
@@ -126,28 +134,32 @@ Measured on the linear green images, in camera pixels of 0.105". The last column
 
 | | AS!4 + BXT | This code | Computed Saturn |
 |---|---|---|---|
-| Depth of the Cassini division, right / left | .17 / .23 | **.67 / .67** | .75 / .76 |
-| Width of the ring edge | 13.0 px | **9.2 px** | 8.6 px |
-| Width of the globe's limb, left / right (10-90 %) | 39.0 / 32.1 px | **31.1 / 18.9 px** | 27.1 / 15.4 px |
-| Difference to the computed globe, left / right (rms) | 6.4 / 11.2 % | **1.4 / 1.8 %** | 0 |
-| Waviness of the outline, globe / rings (rms) | .14 / .89 px | **.11 / .18 px** | |
+| Depth of the Cassini division, right / left | .17 / .23 | **.57 / .59** | .75 / .76 |
+| Width of the ring edge | 13.0 px | **8.5 px** | 8.6 px |
+| Width of the globe's limb, left / right (10-90 %) | 39.0 / 32.1 px | **31.1 / 17.7 px** | 27.1 / 15.4 px |
+| Difference to the computed globe, left / right (rms) | 6.4 / 11.2 % | **1.2 / 1.8 %** | 0 |
+| Waviness of the outline, globe / rings (rms) | .14 / .89 px | **.13 / .17 px** | |
 
 To keep in mind:
 
 - The two results do not start from the same data: this code used all four captures, BXT one of them.
-- BXT needs about 30 seconds. This code needs about 26 minutes on the laptop GPU (23 for the solution, 3 for correction and picture).
+- BXT needs about 30 seconds. This code needs about 25 minutes on the laptop GPU (23 for the solution, the rest for correction and picture).
 - With Photoshop's Shake Reduction on top, BXT gets a darker Cassini division (.79 / 1.00) and a sharper ring edge (8.8 px) than this
   code, but with ripples next to the edges.
 
 ## Remaining challenges
 
-- **Finest detail of Saturn is too weak.** At 0.7" it has about 70 % of the expected contrast in green and 45 % in red, even after the correction. The
-  cause is unknown.
+- **Contrast of Saturn's finest detail.** Two checks disagree at 0.7": the power of the frames asks for about 1.4 times more contrast (`framepower.py`),
+  the sky beside the limb for none. The picture above is without that factor. Its Cassini division is less deep than in the first version (.57 against .67).
+- **Painted look.** Edges of rings and shadow are drawn very sharp beside areas that are nearly free of texture.
+- **Dark ring inside the right limb** of Saturn, about 1 % deep. It is not an error of the telescope; the cause is unknown. Faint lines above the ring shadow
+  are at least partly ringing.
 - **Faint glow and echo.** 1-3 % of extra light lies next to the outer edges of globe and rings, and the outermost edges are about 1 px too far out.
   Image and wavefronts have not fully converged there.
 - **Slow exposures.** At 200 ms (Uranus, Neptune) the frames alone cannot fix the blur. It has to be calibrated on the planet's known size, so the
   round outline is partly put in. Both captures also show a one-sided tail of light of unknown origin.
-- **Moon.** The full-frame chain is not yet one general program. BXT followed by Shake Reduction still shows more fine detail.
+- **Moon.** Detail is reliable to about 0.7" (simulated Moon with known truth), not to the telescope's limit of 0.55". Below 1.0" the picture has about 80 % of
+  the contrast of BXT followed by Shake Reduction, above that more.
 - **Generality.** Only one night, telescope and camera so far. Other cameras need their own noise numbers and hot-pixel rule, and only 8-bit raw frames can be read.
 - **Speed.** The stage with all frames takes most of the time.
 - **Rotation of the planet** is not modelled. Saturn turns by about 15° during the four captures. Its bands hardly show it, Jupiter and Mars would.

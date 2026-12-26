@@ -336,13 +336,31 @@ class Solver:
         if not self.timing: return t0
         torch.cuda.synchronize(); t = time.time(); self.tm[k] = self.tm.get(k, 0) + t - t0; return t
     def prepare(self, s, x):         # object in the session's frame -> spectrum incl. pixel box and static halo; compressed normal matrix R and preconditioner
-        g, o = self.g, s.o; Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; nv = o.nv; N = o.N; sW = torch.sqrt(s.Wa); I = torch.eye(nv, device=dev); K = torch.empty(nv, g.Hh*g.Wh, device=dev)
-        for k in range(0, nv, 256): K[k:k + 256] = (torch.fft.irfft2(Xq*g.otf(o.fromvec(I[k:k + 256])), s=(g.Hh, g.Wh))*sW).view(-1, g.Hh*g.Wh)
+        g, o = self.g, s.o; Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; nv = o.nv; N = o.N; sW = torch.sqrt(s.Wa); I = torch.eye(nv, device=dev); K = torch.empty(nv, g.Hh*g.Wh, device=dev); Xe = Xq if getattr(s, 'ge', None) is None else Xq*s.ge
+        for k in range(0, nv, 256): K[k:k + 256] = (torch.fft.irfft2(Xe*g.otf(o.fromvec(I[k:k + 256])), s=(g.Hh, g.Wh))*sW).view(-1, g.Hh*g.Wh)
         R = K @ K.T; return Xq, 0.5*(R + R.T)
     def keep(self, s, x, sub):        # prepare() and the mean Hessian, reused while object and static transfer stay the same tensors
-        k = getattr(s, 'kept', None)
-        if k is None or k[0] is not x or k[1] is not s.tr: Xq, R = self.prepare(s, x); s.kept = k = (x, s.tr, Xq, R, self.data_hess(s, R, sub))
+        k = getattr(s, 'kept', None); ge = getattr(s, 'ge', None)
+        if k is None or k[0] is not x or k[1] is not s.tr or getattr(s, 'kept_ge', None) is not ge: Xq, R = self.prepare(s, x); Hd = getattr(s, 'Hd_', None); Hd = self.data_hess(s, R, sub) if Hd is None else Hd; s.kept = k = (x, s.tr, Xq, R, Hd); s.kept_ge = ge          # Hd_: Hessian kept by the caller (it only shapes the steps of the sampler)
         return k[2:]
+    def model_error(self, s, x, n=192, relax=0.5, among=None):
+        """what one wavefront per frame cannot describe (the air moves during the exposure, orders above the last mode, differences across the window) is the same kind of disturbance as noise, but strong at
+        coarse scales, where the camera noise is negligible.  Left out, the wavefronts are bent to fit it, and the target loses fine contrast.  Its power is measured: residuals of the two green lattices of the
+        same frame (independent camera noise) multiplied with each other.  -> s.ge, root of the weight of every spatial frequency (1: camera noise only).  among: frames whose wavefronts are solved already"""
+        g = self.g; fr = s.fr
+        if fr.nsub < 2 or s.gp is None: return
+        Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; ix = torch.arange(s.n, device=dev) if among is None else among; ix = ix[torch.linspace(0, len(ix) - 1, min(n, len(ix))).long().to(dev)]; h, w = g.H//2, g.W//2; win = torch.hann_window(h, device=dev)[:, None]*torch.hann_window(w, device=dev)[None]; ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2; C = 0; (y0, x0), (y1, x1) = fr.sub[:2]; ph = torch.exp(-2j*math.pi*(ky*(y1 - y0) + kx*(x1 - x0)))
+        for b in ix.split(64): r = fr.D[b].float() - self.predict(s, Xq, b); r = (r - (r*win).sum((-1, -2), keepdim=True)/win.sum())*win; f = torch.fft.rfft2(r); C = C + (f[:, 0]*(f[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64)
+        C = C/len(ix)/float((win**2).sum()); k = torch.hypot(ky, kx); lo, hi, nb = math.log(1/80), math.log(.2), 24; u = ((torch.log(k.clamp(min=1e-4)) - lo)/(hi - lo)*(nb - 1)).clamp(0, nb - 1); wt = torch.exp(-0.5*((u[None] - torch.arange(nb, device=dev)[:, None, None])/.7)**2)*(k > 1/160)[None]*(k < .22)[None]; P = ((wt*C[None]).sum((1, 2))/wt.sum((1, 2))).clamp(min=0)      # smooth function of the scale
+        s2 = float(self.S[0].sig2 if s.vw is None else s.vw.median())/fr.nsub; q = P/s2; old = getattr(s, 'errp', None); q = q if old is None else torch.exp(torch.log1p(old)*(1 - relax) + torch.log1p(q)*relax) - 1; s.errp = q; v = ((torch.log(g.kr.clamp(min=1e-4)) - lo)/(hi - lo)*(nb - 1)).clamp(0, nb - 1.001); i = v.floor().long(); f = v - i; s.ge = (1/torch.sqrt(1 + q[i]*(1 - f) + q[i + 1]*f)).to(f32)
+        s.errk = torch.exp(lo + (hi - lo)*torch.arange(nb, device=dev)/(nb - 1))
+    def agreement(self, s, x, n=384, periods=(40, 28, 19.2, 15, 12.9, 11, 9.9, 8.8, 7.9, 7.2, 6.6, 6.2)):
+        """what the frames show against what the model says they show, by scale, free of noise (products of the two green lattices).  -> dict: share = power of the model / power of the frames;
+        slope = <frame conj(model)>/<|model|^2>: above 1 the picture's contrast is too low although the wavefronts are right; rest = power of the residual / power of the frames: light the model cannot describe"""
+        g = self.g; fr = s.fr; Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; ix = torch.linspace(0, s.n - 1, min(n, s.n)).long().to(dev); h, w = g.H//2, g.W//2; win = torch.hann_window(h, device=dev)[:, None]*torch.hann_window(w, device=dev)[None]; ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2
+        (y0, x0), (y1, x1) = fr.sub[:2]; ph = torch.exp(-2j*math.pi*(ky*(y1 - y0) + kx*(x1 - x0))); S = torch.zeros(3, h, w//2 + 1, device=dev, dtype=torch.float64); F = lambda v: torch.fft.rfft2((v - (v*win).sum((-1, -2), keepdim=True)/win.sum())*win)
+        for b in ix.split(64): m = self.predict(s, Xq, b); d = F(fr.D[b].float()); m = F(m); S[0] += (d[:, 0]*(d[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64); S[1] += (m[:, 0]*(m[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64); S[2] += ((d[:, 0]*(m[:, 1]*ph).conj()).real + (m[:, 0]*(d[:, 1]*ph).conj()).real).sum(0, dtype=torch.float64)/2
+        k = torch.hypot(ky, kx); q = np.array([[float(v[(k > .94/p) & (k < 1.06/p)].sum()) for p in periods] for v in S]); nrm = len(ix)*float((win**2).sum()); q = np.where(q == 0, np.nan, q); return dict(period=np.array(periods), share=q[1]/q[0], slope=q[2]/q[1], rest=(q[0] + q[1] - 2*q[2])/q[0], frames=q[0]/nrm, model=q[1]/nrm)
     def centre(self, q):             # q: [(session, frames)].  Geometry of the picture: the displacement fields are known only relative to it.  A picture bent by m(r) together with fields that all contain
         """-m explains the frames equally well, and nothing in the rounds undoes it (Saturn: bent by 1 to 3 px, outer ring edge 2 px too far out).  But over captures much longer than the
         correlation time of the air (a second) the displacements average to zero.  So the mean field of all frames is taken out before the frames are added up: the picture gets its shape from them"""
@@ -374,6 +392,8 @@ class Solver:
             for _ in range(wits): S_, _e = warp2(m, s.field(a, b), D, s.isd, g, fr.nsub, fr.sbits, s.det, adj=False); a, L = s.gp.step(S_, a, 1/s.av); s.wld[b] = torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1)
             if gen is not None and wits: a = a + torch.linalg.solve_triangular(L.transpose(1, 2), torch.randn(a.shape, device=dev, generator=gen)[..., None], upper=True)[..., 0]      # a draw instead of the best value
             s.a[b] = a; Sn, e = warp2(m, s.field(a, b), D, s.isd, g, fr.nsub, fr.sbits, s.det); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap2/fr.nsub)*g.band; nl = Sn[..., 5].double().sum((1, 2))
+        if getattr(s, 'ge', None) is not None:          # noise with a spectrum: model and residual are whitened alike
+            m_ = torch.fft.irfft2(M*g.band*s.ge, s=(g.Hh, g.Wh)); r_ = torch.fft.irfft2((Y - M*g.band)*s.ge, s=(g.Hh, g.Wh)); C = torch.fft.irfft2(torch.conj(Xq*s.ge)*torch.fft.rfft2(m_*s.Wa + r_*s.W), s=(g.Hh, g.Wh)); return Y, s.o.tovec(torch.fft.rfft2(g.crop(C, s.o.N))), nl
         m_ = torch.fft.irfft2(M*g.band, s=(g.Hh, g.Wh)); C = torch.fft.irfft2(torch.conj(Xq)*torch.fft.rfft2(m_*s.Wa + (torch.fft.irfft2(Y, s=(g.Hh, g.Wh)) - m_)*s.W), s=(g.Hh, g.Wh)); return Y, s.o.tovec(torch.fft.rfft2(g.crop(C, s.o.N))), nl
     def predict(self, s, Xq, b):     # light expected at the raw sites of the frames b
         return model2(torch.fft.irfft2(self.g.fromq(4*Xq*self.model_H(s, b)*self.g.dap2), s=(self.g.Hf, self.g.Wf)), s.field(s.a[b], b), self.g, s.fr.nsub, s.fr.sbits)
@@ -489,7 +509,7 @@ class Solver:
     #      maximises the likelihood of the object with all per-frame unknowns averaged out, which has no such bias.
     def hmc(self, s, bb, z, R, Hd, lamt, nprop=2, L=6, eps=0.3, sdf=0.1, gen=None):
         """HMC update of the wavefronts, log fluxes and motion smears of consecutive frames bb (G, T), one chain per segment.  Returns the acceptance rate"""
-        o = s.o; G_, T = bb.shape; J1 = o.J1; fl = bb.reshape(-1); sm = s.sm[fl]; U = s.U.float(); mot = s.L0 is not None; vib = mot and s.vib is not None; nx = 4 if vib else 2; D = torch.sqrt(torch.cat([lamt, torch.full((T, 1), sdf**2, device=dev)], 1)); st = s.stat[:J1]
+        o = s.o; G_, T = bb.shape; J1 = o.J1; fl = bb.reshape(-1); sm = s.sm[fl]; U = s.U.float(); mot = s.L0 is not None; vib = mot and s.vib is not None; nx = 4 if vib else 2; D = torch.sqrt(torch.cat([lamt, torch.full((T, 1), sdf**2, device=dev)], 1)); st = s.stat[:J1] if getattr(s, 'mu', None) is None else s.stat[:J1] + s.mu[fl]          # mu: expected wavefront of every frame (known from a larger window around this one)
         Hk = torch.eye(J1 + 1, device=dev, dtype=torch.float64)[None] + D[:, :, None].double()*Hd[None].double()*D[:, None, :].double(); P = torch.linalg.cholesky(torch.linalg.inv(Hk)).float()
         q0 = torch.cat([s.c[fl] - st, (s.lf[fl] - s.lfm)[:, None]], 1).view(G_, T, -1); u = torch.linalg.solve_triangular(P[None], (torch.einsum('tk,gtj->gkj', U, q0)/D[None])[..., None], upper=False)[..., 0]
         if mot: L0 = s.L0[fl]; y = (s.L[fl, :2] - L0)/s.Lsd; y = torch.cat([y, (torch.log(s.L[fl, 2:]) - s.vib[0])/s.vib[1]], 1) if vib else y; u = torch.cat([u, y.view(G_, T, nx)], 2)

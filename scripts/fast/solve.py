@@ -355,7 +355,7 @@ class Solve:
         for rd in range(rounds):
             t1 = time.time(); o_ = []; lam = self.smoothing(AB, verbose=rd in (1, 9)) if auto and rd in (1, 2, 4, 6, 9, 12, 15, 18) else lam
             for h in (0, 1):
-                sol, S = self.sols[h], self.S[h]
+                sol, S = self.sols[h], self.S[h]; self.misfit(h, rd in (5, rounds - 1))
                 ex = acc[h] if joint and 1 < rd < burn else None
                 A, B = sol.round_post(self.x[h].float(), [torch.arange(s.n, device=dev).view(-1, s.T) for s in S], nprop=nprop, L=L, gsb=128, gen=self.gen, lwarp=rd > 1, acc=ex); fb = float(torch.exp(S[0].lf).mean()); A, B = A/fb, B/fb**2
                 for s in S: s.lf -= math.log(fb)
@@ -368,6 +368,16 @@ class Solve:
             self.fit = float(o_[0] + o_[1])/2
             if rd % 5 == 4 or rd == rounds - 1: self.log(f'sampling round {rd}: nll {o_[0]:.1f} {o_[1]:.1f}  acceptance ' + ' '.join(f'{v:.2f}' for v in self.sols[0].acc.values()) + '  ' + '  '.join(f'{c["tag"]}: r0 {c.get("r0", 0)*100:.2f} Z4 {float(self.o.dec(c["stat"])[2])*1e3:+.0f} Z7 {float(self.o.dec(c["stat"])[5])*1e3:+.0f} Z8 {float(self.o.dec(c["stat"])[6])*1e3:+.0f} warp {float(self.gp_rms(c)):.2f}' for c in self.caps) + f'  geometry {self.bend(self.sols[0], 0):.2f} px   [{time.time() - t1:.1f}s]')
         self.AB = AB; [self.log(f'sampling stage {time.time() - t0:.0f}s: ' + ' '.join(f'{k} {v:.1f}' for k, v in q.tm.items())) for q in self.sols[:1]]; return self
+    MERR = int(E.get('MODELERR', 1))
+    def noise(self, s, c):          # model error known from an earlier stage
+        if self.MERR and c.get('errp') is not None: g = self.g; lo, hi, nb = math.log(1/80), math.log(.2), len(c['errp']); q = c['errp'].to(dev); v = ((torch.log(g.kr.clamp(min=1e-4)) - lo)/(hi - lo)*(nb - 1)).clamp(0, nb - 1.001); i = v.floor().long(); f = v - i; s.errp = q.clone(); s.ge = (1/torch.sqrt(1 + q[i]*(1 - f) + q[i + 1]*f)).to(f32)
+    def misfit(self, h, show=False):          # power of what the frames show and one wavefront per frame cannot describe (fmfbd.Solver.model_error): one curve per capture, halves together
+        if not self.MERR: return
+        for k, s in enumerate(self.S[h]):
+            self.sols[h].model_error(s, self.x[h].float())
+            if getattr(s, 'errp', None) is None: continue
+            self.caps[k]['errp'] = s.errp.clone()
+            if show and h == 0: i = [int((s.errk - 1/p).abs().argmin()) for p in (60, 40, 28, 19, 13, 10, 8)]; self.log(f'      {self.caps[k]["tag"]}: model error / camera noise at 60 40 28 19 13 10 8 px: ' + ' '.join(f'{float(s.errp[j]):.2f}' for j in i))
     def carry(self, old, AB=None):
         """after a change of the static transfer (blur common to all frames of a capture, old -> s.tr): the image changes by the inverse ratio, so that the expected frames stay the same"""
         g = self.g; eps = 1e-3
@@ -387,7 +397,7 @@ class Solve:
             for h in (0, 1): S[h][k] = self.session(c, self.segments(c, h, nmax), h); S[h][k].sd0, S[h][k].r0l, S[h][k].holdl = c.get('sd0'), c.get('r0l'), self.small or self.held(c)
         self.S = S; self.sols = [fm.Solver(S[h], self.sd, ostat=self.ost, static=self.stat) for h in (0, 1)]; nt = sum(s.n for q in S for s in q)
         for h in (0, 1):
-            for k, c in enumerate(self.caps): s = S[h][k]; self.start(s, self.sols[h], c); s.stat = c.get('stat', self.stat).clone(); s.c += s.stat - self.stat; s.lfm = c.get('lfm', 0.0); s.lf += s.lfm; s.eps = c.get('eps', 0.3); s.tr = c.get('tr', self.sols[h].T)
+            for k, c in enumerate(self.caps): s = S[h][k]; self.start(s, self.sols[h], c); s.stat = c.get('stat', self.stat).clone(); s.c += s.stat - self.stat; s.lfm = c.get('lfm', 0.0); s.lf += s.lfm; s.eps = c.get('eps', 0.3); s.tr = c.get('tr', self.sols[h].T); self.noise(s, c)
         torch.cuda.synchronize(); self.log(f'all frames on the GPU: {nt} in {time.time() - t0:.0f}s, GPU memory {torch.cuda.memory_allocated()/1e9:.2f} GB'); seg = lambda h: [torch.arange(s.n, device=dev).view(-1, s.T) for s in S[h]]; t1 = time.time(); X = [self.x[h].float() for h in (0, 1)]
         for h in (0, 1):
             sol = self.sols[h]; kw = dict(gen=self.gen, learn=False, gsb=128, accum=False, stats=False); sol.round_seg(X[h], seg(h), search=1, B=4, K0=16, wits=3, its=20, **kw)      # global search, twice: before and after the frames are registered
@@ -401,7 +411,7 @@ class Solve:
         for r in range(rounds):
             o_ = []; lam = self.smoothing() if auto and r in (1, 3) else lam; w = 1.0 if r <= max(fast, 1) else 1/(r - fast + 1)          # the statistics of the plain rounds at the end are averaged
             for h in (0, 1):
-                sol = self.sols[h]; ex = acc[h] if r < fast else None; A, B = sol.round_post(X[h], seg(h), nprop, L, gsb=128, gen=self.gen, learn=learn, lwarp=learn, acc=ex); fb = float(torch.exp(S[h][0].lf).mean()); A, B = A/fb, B/fb**2; o_.append(sol.nll); n = sum(s.n for s in S[h])
+                sol = self.sols[h]; self.misfit(h, r == rounds - 1); ex = acc[h] if r < fast else None; A, B = sol.round_post(X[h], seg(h), nprop, L, gsb=128, gen=self.gen, learn=learn, lwarp=learn, acc=ex); fb = float(torch.exp(S[h][0].lf).mean()); A, B = A/fb, B/fb**2; o_.append(sol.nll); n = sum(s.n for s in S[h])
                 for k, s in enumerate(S[h]): s.lf -= math.log(fb); q = (*self.pinned(h, s.w*s.AB[0]/fb, s.w*s.AB[1]/fb**2, s.n, q=True), s.n); p = self.stats.get((h, k), q); self.stats[(h, k)] = (p[0]*(1 - w) + w*q[0], p[1]*(1 - w) + w*q[1], s.n)
                 A = g.fromq(sum(self.stats[(h, k)][0] for k in range(len(S[h])))); B = g.fromq(sum(self.stats[(h, k)][1] for k in range(len(S[h])))); self.AB = getattr(self, 'AB', [None, None]); self.AB[h] = (A, B); xo = self.x[h]*fb; self.x[h] = mfbd.solve_object_admm(self.ob[h], A.to(torch.complex128), B.double(), self.x[h], lam, iters=300, tol=0, sig2=self.sig2)
                 if ex is not None: self.x[h] = ex.advance(xo, self.x[h], B, lam, S[h], [s.kept[3] for s in S[h]]).clamp(min=zero.get()[0]); (self.log(f'      {r}: ' + ex.show()) if h == 0 else None)
@@ -467,7 +477,7 @@ class Solve:
             self.col[ch] = dict(x=X, stats=st, sig2=SC[0][0].sig2); del SC; torch.cuda.empty_cache()
         zero.now = [1]; self.log(f'colour stage {time.time() - t0:.0f}s'); return self
     def dump(self, path):           # full solver state (per-frame parameters included), to restart experiments without the search
-        torch.save(dict(basis=self.o.B, x=self.x, stat=self.stat, r0=self.r0, caps=[{k: v for k, v in dict(c, exposed=True).items() if k in ('lamt', 'av', 'lfm', 'stat', 'U0', 'r0', 'tr', 'blur', 'fast', 'slow', 'r0h', 'eps', 'r0x', 'r0x0', 'exposed', 'known', 'sd', 'sd0', 'motion', 'Kmean', 'Ymean', 'C', 'err')} for c in self.caps], part=self.part, small=self.small, tau=self.tau, S=[[dict(idx=s.fr.idx, c=s.c, lf=s.lf, a=s.a, L=s.L, eps=getattr(s, 'eps', 0.3)) for s in S] for S in self.S], inputs=prov.record(self.before)), path); self.log(f'state -> {path}')
+        torch.save(dict(basis=self.o.B, x=self.x, stat=self.stat, r0=self.r0, caps=[{k: v for k, v in dict(c, exposed=True).items() if k in ('lamt', 'av', 'lfm', 'stat', 'U0', 'r0', 'tr', 'blur', 'fast', 'slow', 'r0h', 'eps', 'r0x', 'r0x0', 'exposed', 'known', 'sd', 'sd0', 'motion', 'Kmean', 'Ymean', 'C', 'err', 'errp')} for c in self.caps], part=self.part, small=self.small, tau=self.tau, S=[[dict(idx=s.fr.idx, c=s.c, lf=s.lf, a=s.a, L=s.L, eps=getattr(s, 'eps', 0.3)) for s in S] for S in self.S], inputs=prov.record(self.before)), path); self.log(f'state -> {path}')
     def restore(self, path):
         z = torch.load(path, weights_only=False); q = z.get('inputs'); self.before = [q] if q else None; self.log(f'state {path}: ' + (q['kind'] if q else 'NO RECORD of its origin: experiments only, not for a result')); self.x = z['x']; self.resumed = True; ob, nb = z.get('basis'), self.o.B; q = lambda c: self.o.enc(c if ob is None else c @ ob.to(dev).T) if (ob is None) != (nb is None) else c; z['stat'] = q(z['stat']); [c.__setitem__('stat', q(c['stat'])) for c in z['caps'] if 'stat' in c]; [p.__setitem__('c', q(p['c'])) for h in z['S'] for p in h]; self.stat = z['stat']; self.r0 = z['r0']; self.part, self.small, self.tau = z.get('part', self.part), z.get('small', self.small), z.get('tau', self.tau); self.set_turb(); self.tt0 = self.tt; self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev); keep = {c['tag']: i for i, c in enumerate(self.cfg0)}; self.S = [[], []]
         for h in (0, 1):
