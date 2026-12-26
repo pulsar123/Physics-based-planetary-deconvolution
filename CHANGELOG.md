@@ -1,5 +1,22 @@
 # Change log
 
+## 2026-12-26, second version
+
+### Added
+- Grain for the eye, optional and off by default: `GRAIN=1 render.py ...` writes a second picture, `..._asinh_grain.png`, with fine random grain, 1 % of full brightness in the
+  bright areas and less in dark ones (`show.dither`). FITS and TIFF files never contain it.
+- `render.py` writes the non-linear picture to look at, `..._asinh.png` (16 bit).
+
+### Changed
+- `fade.py`, `render.py`: edges are drawn no sharper than the telescope allows. The final beam is widened until the smoothing rule alone adds at most 0.5 % of the detail
+  finer than 50 px (`BEYOND=0.5`, new default; `BEYOND=inf`: as before). Very sharp edges beside smooth areas had made Saturn look painted.
+- `cleanroom.sh`: brings `show.py` along.
+- README: new Saturn picture (with grain) and its measurements.
+
+### Saturn, previous version -> this version (0.44 % noise)
+- Better: waviness of the outline .13 -> .11 px (globe) and .17 -> .16 px (rings); detail that comes from the smoothing rule instead of the frames 2.1 -> 0.5 %.
+- Worse, as intended: ring edge 8.5 -> 8.8 px, right limb 17.7 -> 18.2 px, depth of the Cassini division .57 -> .56 (right) and .59 -> .57 (left).
+
 ## 2026-12-26
 
 ### Added

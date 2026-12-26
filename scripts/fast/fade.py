@@ -4,7 +4,9 @@ What the rule took away - real detail and noise alike - is put back from the fra
 The noise then comes from the frames and looks like grain; noise that went through the rule looks patchy (calm areas with single blobs).
   w      flat noise: no frequency may carry more noise than a common level, w = min(1, level/(noise of the frames after the beam)); the level follows from the noise budget, for every colour
   beam   the finest one whose edges ring at most RING times the allowed noise.  The ringing (what no blur of the truth explains) is measured, not assumed: a test object (the picture itself with its edges made sharp, so that its truth is known) goes through
-         the same statistics, rule, share and beam, with errors of the blur as large as the tests of edgering.py leave open (3 % at coarse scales, 15 % at the telescope's limit)"""
+         the same statistics, rule, share and beam, with errors of the blur as large as the tests of edgering.py leave open (3 % at coarse scales, 15 % at the telescope's limit)
+         And: at most BEYOND % of the fine detail may be finer than the telescope's limit.  Such detail comes from the rule alone, and the rule can only draw it at strong edges: knife-sharp outlines beside areas
+         that end at the telescope's limit look painted (user's verdicts: 2 % painted, .5 % not).  A wider beam also leaves room in the noise budget, so more real detail is put back from the frames"""
 import math, numpy as np, torch; from scipy import ndimage as ndi; import image
 from fmfbd import dev
 f64 = torch.float64; ERR = (.03, .15); inf = float('inf')
@@ -39,11 +41,14 @@ class Fade:
             v.append(f(u))
             if v[-1] > v[-2]: break
         s.blur = q[int(np.argmin(v))]; return 100*min(v)/s.peak
-    def choose(s, N, ring, bmin, bmax=8., beam=None):          # table: beam tried, noise of the rule's picture alone, ringing, blur (px) that explains the test object best
+    def beyond(s, mu, b):         # what the rule alone has drawn finer than the telescope's limit, % of all detail finer than 50 px (green, all frames); noise of the frames near the limit does not count
+        T = s.gauss(b, s.k2); w = image.finer(s.share(mu, b)[:1].to(torch.complex128), s.F).real[0]; q = torch.full((T.shape[-1],), 2., device=dev, dtype=f64); q[0] = q[-1] = 1; P = lambda a: q*(a*T).abs()**2
+        return 100*float(P((1 - w)*s.X[0, 0])[s.k2 > s.lod**-2].sum()/P(torch.fft.rfft2(s.back(mu, b))[0, 0])[s.k2 > .02**2].sum())
+    def choose(s, N, ring, bmin, bmax=8., beam=None, most=inf):          # table: beam tried, noise of the rule's picture alone, ringing, blur (px) that explains the test object best
         s.table = []
         if beam: b = beam; mu, n0, n1 = s.level(N, b); return b, mu, s.ringing(mu, b), n0, n1
         s.table = []
-        def bad(b): mu, n0, n1 = s.level(N, b); r = s.ringing(mu, b); s.table.append((b, n0[0], r, s.blur)); return n0[0] > N or r > ring*N
+        def bad(b): mu, n0, n1 = s.level(N, b); r = s.ringing(mu, b); s.table.append((b, n0[0], r, s.blur)); return n0[0] > N or r > ring*N or (most < inf and s.beyond(mu, b) > most)
         lo, hi = bmin, bmax
         if not bad(bmin): hi = bmin
         else:

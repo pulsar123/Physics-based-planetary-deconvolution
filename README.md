@@ -4,7 +4,8 @@ Sharp images of planets from raw video frames, by modelling everything that blur
 
 ![Saturn, this code](images/saturn_best.png)
 
-*Saturn on 2026-11-20 with a 200 mm telescope, made by this code from 95 000 raw frames. Non-linear brightness (asinh).*
+*Saturn on 2026-11-20 with a 200 mm telescope, made by this code from 95 000 raw frames. Non-linear brightness (asinh), with the optional fine
+grain (`GRAIN=1`), which is made by the computer.*
 
 ## Purpose
 
@@ -17,7 +18,7 @@ deconvolution).
 - **No invented detail.** There is no picture of the planet and no trained network in the solver. A guard
   (`provenance.py`) stops the program if it opens anything but the raw captures, and every result lists the files it was made from.
   Detail beyond the telescope's resolution limit can only come from the two rules of the image step (see below), not from the frames.
-  `render.py` prints its share for every picture (this Saturn: 2 %; the picture of the first version: 0.01 %).
+  `render.py` prints its share for every picture and keeps what the rules alone draw below 0.5 % (`BEYOND`).
 - **Meant to be general:** other planets, the Moon, other telescopes and cameras. So far it has been tested on one
   night, one telescope and one camera only.
 
@@ -56,11 +57,16 @@ written by SharpCap next to them. Always start the programs from the main folder
 .venv/bin/python scripts/fast/render.py RUN_c 0.44 PICTURE
 ```
 
+The picture to look at is `PICTURE_n0.44_asinh.png` (16 bit, non-linear brightness). The FITS and TIFF files are linear.
+
 `--D` is the aperture in m, `--eps` the central obstruction as a fraction of it, `--pix` the image scale in arcsec per pixel.
 Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only) to fit 16 numbers of the blur. It has been tried on Saturn only; without it, give RUN to step 4.
 Several captures of the same target can be given, each with its own tag. `cleanroom.sh` runs steps 2 and 4 without
 network and with nothing but the raw frames in sight. The settings of the Saturn run are in `scripts/fast/saturn.json`.
 
+- **Grain (optional):** with `GRAIN=1` in front of step 4, a second picture `..._asinh_grain.png` is written. It has fine random grain, 1 % of full
+  brightness in the bright areas and less in dark ones (any other number works too). An enlarged picture has no texture below the telescope's limit, and without grain it can look painted.
+  The grain is made by the computer and carries no information. It is never added to the FITS and TIFF files.
 - **Natural colours:** `white.py` measures the colour of moonlight in a Moon capture. Put its two numbers into the settings file as `"white"`.
 - **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --north ANGLE` in step 1. The
   blur is then calibrated on the known apparent size of the planet. Leave out step 3. The way the picture ends at the finest scales (`FADE=1`)
@@ -106,6 +112,8 @@ Not modelled: the rotation of the planet during the captures.
   negative, and neighbouring *slopes* are similar except at edges.
 - **Weak smoothing, then back to the frames** (`fade.py`). The rule is as weak as the noise budget allows, at its weakest what lets one half of the frames
   predict the other half best. What it took away is then put back from the frames, frequency by frequency, until the budget is full.
+- **Edges no sharper than the rest** (`fade.py`). The smoothing rule can draw an edge finer than the telescope resolves, while texture that fine is
+  missing. Such a picture looks painted. The final beam is therefore widened until the rule alone adds at most 0.5 % of the fine detail.
 - **Ringing removed by its cause** (`aberr.py`). A leftover aberration of a few nm repeats every sharp edge as faint lines beside it. Its pattern is known
   from physics for every colour. 16 numbers, the same for all colours, are fitted in the empty sky beside the limb.
 - **Model error counts as noise.** What one wavefront per frame cannot describe is measured by scale and added to the noise of the wavefront fit.
@@ -128,17 +136,17 @@ with its PSF size set to 8 px by hand.
 ![Saturn, this code](images/saturn_best.png)
 
 *Both pictures are shown with the same non-linear brightness curve (asinh), colour reference (moonlight) and scale (0.053" per pixel; the BXT
-picture was enlarged twice).*
+picture was enlarged twice). The second one has the optional grain. The numbers below were measured without it.*
 
 Measured on the linear green images, in camera pixels of 0.105". The last column is a Saturn computed for that moment. It was used for checks only, never in the solution.
 
 | | AS!4 + BXT | This code | Computed Saturn |
 |---|---|---|---|
-| Depth of the Cassini division, right / left | .17 / .23 | **.57 / .59** | .75 / .76 |
-| Width of the ring edge | 13.0 px | **8.5 px** | 8.6 px |
-| Width of the globe's limb, left / right (10-90 %) | 39.0 / 32.1 px | **31.1 / 17.7 px** | 27.1 / 15.4 px |
-| Difference to the computed globe, left / right (rms) | 6.4 / 11.2 % | **1.2 / 1.8 %** | 0 |
-| Waviness of the outline, globe / rings (rms) | .14 / .89 px | **.13 / .17 px** | |
+| Depth of the Cassini division, right / left | .17 / .23 | **.56 / .57** | .75 / .76 |
+| Width of the ring edge | 13.0 px | **8.8 px** | 8.6 px |
+| Width of the globe's limb, left / right (10-90 %) | 39.0 / 32.1 px | **31.4 / 18.2 px** | 27.1 / 15.4 px |
+| Difference to the computed globe, left / right (rms) | 6.4 / 11.2 % | **1.3 / 1.8 %** | 0 |
+| Waviness of the outline, globe / rings (rms) | .14 / .89 px | **.11 / .16 px** | |
 
 To keep in mind:
 
@@ -150,8 +158,8 @@ To keep in mind:
 ## Remaining challenges
 
 - **Contrast of Saturn's finest detail.** Two checks disagree at 0.7": the power of the frames asks for about 1.4 times more contrast (`framepower.py`),
-  the sky beside the limb for none. The picture above is without that factor. Its Cassini division is less deep than in the first version (.57 against .67).
-- **Painted look.** Edges of rings and shadow are drawn very sharp beside areas that are nearly free of texture.
+  the sky beside the limb for none. The picture above is without that factor. Its Cassini division is less deep than in the first version (.56 against .67).
+- **Painted look.** Much weaker than before, now that edges are no sharper than the telescope allows. The grain hides the rest; it does not add detail.
 - **Dark ring inside the right limb** of Saturn, about 1 % deep. It is not an error of the telescope; the cause is unknown. Faint lines above the ring shadow
   are at least partly ringing.
 - **Faint glow and echo.** 1-3 % of extra light lies next to the outer edges of globe and rings, and the outermost edges are about 1 px too far out.
