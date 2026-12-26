@@ -31,6 +31,7 @@ def settings(path):                         # path: capture file or folder; look
     t = dict(l.strip().split('=', 1) for l in open(f, errors='replace') if '=' in l); g = lambda k: float(re.match(r'[-+0-9.]+', t[k]).group()) if k in t and re.match(r'[-+0-9.]+', t[k]) else None; o = {}
     if g('Gain') is not None: o['setting'] = g('Gain')
     if 'Exposure' in t: v = g('Exposure'); o['texp'] = v*(1e-3 if 'us' in t['Exposure'] or 'µs' in t['Exposure'] else 1 if 'ms' in t['Exposure'] else 1e3)
+    if g('White Bal (R)') and g('White Bal (B)'): o['wb'] = g('White Bal (G)') or 128; o['wbs'] = {'0': g('White Bal (R)'), '2': g('White Bal (B)')}          # colour factors x 128, applied by the camera
     if g('ActualFrameRate'): o['dt'] = 1000/g('ActualFrameRate')
     elif g('Duration') and g('FrameCount'): o['dt'] = 1000*g('Duration')/g('FrameCount')
     if 'StartCapture' in t: m = re.search(r'T(\d+):(\d+):([\d.]+)', t['StartCapture']); o['start'] = int(m[1])*3600 + int(m[2])*60 + float(m[3]) if m else 0.0
@@ -69,6 +70,15 @@ def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4,
         t = torch.as_tensor(buf).pin_memory().to(dev, non_blocking=True); o = []
         for a, b in G: cols = (x0 + b + 2*torch.arange(w, device=dev))[None] + torch.as_tensor(ox, device=dev)[:, None]; q = torch.gather(t[:, a::2], 2, cols[:, None].expand(-1, h, -1)).float(); q = q - (q[:, ::4, ::4].flatten(1).median(1).values if crop is None else q.mean((1, 2)))[:, None, None]; F = torch.fft.rfft2(q if crop is None else q*wy[:, None]*wx[None]); o.append(F[:, iy, ix]*torch.exp(-2j*math.pi*(KY*a + KX*b)))
         return torch.stack(o, 1), torch.as_tensor(np.stack([oy, ox], 1), device=dev, dtype=torch.float32)
+    def first(F, R, o=0.0, n=31):           # coarse shift of every frame, both greens together.  Faint targets: a frame far away from its neighbours in time is searched again near them
+        c = torch.zeros(len(F), h, w//2 + 1, dtype=torch.complex64, device=dev); c[:, iy, ix] = F*torch.conj(R)*wt; c = torch.fft.irfft2(c, s=(h, w)); g = lambda c: (lambda j: torch.stack([(j//w + h//2) % h - h//2, (j % w + w//2) % w - w//2], 1).float()*2)(c.flatten(1).argmax(1)); d = g(c)
+        if len(F) < n: return d, 0
+        from scipy.ndimage import median_filter
+        q = (d + o).cpu().numpy(); m = np.stack([median_filter(q[:, i], n, mode='nearest') for i in (0, 1)], 1); e = np.abs(q - m).max(1); lim = 12 + 4*float(np.median(e)); b = np.where(e > lim)[0]
+        for k in range(0, len(b), 256):
+            j = torch.as_tensor(b[k:k + 256], device=dev); u = torch.as_tensor(m[b[k:k + 256]], device=dev, dtype=torch.float32) - (o[j] if torch.is_tensor(o) else o); y = 2*((torch.arange(h, device=dev) + h//2) % h - h//2)[None] - u[:, :1]; x = 2*((torch.arange(w, device=dev) + w//2) % w - w//2)[None] - u[:, 1:]; H_, W_ = 2*h, 2*w
+            y, x = (y + H_//2) % H_ - H_//2, (x + W_//2) % W_ - W_//2; d[j] = g(torch.where((y.abs() < lim)[:, :, None] & (x.abs() < lim)[:, None], c[j], torch.full_like(c[j], -1e30)))
+        return d, len(b)
     def match(F, R, d=None, coarse=True):   # shift d (n, 2: y, x) that maximises the correlation of the frames with the reference spectrum R
         C = F*torch.conj(R)*wt
         if coarse: q = torch.zeros(len(C), h, w//2 + 1, dtype=torch.complex64, device=dev); q[:, iy, ix] = C; c = torch.fft.irfft2(q, s=(h, w)).flatten(1).argmax(1); d = torch.stack([(c//w + h//2) % h - h//2, (c % w + w//2) % w - w//2], 1).float()*2
@@ -83,15 +93,17 @@ def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4,
     S = np.zeros((N, 2, 2), np.float32); big = float(d.std(0).max()) > 0.02*min(H, W) or crop is not None; near = None
     if far is not None: near = far
     elif big: near = np.stack([np.interp(np.arange(N), ir, d[:, i].cpu().numpy()) for i in (0, 1)], 1)         # extended objects: the window follows the target
+    lost = 0
     for pas in range(2 if big else 1):
         if big: R2 = 0; m = 0
         for a in range(0, N, bs):
             idx = np.arange(a, min(a + bs, N)); f, o = load(idx, None if near is None else 2*np.round(near[idx]/2))
-            for k in range(2): dk = match(f[:, k], R) + o; S[idx, k] = dk.cpu().numpy()[:, ::-1]
+            d0, b_ = first(f.mean(1), R, o); lost += b_*(pas == 0); d0 = match(f.mean(1), R, d0, False)
+            for k in range(2): dk = match(f[:, k], R, d0, False); far_ = (dk - d0).abs().amax(1) > 6; dk = torch.where(far_[:, None], d0, dk) + o; S[idx, k] = dk.cpu().numpy()[:, ::-1]          # one green alone has lost the target: position from both
             if big and pas == 0: e = torch.as_tensor(S[idx].mean(1)[:, ::-1].copy(), device=dev) - o; R2 = R2 + (f.mean(1)*torch.exp(2j*math.pi*(e[:, :1]*KY + e[:, 1:]*KX))).sum(0); m += len(idx)
         if far is not None: c_ = S.mean(1)[:, ::-1] - far; c_ = c_ - np.median(c_, 0); bad = (np.abs(c_).max(1) > 16) | (np.abs(S[:, 0] - S[:, 1]).max(1) > 4); S[bad] = (far[bad] + np.median(S.mean(1)[:, ::-1] - far, 0))[:, None, ::-1]; log(f'   {int(bad.sum())} frames without a clear match: position from the whole frame')
         if big and pas == 0: R = R2/m; near = S.mean(1)[:, ::-1].astype(float)
-    os.close(fd); S -= S.mean((0, 1)); e = (S[:, 0] - S[:, 1]).std(0)/2; log(f'registration of {N} frames in {time.time() - t0:.0f}s: motion rms x {S[..., 0].std():.2f} y {S[..., 1].std():.2f} px, noise of a position x {e[0]:.3f} y {e[1]:.3f} px')
+    os.close(fd); S -= S.mean((0, 1)); e = (S[:, 0] - S[:, 1]).std(0)/2; log(f'registration of {N} frames in {time.time() - t0:.0f}s: motion rms x {S[..., 0].std():.2f} y {S[..., 1].std():.2f} px, noise of a position x {e[0]:.3f} y {e[1]:.3f} px' + (f'; {lost} frames searched again near their neighbours' if lost else ''))
     if out: np.savez(out, shift=S)
     return S
 if __name__ == '__main__':

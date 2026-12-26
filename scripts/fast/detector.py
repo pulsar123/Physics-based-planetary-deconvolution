@@ -8,6 +8,8 @@
       dark sky of every capture looked as if 0.2-0.4 electrons per pixel fell on it, whatever the exposure.  dark() measures the share in the darkest corner of the capture itself.
 Measured on the captures of 2026-11-20 (Session 15): the rule and thr = 4.0 DN reproduce all rank statistics of neighbouring pixels in every capture and colour;
 the gain then agrees between R, G, B and follows the camera's setting (0.1 dB units)."""
+import os
+from concurrent.futures import ThreadPoolExecutor
 import math, ctypes, numpy as np, torch
 dev = 'cuda'; f32 = torch.float32; THR = 4.0; G484 = 1.76; R_E, B_E = 0.8, 2.6; R2, SHARE = 1.7, 0.10      # SV705C / IMX585, 8-bit mode; read noise and offset in electrons; the noisier reads: width (electrons) and usual share
 def rule(x, thr):                  # the camera's hot-pixel rule on one Bayer lattice (last two axes)
@@ -20,17 +22,23 @@ class Plain:                      # raw values taken at face value (unit weights
 class Detector:
     def __init__(self, g, r=R_E, b=None, thr=-1.0, wb=1.0, share=0.0): self.share = float(share); self.g, self.r, self.b, self.wb = float(g), float(r), float(B_E*g if b is None else b), float(wb); self.thr = float(thr*wb) if thr is not None and thr >= 0 else -1.0       # g, b, thr in output DN (after white balance)
     @classmethod
-    def sv705c(cls, setting, wb=128, r=R_E, b_e=B_E, g484=G484, share=0.0): g = g484*10**((setting - 484)/200)*wb/128; return cls(g, r, b_e*g, THR, wb/128, share)
+    def sv705c(cls, setting, wb=128, r=R_E, b_e=B_E, g484=G484, share=0.0, rule=True): g = g484*10**((setting - 484)/200)*wb/128; return cls(g, r, b_e*g, THR if rule else -1.0, wb/128, share)          # b_e: electrons below zero (negative: bias above zero); rule: hot-pixel removal of the camera is on
     @property
     def parts(self): return [(1.0, self.r)] if self.share <= 0 else [(1 - self.share, self.r), (self.share, max(R2, self.r))]          # the read noise: shares and widths (electrons)
     @staticmethod
     def corner(raw, n=400, box=100):          # raw: capture (frames, rows, columns) -> the darkest corner of the frames (n, box, box)
         N, FH, FW = raw.shape; ix = np.unique(np.linspace(0, N - 1, n).astype(int)); y1, x1 = (FH - box)//2*2, (FW - box)//2*2; c = np.empty((4, len(ix), box, box), np.uint8)
-        for i, j in enumerate(ix): f = np.asarray(raw[j]); c[0, i], c[1, i], c[2, i], c[3, i] = f[:box, :box], f[:box, x1:x1 + box], f[y1:y1 + box, :box], f[y1:y1 + box, x1:x1 + box]
+        def get(i): f = np.asarray(raw[ix[i]]); top, bot = f[:box], f[y1:y1 + box]; return i, top, bot
+        def read(i):          # only the rows that are needed, straight from the file (several frames at a time)
+            q = np.empty((2, box, FW), np.uint8); [os.preadv(fd, [memoryview(q[k])], raw.offset + (int(ix[i])*FH + y)*FW) for k, y in enumerate((0, y1))]; return i, q[0], q[1]
+        plain = isinstance(raw, np.memmap) and raw.base is not None and raw.dtype == np.uint8 and raw.flags.c_contiguous and raw.filename and raw.ndim == 3; fd = os.open(raw.filename, os.O_RDONLY) if plain else None
+        with ThreadPoolExecutor(8) as ex:
+            for i, top, bot in ex.map(read if plain else get, range(len(ix))): c[0, i], c[1, i], c[2, i], c[3, i] = top[:, :box], top[:, x1:x1 + box], bot[:, :box], bot[:, x1:x1 + box]
+        if plain: os.close(fd)
         return c[int(np.argmin(c.mean((1, 2, 3))))]
     def dark(self, q, sub):       # q: corner(), sub: (row, column) of this colour in the 2 x 2 cell.  Share of noisier reads that explains the darkest corner of the frames
         best = q[:, sub[0]::2, sub[1]::2]
-        self.zeros = float((best == 0).mean()); q = best; c = q[:, 1:-1, 1:-1]; alone = np.maximum(np.maximum(q[:, :-2, 1:-1], q[:, 2:, 1:-1]), np.maximum(q[:, 1:-1, :-2], q[:, 1:-1, 2:])) == 0; self.hist = np.bincount(c[alone], minlength=256).astype(float); return self.tail()
+        self.zeros = float((best == 0).mean()); self.level = float(best.mean()) + 0.5*float(best.mean() > 1); q = best; c = q[:, 1:-1, 1:-1]; alone = np.maximum(np.maximum(q[:, :-2, 1:-1], q[:, 2:, 1:-1]), np.maximum(q[:, 1:-1, :-2], q[:, 1:-1, 2:])) == 0; self.hist = np.bincount(c[alone], minlength=256).astype(float); return self.tail()
     def tail(self):                # the share for the present offset
         h = getattr(self, 'hist', None); self._t = self._i = self._l = None
         if h is None or self.zeros < 0.9: self.share = SHARE if h is not None else self.share; return self           # no dark corner (target fills the frame, bright sky, or a camera that does not clip): the usual share

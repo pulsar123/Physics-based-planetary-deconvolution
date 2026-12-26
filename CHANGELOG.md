@@ -1,5 +1,25 @@
 # Change log
 
+## 2026-12-26, third version
+
+### Changed
+- Finding the basics is 7 times faster (Saturn, four captures: telescope aberrations and seeing 263 -> 38 s), with the same result. `speckle.py` runs all random starts of a
+  capture in one batch, `solve.py` refines all candidates together and counts equal ones once, `turb.py` and `aniso.py` compute their tables on the GPU.
+- New CUDA kernels: derivatives of the blur (`pk_jac` in `pupil.cu`) and a batched L-BFGS step (`lbfgs.cu`), equal to the old code to 3e-7. `FASTK=0` uses the old code.
+- `solve.py` uses the CUDA kernels of `image.py` for its picture steps instead of code compiled at every start (`OLDPIC=1`: as before), and looks for the smoothing strength only near the
+  last one.
+- Whole Saturn solution: 22.7 -> 18.4 minutes (start 4.8 -> 1.1, learning and sampling 4.0 -> 2.9, red and blue 2.7 -> 2.3).
+
+### Added
+- Cameras with a raised black level: `solve.py` notices that the dark sky is not clipped at zero and reads its level. `newtarget.py --hotfilter off`: the hot-pixel removal of the
+  camera was off. White-balance factors are read from SharpCap's text file.
+- `rawio.py`: the position of a faint target is searched with both green pixels together, and once more near its neighbours in time when a frame disagrees with them.
+
+### Saturn, previous version -> this version
+- The same picture: solutions differ by 0.4 % rms, the two halves of the frames by 1.2 %. Aberrations agree to 2-5 nm. The finished
+  pictures differ by 0.15 % rms, a third of the noise budget.
+- The stage with all frames did not get faster (11.2 and 12.1 minutes in one run each); the GPU was already busy there.
+
 ## 2026-12-26, second version
 
 ### Added

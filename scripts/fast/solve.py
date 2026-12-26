@@ -10,8 +10,11 @@ config: {"telescope": {"D": 0.2, "eps": 0.465, "pix": 0.1054}, "crop": [y0, x0, 
 Writes data/fast_{label}.npz: per half object, statistics A, B on the working grid, learned parameters."""
 import sys, os, json, time, types, math, numpy as np, torch
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
-import rawio, detector, zero, mfbd, fmfbd as fm, turb, aniso, motion, refraction, exchange, moons, speckle, provenance as prov; from fmfbd import dev; from detector import Detector
-f32 = torch.float32; E = os.environ
+import rawio, detector, zero, mfbd, image, fmfbd as fm, turb, aniso, motion, refraction, exchange, moons, speckle, provenance as prov; from fmfbd import dev; from detector import Detector
+f32 = torch.float32; E = os.environ; GSB = int(E.get('GSB', 128))          # rows of consecutive frames that are worked on together (512: no faster, the GPU is busy already)
+def picture(ob, A, B, x0, lam, iters, sig2):         # best picture of one colour for the statistics A, B (image.solve: CUDA kernels); goes on from the state of the previous call of the same half
+    if int(E.get('OLDPIC', 0)): return mfbd.solve_object_admm(ob, A.to(torch.complex128), B.double(), x0, lam, iters=iters, tol=0, sig2=sig2)
+    x = image.solve(A[None, None], B[None, None], [sig2], [lam], x0[None, None].float(), iters=iters, warm=ob._admm, keep=True); ob._admm = image.solve.state; return x[0, 0]
 class Anderson:
     """fixed-point accelerator for a vector p = G(p)"""
     def __init__(self, m=5, reg=1e-3, lim=0.02): self.m, self.reg, self.lim, self.X, self.G = m, reg, lim, [], []
@@ -36,7 +39,7 @@ class Solve:
     def places(self):                # window position and segment length of every capture; captures are aligned to the first by their quick stacks
         ref = None
         for c in self.caps:
-            c['det'] = Detector.sv705c(c['setting'], c.get('wb', 128)) if 'setting' in c else Detector(c['gain'], c.get('read_e', c.get('read', 0)/c['gain']), c.get('b', c.get('black', 0)), c.get('thr', -1.0), c.get('wb', 128)/128)
+            c['det'] = Detector.sv705c(c['setting'], c.get('wb', 128), rule=c.get('hotfilter', True)) if 'setting' in c else Detector(c['gain'], c.get('read_e', c.get('read', 0)/c['gain']), c.get('b', c.get('black', 0)), c.get('thr', -1.0), c.get('wb', 128)/128)
             c['path'] = c.get('path', f'data/{c["tag"]}.npy'); a = rawio.open_raw(c['path']); c['N'], self.FH, self.FW = a.shape; c['reg'] = np.load(f'data/reg_{c["tag"]}.npz')['shift'].astype(np.float64).mean(1)[:, ::1]; c['T'] = c.get('T', 32 if c['dt'] < 12 else 16 if c['dt'] < 60 else 1); r = c['reg']; c['ref'] = r.mean(0)
             if len(self.caps) == 1: self.log(f'capture {c["tag"]}: {c["N"]} frames, segments of {c["T"]}; {c["det"]}'); return
             q = np.linspace(0, c['N'] - 1, 192).astype(int); st = 0
@@ -55,14 +58,16 @@ class Solve:
             if self.g.open:          # the target fills the frame: usual camera values
                 c['share'] = {ch: detector.SHARE for ch in wbs}; c['det'] = self.detector(c, 1)
                 lv = {ch: zero.level(c['path'], fm.lattices(ch), self.detector(c, ch)) for ch in wbs}; zero.LEVEL = {ch: min(v[0], zero.LEVEL.get(ch, 1e9)) for ch, v in lv.items()} if int(E.get('ZERO', 0)) else {}; self.log(f'   {c["tag"]}: flat dark area {100*lv[1][1]:.1f} % of the frame; brightness of "no light" there: green {lv[1][0]:.2f} red {lv[0][0]:.2f} blue {lv[2][0]:.2f}'); continue
-            t0 = time.time(); a = Detector.corner(rawio.open_raw(c['path'])); ds = {ch: Detector.sv705c(c['setting'], wb).dark(a, fm.lattices(ch)[0]) for ch, wb in wbs.items()}
+            t0 = time.time(); a = Detector.corner(rawio.open_raw(c['path'])); ds = {ch: Detector.sv705c(c['setting'], wb, rule=c.get('hotfilter', True)).dark(a, fm.lattices(ch)[0]) for ch, wb in wbs.items()}
+            if max(d.zeros for d in ds.values()) < 0.2:          # bias of the camera raised: the dark sky is above 0 and gives its level directly
+                c['bes'] = {ch: -d.level/d.g for ch, d in ds.items()}; c['share'] = {ch: detector.SHARE for ch in ds}; c['det'] = self.detector(c, 1); self.log(f'   {c["tag"]}: the dark sky is not clipped: level green {ds[1].level:.1f}, red {ds[0].level:.1f}, blue {ds[2].level:.1f} DN'); continue
             if min(d.zeros for d in ds.values()) < 0.9: c['share'] = {ch: d.share for ch, d in ds.items()}; c['det'] = ds[1]; self.log(f'   {c["tag"]}: no dark corner in the frames, usual camera values'); continue
             b = {}; ix = np.unique(np.linspace(0, c['N'] - 1, n).astype(int))
             for ch, d in ds.items(): fr = fm.Frames(c['path'], c['reg'], ix, self.crop, ch, ref=c['ref']); b[ch] = d.offset(fr.D[:, 0].contiguous()); del fr
             c['be'] = float(np.mean(list(b.values())))
             for ch, d in ds.items(): d.b = c['be']*d.g; d.tail(); c['share'][ch] = d.share
             c['det'] = ds[1]; torch.cuda.empty_cache(); self.log(f'   {c["tag"]}: camera from its own dark and dim pixels: offset {c["be"]:.2f} e (green {b[1]:.2f}, red {b[0]:.2f}, blue {b[2]:.2f}), noisier reads ' + ' '.join(f'{100*c["share"][ch]:.0f}' for ch in (1, 0, 2)) + f' %   [{time.time() - t0:.1f}s]')
-    def detector(self, c, ch): wbs = {1: c.get('wb', 128), **{int(k): v for k, v in c.get('wbs', {0: 158, 2: 243}).items()}}; return Detector.sv705c(c['setting'], wbs[ch], b_e=c.get('be', detector.B_E), share=c.get('share', {}).get(ch, 0.0)) if 'setting' in c else c['det']
+    def detector(self, c, ch): wbs = {1: c.get('wb', 128), **{int(k): v for k, v in c.get('wbs', {0: 158, 2: 243}).items()}}; return Detector.sv705c(c['setting'], wbs[ch], b_e=c.get('bes', {}).get(ch, c.get('be', detector.B_E)), share=c.get('share', {}).get(ch, 0.0), rule=c.get('hotfilter', True)) if 'setting' in c else c['det']
     def segments(self, c, half, nfr=None, usable=None):   # rows of consecutive frames; halves = alternate segments
         T = c['T']; k = np.arange(half, c['N']//T, 2)
         if nfr is not None and nfr//T < len(k): k = k[np.unique(np.linspace(0, len(k) - 1, nfr//T).astype(int))]
@@ -77,7 +82,7 @@ class Solve:
         m = getattr(sol, 'bent', None); g = self.g
         if m is None or not hasattr(self.gp, 'cell'): return 0.0
         F = self.gp.field(m[None], torch.zeros(1, 2, device=dev))[0].permute(2, 0, 1)[None]; u = torch.nn.functional.interpolate(F, size=(g.Hf, g.Wf), mode='bilinear', align_corners=True)[0].double(); x = self.x[h].double(); e = sum((torch.roll(x, -1, k) - x)**2 for k in (0, 1)); return float(((u**2).sum(0)*e).sum().div(2*e.sum()).sqrt())
-    def osolve(self, h, A, B, x0, it, nfr, sig2): return mfbd.solve_object_admm(self.ob[h], A.to(torch.complex128), B.double(), x0, self.lam*nfr/480, iters=it, tol=0, sig2=sig2)
+    def osolve(self, h, A, B, x0, it, nfr, sig2): return picture(self.ob[h], A, B, x0, self.lam*nfr/480, it, sig2)
     def startup(self, n=8192, starts=8, brute=24, ncand=3):
         """telescope aberrations, turbulence strength per radial order and strength of the distant layer of every capture, measured from the frame-to-frame fluctuations alone (speckle.py: the
         object cancels), global search.  A satellite or star found near the target (moons.py) joins the fit: its image shows the PSF directly.  Without one: many more random starts.
@@ -110,15 +115,23 @@ class Solve:
         for q in cand[1:]:
             if len(keep) < (1 if have else ncand) and q[0] < cand[0][0] + 0.5 and min(float((q[2] - r[2]).norm()) for r in keep) > 0.030: keep.append(q)
         z_ = lambda s: ' '.join(f'Z{j} {float(s[j - 2])*1e3:+.0f}' for j in range(4, 12)); self.log(f'   {len(keep)} different solution(s) within 0.5 nats/frame of the best: ' + ' | '.join(f'{q[0]:.2f}: {z_(q[2])}' for q in keep)); out = []
-        for q in keep:                   # refined per capture, with more random wavefronts
-            st = []; cs = []
-            for (c, D, m, b, w), oe in zip(fits, os_):
-                m2 = speckle.Model(oe, [D], self.tt.sd, M=3072, seed=4); th = b[0][1].clone(); sg = min((-1.0, 1.0), key=lambda v: float((torch.where(even, v*q[2], q[2])[m.js]/0.02 - th[:len(m.js)]).norm())); th[:len(m.js)] = torch.where(even, sg*q[2], q[2])[m.js]/0.02; th, f, _ = speckle.polish(m2, th, 30); s_, e, r = m2.split(th); s_ = up(s_); sd = self.sd*(e @ m2.sel); sd[:2] = self.sd[:2]; st.append(s_*w/W); rr = float(torch.stack([e[m2.ns.index(v)] for v in (3, 4, 5)]).log().mean().exp()); cs.append(dict(sd=sd, av=self.gp.av0(float(r)**(-6/5)) if hasattr(self.gp, 'av0') else None, r0=self.r0*rr**(-6/5))); self.log(f'   {c["tag"]}: misfit {f:.2f} nats/frame; ' + m2.show(th) + f'; r0 {cs[-1]["r0"]*100:.1f} cm')
-            out.append((sum(st), cs))
+        fine = []
+        for (c, D, m, b, w), oe in zip(fits, os_):          # refined per capture, with more random wavefronts; all candidates together
+            m2 = speckle.Model(oe, [D], self.tt.sd, M=3072, seed=4); TH = []
+            for q in keep: th = b[0][1].clone(); sg = min((-1.0, 1.0), key=lambda v: float((torch.where(even, v*q[2], q[2])[m.js]/0.02 - th[:len(m.js)]).norm())); th[:len(m.js)] = torch.where(even, sg*q[2], q[2])[m.js]/0.02; TH.append(th)
+            fine.append((m2, speckle.polish_all(m2, TH, 30)))
+        for iq, q in enumerate(keep):
+            st = []; cs = []; ft = 0.0
+            for (c, D, m, b, w), (m2, R_) in zip(fits, fine):
+                f, th = R_[iq]; ft += w/W*float(f); s_, e, r = m2.split(th); s_ = up(s_); sd = self.sd*(e @ m2.sel); sd[:2] = self.sd[:2]; st.append(s_*w/W); rr = float(torch.stack([e[m2.ns.index(v)] for v in (3, 4, 5)]).log().mean().exp()); cs.append(dict(sd=sd, av=self.gp.av0(float(r)**(-6/5)) if hasattr(self.gp, 'av0') else None, r0=self.r0*rr**(-6/5))); self.log(f'   {c["tag"]}: misfit {f:.2f} nats/frame; ' + m2.show(th) + f'; r0 {cs[-1]["r0"]*100:.1f} cm')
+            out.append((sum(st), cs, ft))
+        out.sort(key=lambda q: q[2]); one = [out[0]]; [one.append(q) for q in out[1:] if min(float((q[0] - r[0]).norm()) for r in one) > 0.030]          # starts that led to the same solution (closer than 30 nm rms) count once
+        if len(one) < len(out): self.log(f'   refined: {len(one)} different solution(s) left')
+        out = one
         self.own = []
         if self.g.open:                  # best fit of every capture on its own: candidates of contest()
-            for (c, D, m, b, w), oe in zip(fits, os_): m2 = speckle.Model(oe, [D], self.tt.sd, M=3072, seed=4); th, f, _ = speckle.polish(m2, b[0][1].clone(), 30); self.own.append((f'{c["tag"]} alone', up(m2.split(th)[0])))
-        del fits; torch.cuda.empty_cache(); use = lambda q: (setattr(self, 'stat', o.enc(q[0])), [c.update(v) for c, v in zip(self.caps, q[1])])
+            for (c, D, m, b, w), oe in zip(fits, os_): m2 = speckle.Model(oe, [D], self.tt.sd, M=3072, seed=4); f, th = speckle.polish_all(m2, [b[0][1]], 30)[0]; self.own.append((f'{c["tag"]} alone', up(m2.split(th)[0])))
+        del fits, fine, m2; torch.cuda.empty_cache(); use = lambda q: (setattr(self, 'stat', o.enc(q[0])), [c.update(v) for c, v in zip(self.caps, q[1])])
         if len(out) > 1: v = [self.trial(q, use) for q in out]; i = int(np.argmin(v)); self.log('   raw frames, -log evidence per frame relative to the best: ' + ' '.join(f'{x - v[i]:.1f}' for x in v)); out = [out[i]]
         use(out[0]); self.log(f'start [{time.time() - t0:.0f}s]: ' + z_(o.dec(self.stat))); return self
     def contest(self, sub=256, rounds=15):
@@ -187,10 +200,15 @@ class Solve:
             p = q*torch.exp(2j*math.pi*(ky*d[0] + kx*d[1])); u, v = p.imag, p.real; gr = -torch.stack([(u*ky).sum(), (u*kx).sum()]); a, b, c = -(v*ky**2).sum(), -(v*ky*kx).sum(), -(v*kx**2).sum(); det = a*c - b*b
             if not (float(det) > 0 and float(a) < 0): break
             d = d + torch.stack([-(c*gr[0] - b*gr[1])/det, -(a*gr[1] - b*gr[0])/det])/(2*math.pi)
-        A[1, 0] = A[1, 0]*torch.exp(2j*math.pi*(ky*d[0] + kx*d[1])) if float(d.abs().max()) < 3 else A[1, 0]; LG = [0.003*2.5**i for i in range(11)]; n = len(LG); x0 = torch.stack([v.float() for v in self.x])[:, None]
-        X = image.solve(A.repeat(n, 1, 1, 1), B.repeat(n, 1, 1, 1), [s2], [l for l in LG for _ in (0, 1)], x0.repeat(n, 1, 1, 1), iters=1500); v = []
-        for j in range(n): F = [torch.fft.rfft2(X[2*j + h, 0].double()) for h in (0, 1)]; v.append(sum(float(((0.5*B[1 - h, 0]*F[h].abs()**2 - (F[h].conj()*A[1 - h, 0]).real)*w).sum())/(g.Hf*g.Wf)/(2*s2) for h in (0, 1)))
-        v = np.array(v); j = int(np.argmin(v)); u = math.log(LG[j]) + (math.log(2.5)*0.5*(v[j - 1] - v[j + 1])/max(v[j - 1] - 2*v[j] + v[j + 1], 1e-9) if 0 < j < n - 1 else 0.0); self.lamo = keep*math.exp(u)
+        A[1, 0] = A[1, 0]*torch.exp(2j*math.pi*(ky*d[0] + kx*d[1])) if float(d.abs().max()) < 3 else A[1, 0]; LG = [0.003*2.5**i for i in range(11)]; x0 = torch.stack([v.float() for v in self.x])[:, None]
+        def score(js, its, warm=None):          # how well the picture of one half, made with these strengths, predicts the other half
+            n = len(js); X = image.solve(A.repeat(n, 1, 1, 1), B.repeat(n, 1, 1, 1), [s2], [LG[i] for i in js for _ in (0, 1)], x0.repeat(n, 1, 1, 1), iters=its, warm=warm, keep=True); F = torch.fft.rfft2(X[:, 0].double()).view(n, 2, g.Hf, -1)
+            return ((0.5*B[[1, 0], 0]*F.abs()**2 - (F.conj()*A[[1, 0], 0]).real)*w).sum((1, 2, 3)).div(g.Hf*g.Wf*2*s2).cpu().numpy(), image.solve.state
+        o = getattr(self, 'near', None); v = np.full(len(LG), np.inf)          # later calls: only the strengths around the last best one, going on from their pictures
+        if o is not None: js = o[0]; v[js], st = score(js, 1500 if o[1] is None else 400, o[1]); k = int(np.argmin(v)); ok = js[0] < k < js[-1] or k in (0, len(LG) - 1)
+        if o is None or not ok: js = list(range(len(LG))); v[js], st = score(js, 1500); k = int(np.argmin(v))
+        nj = list(range(max(min(k - 1, len(LG) - 3), 0), min(max(k + 1, 2), len(LG) - 1) + 1)); m = [js.index(q) for q in nj] if set(nj) <= set(js) else None; r_ = None if m is None else torch.tensor([2*q + h for q in m for h in (0, 1)], device=dev); self.near = (nj, None if m is None else tuple(q[r_].contiguous() for q in st)); image.solve.state = None; n = len(LG)
+        j = int(np.argmin(v)); u = math.log(LG[j]) + (math.log(2.5)*0.5*(v[j - 1] - v[j + 1])/max(v[j - 1] - 2*v[j] + v[j + 1], 1e-9) if 0 < j < n - 1 else 0.0); self.lamo = keep*math.exp(u)
         if verbose: self.log(f'      smoothness strength that predicts the other half best: {math.exp(u):.3f} (used in the solver: {self.lamo:.3f}); halves apart by {float(d[0]):+.2f} {float(d[1]):+.2f} px')
         return self.lamo
     def trial(self, q, use, nsub=128, rounds=2):         # how well does a start explain a few raw frames?
@@ -360,7 +378,7 @@ class Solve:
                 A, B = sol.round_post(self.x[h].float(), [torch.arange(s.n, device=dev).view(-1, s.T) for s in S], nprop=nprop, L=L, gsb=128, gen=self.gen, lwarp=rd > 1, acc=ex); fb = float(torch.exp(S[0].lf).mean()); A, B = A/fb, B/fb**2
                 for s in S: s.lf -= math.log(fb)
                 A, B = self.pinned(h, A, B, S[0].n)
-                g_ = 1.0 if rd < burn else 1/(rd - burn + 1); AB[h] = (A, B) if AB[h] is None else (AB[h][0] + g_*(A - AB[h][0]), AB[h][1] + g_*(B - AB[h][1])); n = sum(s.n for s in S); xo = self.x[h]*fb; self.x[h] = mfbd.solve_object_admm(self.ob[h], AB[h][0].to(torch.complex128), AB[h][1].double(), self.x[h]*fb if rd < 2 else self.x[h], lam, iters=200, tol=0, sig2=S[0].sig2); o_.append(sol.nll)
+                g_ = 1.0 if rd < burn else 1/(rd - burn + 1); AB[h] = (A, B) if AB[h] is None else (AB[h][0] + g_*(A - AB[h][0]), AB[h][1] + g_*(B - AB[h][1])); n = sum(s.n for s in S); xo = self.x[h]*fb; self.x[h] = picture(self.ob[h], *AB[h], self.x[h]*fb if rd < 2 else self.x[h], lam, 200, S[0].sig2); o_.append(sol.nll)
                 if ex is not None: self.x[h] = ex.advance(xo, self.x[h], AB[h][1], lam, S, [s.kept[3] for s in S]).clamp(min=zero.get()[0]); (self.log(f'      {rd}: ' + ex.show()) if h == 0 and (rd < 8 or rd % 5 == 4) else None)
             self.share()
             if not all(c.get('known') for c in self.caps) and (rd in (1, 3, 5, 8) or rd % 6 == 5 or (long and rd > 1 and rd % 2)): old = [self.totals(h) for h in (0, 1)]; (self.halo(AB, lam, verbose=True) if long and rd > 1 else None); self.seeing(768 if rd + 6 < rounds else 4096, verbose=rd in (4, rounds - 1) or rd % 18 == 17); self.carry(old, AB)          # the last one stays for all frames: averaged over more wavefronts
@@ -392,7 +410,7 @@ class Solve:
         """all frames of every capture, green light, all of them in GPU memory: the sampler starts every frame from the shared parameters of the learning stage (burn rounds with
         the object fixed), then EM rounds of the object with all frames, the first ones (fast) with the accelerator of exchange.py: the object of the learning stage carries the noise of its
         few frames, and plain rounds remove it only slowly in the directions that the wavefronts can absorb.  Statistics per half and capture are kept for the final restoration"""
-        g = self.g; t0 = time.time(); self.S = self.sols = None; torch.cuda.empty_cache(); S = [[None]*len(self.caps) for _ in (0, 1)]; self.tt0 = getattr(self, 'tt0', self.tt); self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev)
+        g = self.g; t0 = time.time(); self.S = self.sols = None; self.near = (self.near[0], None) if getattr(self, 'near', None) else None; torch.cuda.empty_cache(); S = [[None]*len(self.caps) for _ in (0, 1)]; self.tt0 = getattr(self, 'tt0', self.tt); self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev)
         for k, c in enumerate(self.caps):
             for h in (0, 1): S[h][k] = self.session(c, self.segments(c, h, nmax), h); S[h][k].sd0, S[h][k].r0l, S[h][k].holdl = c.get('sd0'), c.get('r0l'), self.small or self.held(c)
         self.S = S; self.sols = [fm.Solver(S[h], self.sd, ostat=self.ost, static=self.stat) for h in (0, 1)]; nt = sum(s.n for q in S for s in q)
@@ -400,20 +418,20 @@ class Solve:
             for k, c in enumerate(self.caps): s = S[h][k]; self.start(s, self.sols[h], c); s.stat = c.get('stat', self.stat).clone(); s.c += s.stat - self.stat; s.lfm = c.get('lfm', 0.0); s.lf += s.lfm; s.eps = c.get('eps', 0.3); s.tr = c.get('tr', self.sols[h].T); self.noise(s, c)
         torch.cuda.synchronize(); self.log(f'all frames on the GPU: {nt} in {time.time() - t0:.0f}s, GPU memory {torch.cuda.memory_allocated()/1e9:.2f} GB'); seg = lambda h: [torch.arange(s.n, device=dev).view(-1, s.T) for s in S[h]]; t1 = time.time(); X = [self.x[h].float() for h in (0, 1)]
         for h in (0, 1):
-            sol = self.sols[h]; kw = dict(gen=self.gen, learn=False, gsb=128, accum=False, stats=False); sol.round_seg(X[h], seg(h), search=1, B=4, K0=16, wits=3, its=20, **kw)      # global search, twice: before and after the frames are registered
+            sol = self.sols[h]; kw = dict(gen=self.gen, learn=False, gsb=GSB, accum=False, stats=False); sol.round_seg(X[h], seg(h), search=1, B=4, K0=16, wits=3, its=20, **kw)      # global search, twice: before and after the frames are registered
             for r in range(burn):
                 if r == 1: sol.round_seg(X[h], seg(h), search=1, B=2, K0=8, wits=1, its=20, **kw)
-                sol.round_post(X[h], seg(h), nprop, L, gsb=128, gen=self.gen, learn=False, lwarp=False, accum=False, stats=r == burn - 1, wits=2 if r < 2 else 1)
+                sol.round_post(X[h], seg(h), nprop, L, gsb=GSB, gen=self.gen, learn=False, lwarp=False, accum=False, stats=r == burn - 1, wits=2 if r < 2 else 1)
             self.log(f'half {h}: nll {sol.nll:.1f} (' + ' '.join(f'{s.nl_:.0f}' for s in S[h]) + ') acceptance ' + ' '.join(f'{v:.2f}' for v in sol.acc.values()) + f'   [{time.time() - t1:.0f}s]')
         self.em(rounds, nprop, L, lam, learn, fast, probe); torch.cuda.synchronize(); self.log(f'all-frame stage {time.time() - t0:.0f}s ({(time.time() - t0)/nt*1e3:.2f} ms per frame), GPU memory peak {torch.cuda.max_memory_allocated()/1e9:.1f} GB' + ('  ' + ' '.join(f'{q} {sum(z.tm.get(q, 0) for z in self.sols):.0f}' for q in self.sols[0].tm) if fm.Solver.timing else '')); return self
     def em(self, rounds=5, nprop=6, L=6, lam=None, learn=True, fast=None, probe=None):       # EM rounds with the frames that are on the GPU
-        g = self.g; S = self.S; auto = lam is None; lam = (getattr(self, 'lamo', None) or self.smoothing()) if auto else lam; t1 = time.time(); X = [self.x[h].float() for h in (0, 1)]; seg = lambda h: [torch.arange(s.n, device=dev).view(-1, s.T) for s in S[h]]; self.stats = {}; fast = max(rounds - 3, 0) if fast is None else fast; acc = [exchange.Exchange(g, self.o) for _ in (0, 1)]
+        g = self.g; S = self.S; auto = lam is None; lam = (self.lamo if getattr(self, 'lamo', None) else self.smoothing()) if auto else lam; t1 = time.time(); X = [self.x[h].float() for h in (0, 1)]; seg = lambda h: [torch.arange(s.n, device=dev).view(-1, s.T) for s in S[h]]; self.stats = {}; fast = max(rounds - 3, 0) if fast is None else fast; acc = [exchange.Exchange(g, self.o) for _ in (0, 1)]
         for r in range(rounds):
             o_ = []; lam = self.smoothing() if auto and r in (1, 3) else lam; w = 1.0 if r <= max(fast, 1) else 1/(r - fast + 1)          # the statistics of the plain rounds at the end are averaged
             for h in (0, 1):
-                sol = self.sols[h]; self.misfit(h, r == rounds - 1); ex = acc[h] if r < fast else None; A, B = sol.round_post(X[h], seg(h), nprop, L, gsb=128, gen=self.gen, learn=learn, lwarp=learn, acc=ex); fb = float(torch.exp(S[h][0].lf).mean()); A, B = A/fb, B/fb**2; o_.append(sol.nll); n = sum(s.n for s in S[h])
+                sol = self.sols[h]; self.misfit(h, r == rounds - 1); ex = acc[h] if r < fast else None; A, B = sol.round_post(X[h], seg(h), nprop, L, gsb=GSB, gen=self.gen, learn=learn, lwarp=learn, acc=ex); fb = float(torch.exp(S[h][0].lf).mean()); A, B = A/fb, B/fb**2; o_.append(sol.nll); n = sum(s.n for s in S[h])
                 for k, s in enumerate(S[h]): s.lf -= math.log(fb); q = (*self.pinned(h, s.w*s.AB[0]/fb, s.w*s.AB[1]/fb**2, s.n, q=True), s.n); p = self.stats.get((h, k), q); self.stats[(h, k)] = (p[0]*(1 - w) + w*q[0], p[1]*(1 - w) + w*q[1], s.n)
-                A = g.fromq(sum(self.stats[(h, k)][0] for k in range(len(S[h])))); B = g.fromq(sum(self.stats[(h, k)][1] for k in range(len(S[h])))); self.AB = getattr(self, 'AB', [None, None]); self.AB[h] = (A, B); xo = self.x[h]*fb; self.x[h] = mfbd.solve_object_admm(self.ob[h], A.to(torch.complex128), B.double(), self.x[h], lam, iters=300, tol=0, sig2=self.sig2)
+                A = g.fromq(sum(self.stats[(h, k)][0] for k in range(len(S[h])))); B = g.fromq(sum(self.stats[(h, k)][1] for k in range(len(S[h])))); self.AB = getattr(self, 'AB', [None, None]); self.AB[h] = (A, B); xo = self.x[h]*fb; self.x[h] = picture(self.ob[h], A, B, self.x[h], lam, 300, self.sig2)
                 if ex is not None: self.x[h] = ex.advance(xo, self.x[h], B, lam, S[h], [s.kept[3] for s in S[h]]).clamp(min=zero.get()[0]); (self.log(f'      {r}: ' + ex.show()) if h == 0 else None)
                 X[h] = self.x[h].float()
             if r >= fast:                # the draws of the plain rounds are kept for the other colours
@@ -430,7 +448,7 @@ class Solve:
         for s in S: n = max(1, min(nf, s.n)//s.T); q = torch.linspace(0, s.n//s.T - 1, n).long().to(dev); seg.append(torch.arange(s.n, device=dev).view(-1, s.T)[q]); ids.append(seg[-1].reshape(-1))
         back = [{k: getattr(s, k).clone() for k in ('c', 'lf', 'a', 'L')} for s in S]; ch = [[] for _ in S]
         for r in range(rounds + 1):
-            if r: sol.round_post(x, seg, 6, 6, gsb=128, gen=self.gen, learn=False, lwarp=False, accum=False, stats=False)
+            if r: sol.round_post(x, seg, 6, 6, gsb=GSB, gen=self.gen, learn=False, lwarp=False, accum=False, stats=False)
             for k, s in enumerate(S): b = ids[k]; ch[k].append((s.c[b].clone(), s.lf[b].clone(), s.a[b].clone(), s.L[b].clone()))
         opt = {c_: fm.Optics(D=T_['D'], eps=T_['eps'], pix=T_['pix'], band=tuple(T_.get('bands', {}).get(str(c_), self.BANDS[c_])), lams=self.cfg.get('lams', 3), J=self.J, basis=self.cfg.get('basis', 'turbulence')) for c_ in (0, 2)}; use = [abs(i - j) for i in range(nd) for j in range(i + 1, nd)]; out = []
         for k, s in enumerate(S):
@@ -468,18 +486,18 @@ class Solve:
                     s.U0 = (q.U0 + 0.0).clone() if torch.is_tensor(q.U0) else torch.zeros(self.gp.Cy, self.gp.Cx, 2, device=dev); SC[h][k] = s
             t1 = time.time(); X = []; st = {}; sn = lambda m: float(torch.quantile(m['mean_full'].reshape(-1)[::3].float(), 0.995))/math.sqrt(m['sig2']); lam = lg*sn(self.caps[0]['maps'])/sn(SC[0][0].maps())          # same rule for every colour, in units of its own noise
             for h in (0, 1):
-                sol = fm.Solver(SC[h], self.sd, static=self.stat); s0 = SC[h][0]; b = torch.linspace(0, s0.n - 1, 512).long().to(dev); Kb = (g.otf(s0.o.psf(s0.c[b])).mean(0)*s0.tr)[None][0]; x = mfbd.solve_object_admm(ob[h], g.fromq(4*s0.stack_q*torch.conj(Kb)).to(torch.complex128)*s0.n, g.fromq(Kb.abs()**2).double()*s0.n, s0.mean_full, lam, iters=300, tol=0, sig2=s0.sig2)
+                sol = fm.Solver(SC[h], self.sd, static=self.stat); s0 = SC[h][0]; b = torch.linspace(0, s0.n - 1, 512).long().to(dev); Kb = (g.otf(s0.o.psf(s0.c[b])).mean(0)*s0.tr)[None][0]; x = picture(ob[h], g.fromq(4*s0.stack_q*torch.conj(Kb))*s0.n, g.fromq(Kb.abs()**2)*s0.n, s0.mean_full, lam, 300, s0.sig2)
                 for r in range(rounds):
                     At = Bt = 0; msg = []; use = SC[h][:1] if r == 0 else SC[h]; part = 8 if r < rounds - 2 else 1; nu = 0          # registration and flux on every 8th frame, the last two rounds on all frames
                     for k, s in enumerate(use): ix = torch.arange(0, s.n, part, device=dev); nu += len(ix); A, B, nl, d, df = sol.stats_only(s, x.float(), first=r < 3, shift=k > 0 or r > 1, idx=ix); A, B = (A, B) if s.Km is None else self.pinned(h, A, B, len(ix), s.Km, s.Ym, q=True); st[(h, k)] = (s.w*A, s.w*B, s.n); At = At + s.w*A; Bt = Bt + s.w*B; msg.append(f'{nl:.0f} ({d[0]:+.2f} {d[1]:+.2f} {df:+.3f})')
-                    xo = x; x = mfbd.solve_object_admm(ob[h], g.fromq(At).to(torch.complex128), g.fromq(Bt).double(), x, lam, iters=300, tol=0, sig2=s0.sig2); chg = 100*float((x - xo).pow(2).mean().sqrt()/x.pow(2).mean().sqrt())
+                    xo = x; x = picture(ob[h], g.fromq(At), g.fromq(Bt), x, lam, 300, s0.sig2); chg = 100*float((x - xo).pow(2).mean().sqrt()/x.pow(2).mean().sqrt())
                 X.append(x); self.log(f'channel {ch} half {h}: ' + (f'{len(s0.draws)} draws per frame, distortion left (px^2, y x) ' + ' '.join(f'{s.vw_[0]:.2f},{s.vw_[1]:.2f}' for s in SC[h]) + '; ' if getattr(s0, 'vw_', None) else '') + 'nll (last shift y x, log flux) ' + '  '.join(msg) + f'   last change of the image {chg:.2f} %   [{time.time() - t1:.0f}s]')
             self.col[ch] = dict(x=X, stats=st, sig2=SC[0][0].sig2); del SC; torch.cuda.empty_cache()
         zero.now = [1]; self.log(f'colour stage {time.time() - t0:.0f}s'); return self
     def dump(self, path):           # full solver state (per-frame parameters included), to restart experiments without the search
-        torch.save(dict(basis=self.o.B, x=self.x, stat=self.stat, r0=self.r0, caps=[{k: v for k, v in dict(c, exposed=True).items() if k in ('lamt', 'av', 'lfm', 'stat', 'U0', 'r0', 'tr', 'blur', 'fast', 'slow', 'r0h', 'eps', 'r0x', 'r0x0', 'exposed', 'known', 'sd', 'sd0', 'motion', 'Kmean', 'Ymean', 'C', 'err', 'errp')} for c in self.caps], part=self.part, small=self.small, tau=self.tau, S=[[dict(idx=s.fr.idx, c=s.c, lf=s.lf, a=s.a, L=s.L, eps=getattr(s, 'eps', 0.3)) for s in S] for S in self.S], inputs=prov.record(self.before)), path); self.log(f'state -> {path}')
+        torch.save(dict(lamo=getattr(self, 'lamo', None), basis=self.o.B, x=self.x, stat=self.stat, r0=self.r0, caps=[{k: v for k, v in dict(c, exposed=True).items() if k in ('lamt', 'av', 'lfm', 'stat', 'U0', 'r0', 'tr', 'blur', 'fast', 'slow', 'r0h', 'eps', 'r0x', 'r0x0', 'exposed', 'known', 'sd', 'sd0', 'motion', 'Kmean', 'Ymean', 'C', 'err', 'errp')} for c in self.caps], part=self.part, small=self.small, tau=self.tau, S=[[dict(idx=s.fr.idx, c=s.c, lf=s.lf, a=s.a, L=s.L, eps=getattr(s, 'eps', 0.3)) for s in S] for S in self.S], inputs=prov.record(self.before)), path); self.log(f'state -> {path}')
     def restore(self, path):
-        z = torch.load(path, weights_only=False); q = z.get('inputs'); self.before = [q] if q else None; self.log(f'state {path}: ' + (q['kind'] if q else 'NO RECORD of its origin: experiments only, not for a result')); self.x = z['x']; self.resumed = True; ob, nb = z.get('basis'), self.o.B; q = lambda c: self.o.enc(c if ob is None else c @ ob.to(dev).T) if (ob is None) != (nb is None) else c; z['stat'] = q(z['stat']); [c.__setitem__('stat', q(c['stat'])) for c in z['caps'] if 'stat' in c]; [p.__setitem__('c', q(p['c'])) for h in z['S'] for p in h]; self.stat = z['stat']; self.r0 = z['r0']; self.part, self.small, self.tau = z.get('part', self.part), z.get('small', self.small), z.get('tau', self.tau); self.set_turb(); self.tt0 = self.tt; self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev); keep = {c['tag']: i for i, c in enumerate(self.cfg0)}; self.S = [[], []]
+        z = torch.load(path, weights_only=False); q = z.get('inputs'); self.before = [q] if q else None; self.log(f'state {path}: ' + (q['kind'] if q else 'NO RECORD of its origin: experiments only, not for a result')); self.x = z['x']; self.resumed = True; self.lamo = z.get('lamo'); ob, nb = z.get('basis'), self.o.B; q = lambda c: self.o.enc(c if ob is None else c @ ob.to(dev).T) if (ob is None) != (nb is None) else c; z['stat'] = q(z['stat']); [c.__setitem__('stat', q(c['stat'])) for c in z['caps'] if 'stat' in c]; [p.__setitem__('c', q(p['c'])) for h in z['S'] for p in h]; self.stat = z['stat']; self.r0 = z['r0']; self.part, self.small, self.tau = z.get('part', self.part), z.get('small', self.small), z.get('tau', self.tau); self.set_turb(); self.tt0 = self.tt; self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev); keep = {c['tag']: i for i, c in enumerate(self.cfg0)}; self.S = [[], []]
         for h in (0, 1):
             for c in self.caps:
                 k = keep[c['tag']]; q = z['S'][h][k]; [c.__setitem__(a, b) for a, b in z['caps'][k].items()]; c['oe'] = c['o'].exposed(self.vary(c)) if c.get('exposed') else c['o']; s = self.session(c, q['idx'].reshape(-1, c['T']), h); assert np.array_equal(s.fr.idx, q['idx'])

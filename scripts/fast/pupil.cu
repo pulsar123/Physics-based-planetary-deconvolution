@@ -57,7 +57,29 @@ static __global__ void k_adj(const float* __restrict__ ph, Tab T, const float* _
         float* o = im + ((long)b*T.np + (T.pm[l] & 255))*n0*n0; const bool first = T.pm[l] & 256;
         for (int j = t; j < n0*8; j += NTH) { int r = j >> 3, k1 = j & 7; cf z[8]; for (int n2 = 0; n2 < 8; n2++) z[n2] = a[r*64 + 8*n2 + k1]; dft8<1>(z);
             for (int k2 = 0; k2 < 8; k2++) { int c = 8*k2 + k1; if (c < n0) { float s, co, am = A[r*n0 + c]; sincosf(kl*p[r*n0 + c], &s, &co); const float u = 2*kl*am*(co*z[k2].y - s*z[k2].x); o[r*n0 + c] = first ? u : o[r*n0 + c] + u; } } } } }
+// derivatives of the in-band spectrum with respect to every wavefront coefficient.  k_foc: focal field of every frame and pattern (order of the forward transform); k_jac, one block per frame and
+// mode: field of the derivative i k Z_j E -> focal plane, 2 Re(conj(F) dF) -> spectrum.  J (B, 2 nk, nz)
+static __global__ void k_foc(const float* __restrict__ ph, Tab T, cf* __restrict__ F) {
+    extern __shared__ char sh[]; cf* a = (cf*)sh; int b = blockIdx.x, t = threadIdx.x; const int n0 = T.n0;
+    for (int l = 0; l < T.L; l++) { __syncthreads(); pupil_rows(a, ph + ((long)b*T.np + (T.pm[l] & 255))*n0*n0, T.A + l*n0*n0, T.kl[l], n0, t); stage1<-1, true>(a, 64, 1, 64, t, n0); __syncthreads(); stage2<-1, true>(a, 64, 1, 64, t); __syncthreads();
+        cf* o = F + ((long)b*T.L + l)*4096; for (int i = t; i < 4096; i += NTH) o[i] = a[i]; } }
+static __global__ void k_jac(const float* __restrict__ ph, Tab T, const float* __restrict__ Z, int nz, const cf* __restrict__ F, const float* __restrict__ sm, float* __restrict__ J) {
+    extern __shared__ char sh[]; cf* a = (cf*)sh; float* P = (float*)(a + 4096); int b = blockIdx.x/nz, m = blockIdx.x % nz, t = threadIdx.x; const int n0 = T.n0;
+    for (int i = t; i < 4096; i += NTH) P[i] = 0;
+    for (int l = 0; l < T.L; l++) { __syncthreads(); const int w = T.pm[l] & 255; const float *p = ph + ((long)b*T.np + w)*n0*n0, *A = T.A + l*n0*n0, *z_ = Z + ((long)m*T.np + w)*n0*n0; const float kl = T.kl[l];
+        for (int j = t; j < n0*8; j += NTH) { int r = j >> 3, n2 = j & 7; cf z[8];
+            for (int n1 = 0; n1 < 8; n1++) { int n = 8*n1 + n2; if (n < n0) { float s, c, am = A[r*n0 + n]*kl*z_[r*n0 + n]; sincosf(kl*p[r*n0 + n], &s, &c); z[n1] = make_float2(-am*s, am*c); } else z[n1] = make_float2(0, 0); }
+            dft8<-1>(z); for (int k1 = 0; k1 < 8; k1++) a[r*64 + 8*k1 + n2] = tw<-1>(z[k1], n2*k1); }
+        __syncthreads(); stage2<-1, true>(a, n0, 64, 1, t); __syncthreads(); stage1<-1, true>(a, 64, 1, 64, t, n0); __syncthreads();
+        const float nr = 2*T.nrm[l]; const cf* f = F + ((long)b*T.L + l)*4096;
+        for (int j = t; j < 512; j += NTH) { int c = j >> 3, k1 = j & 7; cf z[8]; for (int n2 = 0; n2 < 8; n2++) z[n2] = a[c + (8*k1 + n2)*64]; dft8<-1>(z);
+            for (int k2 = 0; k2 < 8; k2++) { int i = c + (8*k1 + k2)*64; cf q = f[i]; P[i] += nr*(z[k2].x*q.x + z[k2].y*q.y); } } }
+    __syncthreads(); for (int i = t; i < 4096; i += NTH) a[i] = make_float2(P[i]*T.tap[i], 0);
+    __syncthreads(); stage1<-1, false>(a, 64, 64, 1, t, 64); __syncthreads(); stage2<-1, false>(a, 64, 64, 1, t); __syncthreads(); stage1<-1, false>(a, 64, 1, 64, t, 64); __syncthreads(); stage2<-1, false>(a, 64, 1, 64, t); __syncthreads();
+    float* o_ = J + (long)b*2*T.nk*nz + m; const float* s_ = sm + (long)b*T.nk; for (int i = t; i < T.nk; i += NTH) { cf o = a[T.idx[i]]; float w = T.w[i]*s_[i]; o_[(long)i*nz] = o.x*w; o_[(long)(T.nk + i)*nz] = o.y*w; } }
 extern "C" {
+int pk_jac(const float* ph, const float* A, const float* kl, const float* nrm, const float* tap, const float* w, const int* idx, int L, int n0, int nk, int np, const int* pm, const float* sm, const float* Z, int nz, int B, float* F, float* J, void* st) {
+    Tab T = {A, kl, nrm, tap, w, idx, L, n0, nk, np, pm}; k_foc<<<B, NTH, 32768, (cudaStream_t)st>>>(ph, T, (cf*)F); k_jac<<<B*nz, NTH, 49152, (cudaStream_t)st>>>(ph, T, Z, nz, (cf*)F, sm, J); return (int)cudaGetLastError(); }
 int pk_fwd(const float* ph, const float* A, const float* kl, const float* nrm, const float* tap, const float* w, const int* idx, int L, int n0, int nk, int np, const int* pm, const float* sm, int B, float* v, float* pout, void* st) {
     Tab T = {A, kl, nrm, tap, w, idx, L, n0, nk, np, pm}; k_fwd<<<B, NTH, 49152, (cudaStream_t)st>>>(ph, T, sm, v, pout); return (int)cudaGetLastError(); }
 int pk_adj(const float* ph, const float* A, const float* kl, const float* nrm, const float* tap, const float* w, const int* idx, int L, int n0, int nk, int np, const int* pm, const float* sm, const float* g, int B, float* im, void* st) {

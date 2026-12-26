@@ -18,6 +18,7 @@ _lib = ctypes.CDLL(os.path.join(HERE, 'libfk.so')); _lib.fk_i0.restype = ctypes.
 NT, KMAX = 6, 0.225
 _s = 1/(2*0.23); BETA = math.pi*math.sqrt((NT/_s)**2*(_s - 0.5)**2 - 0.8)
 def _p(t): return ctypes.c_void_p(t.data_ptr())
+FAST = int(os.environ.get("FASTK", 1))          # 0: the plain versions of the derivative and of L-BFGS (slower, for comparison)
 def kb_ft(k):
     a = BETA**2 - (math.pi*NT*k)**2; r = torch.sqrt(torch.clamp(a, min=1e-12)); return NT*torch.sinh(r)/r/_lib.fk_i0(BETA)
 
@@ -122,6 +123,7 @@ class Optics:
     def vec(self, c, sm=None): return self.fwd(c, sm)[1]
     def jac(self, c, sm=None):
         """d vec / d c_j: (n, nv, J-1) (explicit, for the preconditioner)"""
+        if FAST: n, L, nz = len(c), len(self.al), self.Zg.shape[0]; ph = c @ self.Zg if self.ph0 is None else torch.addmm(self.ph0[None], c, self.Zg); F = torch.empty(n, L, 4096, 2, device=dev); J_ = torch.empty(n, 2*self.nk, nz, device=dev); s = (torch.ones(n, self.nk, device=dev) if sm is None else sm).contiguous(); r = _lib.pk_jac(_p(ph), *self._args(), _p(s), _p(self.Zg), nz, n, _p(F), _p(J_), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)); assert r == 0, f'CUDA kernel error {r}'; return J_
         E, F = self.field(c); n, L = E.shape[:2]; out = []
         for j in range(self.Z.shape[1]):
             dF = torch.fft.fft2(1j*self.kl[None, :, None, None]*self.Z[None, :, j]*E, s=(self.N, self.N)); dp = (2*(F.real*dF.real + F.imag*dF.imag)*self.nrm[None, :, None, None]).sum(1)*self.tap; out.append(self.tovec(torch.fft.rfft2(dp)))
@@ -249,7 +251,14 @@ def pixels(D, mu, det):
 
 def lbfgs(fun, x0, iters, hist=8, c1=1e-4):
     """one L-BFGS per row (frame), all on the GPU without host syncs: Armijo test with per-row backtracking, one evaluation per iteration"""
-    x = x0.clone(); n, d = x.shape; f, g = fun(x); S = torch.zeros(hist, n, d, device=dev); Y = torch.zeros_like(S); rho = torch.zeros(hist, n, device=dev); alpha = torch.ones(n, device=dev); gam = torch.ones(n, device=dev)
+    x = x0.clone(); n, d = x.shape; f, g = fun(x); S = torch.zeros(hist, n, d, device=dev)
+    if FAST and hist <= 16 and d <= 11000:
+        x, g, f = x.contiguous(), g.clone(memory_format=torch.contiguous_format), f.double().clone(); Y = torch.zeros_like(S); rho = torch.zeros(hist, n, device=dev); gam, al = torch.ones(n, device=dev), torch.ones(n, device=dev); gtp = torch.zeros(n, device=dev); xt, p = torch.empty_like(x), torch.empty_like(x); st = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        def step(ft, gt, start): r = _lib.lb_step(*[_p(v) for v in (S, Y, rho, gam, al, gtp, f, ft, x, g, xt, gt, p)], hist, n, d, ctypes.c_float(c1), start, st); assert r == 0, f'CUDA kernel error {r}'
+        step(f, g, 1)
+        for it in range(iters): ft, gt = fun(xt); step(ft.double().contiguous(), gt.contiguous(), 0)
+        return x, f
+    Y = torch.zeros_like(S); rho = torch.zeros(hist, n, device=dev); alpha = torch.ones(n, device=dev); gam = torch.ones(n, device=dev)
     def direction():
         q = g.clone(); al = []
         for i in range(hist - 1, -1, -1): a = rho[i]*(S[i]*q).sum(1); al.append(a); q = q - a[:, None]*Y[i]

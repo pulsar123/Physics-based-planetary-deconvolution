@@ -57,6 +57,9 @@ written by SharpCap next to them. Always start the programs from the main folder
 .venv/bin/python scripts/fast/render.py RUN_c 0.44 PICTURE
 ```
 
+`solve.py` reads the camera's dark level from the frames, also when a raised black level keeps the dark sky above zero (better for faint planets).
+If the hot-pixel removal of the camera was off, add `--hotfilter off` to the first command.
+
 The picture to look at is `PICTURE_n0.44_asinh.png` (16 bit, non-linear brightness). The FITS and TIFF files are linear.
 
 `--D` is the aperture in m, `--eps` the central obstruction as a fraction of it, `--pix` the image scale in arcsec per pixel.
@@ -102,7 +105,7 @@ Not modelled: the rotation of the planet during the captures.
 - **Exact compression.** All that a frame says about its blur fits into about 2600 numbers and one matrix shared by all frames.
   A wavefront is then fitted without touching an image, in a few microseconds per frame and step.
 - **Start without knowing the object.** The spectrum of one frame divided by the mean spectrum does not contain the object.
-  The statistics of these ratios give the aberrations and the seeing, by a global search from many random starts.
+  The statistics of these ratios give the aberrations and the seeing, by a global search from many random starts, all of them in one batch on the GPU.
 - **Draws instead of best fits.** Best-fit wavefronts absorb noise and make the object soft. Wavefronts, distortions and motion are
   drawn from their probability instead (Hamiltonian Monte Carlo inside a stochastic EM iteration).
 - **Accelerated convergence.** Image and blur trade sharpness very slowly. The expected speed of each such direction is known, and
@@ -118,7 +121,7 @@ Not modelled: the rotation of the planet during the captures.
   from physics for every colour. 16 numbers, the same for all colours, are fitted in the empty sky beside the limb.
 - **Model error counts as noise.** What one wavefront per frame cannot describe is measured by scale and added to the noise of the wavefront fit.
 - **Honest noise.** Two independent halves of the frames go through the whole solution. Their difference gives the noise.
-- **CUDA kernels** for the pupil transform, the distortion (Kaiser-Bessel interpolation), the pixel likelihood, the image step and the
+- **CUDA kernels** for the pupil transform and its derivatives, the wavefront fit (batched L-BFGS), the distortion (Kaiser-Bessel interpolation), the pixel likelihood, the image step and the
   stacking. All in one process and in single precision where the error was measured to be harmless.
 
 ## Success case: Saturn
@@ -151,7 +154,8 @@ Measured on the linear green images, in camera pixels of 0.105". The last column
 To keep in mind:
 
 - The two results do not start from the same data: this code used all four captures, BXT one of them.
-- BXT needs about 30 seconds. This code needs about 25 minutes on the laptop GPU (23 for the solution, the rest for correction and picture).
+- BXT needs about 30 seconds. This code needs about 21 minutes on the laptop GPU: 1 for the positions of the target, 18.4 for the solution, the rest for
+  correction and picture. The basics (telescope, seeing, vibration, camera, refraction) are the first minute of the solution.
 - With Photoshop's Shake Reduction on top, BXT gets a darker Cassini division (.79 / 1.00) and a sharper ring edge (8.8 px) than this
   code, but with ripples next to the edges.
 
@@ -166,8 +170,10 @@ To keep in mind:
   Image and wavefronts have not fully converged there.
 - **Slow exposures.** At 200 ms (Uranus, Neptune) the frames alone cannot fix the blur. It has to be calibrated on the planet's known size, so the
   round outline is partly put in. Both captures also show a one-sided tail of light of unknown origin.
+  On simulated Neptune frames of 25 ms with a raised black level, the code finds blur and aberrations from the planet alone.
 - **Moon.** Detail is reliable to about 0.7" (simulated Moon with known truth), not to the telescope's limit of 0.55". Below 1.0" the picture has about 80 % of
   the contrast of BXT followed by Shake Reduction, above that more.
 - **Generality.** Only one night, telescope and camera so far. Other cameras need their own noise numbers and hot-pixel rule, and only 8-bit raw frames can be read.
-- **Speed.** The stage with all frames takes most of the time.
+- **Speed.** The stage with all frames takes 12.1 of the 18.4 minutes. The GPU is fully busy there: only fewer rounds or a cheaper wavefront transform would shorten it.
+- **Memory.** About 95 000 frames of Saturn fill the 8 GB of the GPU. More have to be thinned out (`NMAX`).
 - **Rotation of the planet** is not modelled. Saturn turns by about 15° during the four captures. Its bands hardly show it, Jupiter and Mars would.

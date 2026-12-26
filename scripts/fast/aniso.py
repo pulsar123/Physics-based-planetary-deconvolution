@@ -14,7 +14,7 @@ class Layer:
     """displacement covariance (px^2) of one layer at distance h (m) for r0 = 1 m at 500 nm, as functions of the separation in px"""
     def __init__(self, D, eps, pix, h, L0=20.0, smax=700.0, ns=701, blur=0.0):
         p = math.radians(pix/3600); R, a = D/2, D*eps/2; k = np.geomspace(1e-4, 60/D, 6000); Phi = 0.023*(k*k + 1/L0**2)**(-11/6); q = slope(k, R, a); c = (500e-9/(2*math.pi)/p)**2*math.pi
-        s = np.linspace(0, smax, ns); w = np.gradient(np.log(k))*k*k*Phi*q*q*c*(np.exp(-(2*math.pi*k*blur)**2) if blur else 1.0); z = 2*math.pi*k[None]*h*p*s[:, None]; self.s, self.c0, self.c2, self.h = s, (jv(0, z)*w).sum(1), (jv(2, z)*w).sum(1), h
+        s = np.linspace(0, smax, ns); w = np.gradient(np.log(k))*k*k*Phi*q*q*c*(np.exp(-(2*math.pi*k*blur)**2) if blur else 1.0); z = 2*math.pi*k[None]*h*p*s[:, None]; z, wt = torch.as_tensor(z, device=dev), torch.as_tensor(w, device=dev); j0 = torch.special.bessel_j0(z); j2 = torch.where(z > 1e-3, 2*torch.special.bessel_j1(z)/z.clamp(min=1e-9) - j0, z*z/8); self.s, self.c0, self.c2, self.h = s, (j0 @ wt).cpu().numpy(), (j2 @ wt).cpu().numpy(), h
     def matrix(self, y, x):      # (2 n, 2 n) covariance of (u_y at all points, u_x at all points)
         dy, dx = y[:, None] - y[None], x[:, None] - x[None]; r = np.hypot(dy, dx); a, b = np.interp(r, self.s, self.c0), np.interp(r, self.s, self.c2); r = np.maximum(r, 1e-9); ey, ex = dy/r, dx/r; return np.block([[a - (2*ey*ey - 1)*b, -2*ey*ex*b], [-2*ey*ex*b, a - (2*ex*ex - 1)*b]])
 class LayerWarp:

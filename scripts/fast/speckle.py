@@ -4,7 +4,7 @@ Spectrum of a registered frame:  Y_i(k) = X(k) H_i(k)   ->   h_i(k) = Y_i/<Y> = 
 contrast, odd ones as correlations between contrast and phase, so signs of coma etc. are determined too (all even modes together keep an arbitrary sign: convention Z4 > 0).
   measure(...)   covariance of the observed fluctuations (tilt and flux removed per frame), its noise, and the basis of the significant combinations
   Model(...)     the same covariance predicted for given aberrations and seeing (Monte Carlo over wavefronts with fixed random numbers: a smooth, differentiable function)
-  misfit         Kullback-Leibler distance between the two (nats per frame, 0 = perfect): a cheap objective (~10 ms) for GLOBAL searches: cma(), anneal(), multistart()"""
+  misfit         Kullback-Leibler distance between the two (nats per frame, 0 = perfect): a cheap objective for GLOBAL searches: multistart() (all starts together: Many, polish_many), cma(), anneal()"""
 import math, numpy as np, torch
 import fmfbd as fm
 dev = 'cuda'; f32, f64, c64 = torch.float32, torch.float64, torch.complex64
@@ -96,10 +96,50 @@ def polish(m, th, its=60, sub=None):           # quasi-Newton descent (BFGS with
         dn = f - fn; f, g = fn, gn
         if dn < 1e-5: break
     return th, f, ne
+class PsfVec(torch.autograd.Function):         # wavefronts (n, modes) -> spectrum of the PSF inside the telescope's band, and its exact gradient, both with the CUDA kernels of fmfbd.py
+    @staticmethod
+    def forward(ctx, c, o): ph, v, _ = o.fwd(c, None); ctx.o, ctx.ph = o, ph; return v
+    @staticmethod
+    def backward(ctx, g): o = ctx.o; return o.adj(ctx.ph, torch.ones(len(g), o.nk, device=dev), g), None
+class Many:
+    """Model for many parameter sets at once (rows of TH): the same numbers as Model.obj, one GPU call instead of one per set.  Without a source and with one instant per exposure"""
+    def __init__(self, m):
+        self.m, self.o = m, m.o; self.W = []; I = torch.eye(m.o.nv, device=dev)
+        for d in m.D:                  # transfer at the cells of the measurement as a linear function of the band vector
+            ey, ex = [torch.exp(-2j*math.pi*d['kc'][:, i][:, None]*m.X[None]) for i in (0, 1)]; w = torch.cat([torch.einsum('nyx,my,mx->nm', m.o.fromvec(I[a:a + 256]).to(c64), ey, ex) for a in range(0, m.o.nv, 256)]); self.W.append(torch.cat([w.real, w.imag], 1))
+    @staticmethod
+    def fits(m): return not m.hasm and m.nt == 1 and m.o.np_ == m.o.J1
+    def obj(self, TH):
+        m = self.m; a, b = len(m.js), len(m.ns); n = len(TH); s = torch.zeros(n, m.o.J1, device=dev).index_add(1, m.js, TH[:, :a]*0.02); e, w = torch.exp(0.3*TH[:, a:a + b]), torch.exp(TH[:, a + b]); c = m.o.enc(s)[:, None] + m.t0[None]*(e @ m.sel)[:, None]; v = PsfVec.apply(c.view(n*m.M, -1), m.o); f = 0.01*(m.prior*TH**2).sum(1).double()
+        for d, W, sm in zip(m.D, self.W, m.smL):
+            kc = d['kc']; k = len(kc); H = (v @ W).view(n, m.M, 2, k); H = torch.complex(H[:, :, 0], H[:, :, 1])
+            if sm is not None: H = H*fm.motion_tr(kc[None, :, 0], kc[None, :, 1], sm)[None]
+            if 'dist' in d: t = d['dist'].table(m.M); lw = d['dist'].W; l = ((torch.log(w) - math.log(lw[0]))/math.log(lw[1]/lw[0])).clamp(0, len(lw) - 1.001); i = l.detach().long(); q = (l - i)[:, None, None]; H = H*(t[i]*(1 - q) + t[i + 1]*q)
+            bi = -2*math.pi*kc.T; wt = d['wt']; G = torch.zeros(3, 3, device=dev); G[0, 0] = wt.sum(); G[1:, 1:] = (bi*wt) @ bi.T; Gi = torch.linalg.inv(G)
+            for _ in range(3): r = H/H.mean(1, keepdim=True) - 1; x = torch.cat([(r.real @ wt)[..., None], r.imag @ (bi*wt).T], 2) @ Gi; ph = -(x[..., 1:] @ bi); H = H*torch.polar(1/(1 + x[..., :1].clamp(-0.5, 0.5)).expand_as(ph), ph)
+            u = H/H.mean(1, keepdim=True) - 1; y = torch.cat([u.real, u.imag], 2) @ d['Q'].float(); C = (y.transpose(1, 2) @ y).double()/m.M + d['Nn'] + (w.double()[:, None, None]**2*d['Cw'] if 'Cw' in d and 'dist' not in d else 0.0)
+            L, bad = torch.linalg.cholesky_ex(0.5*(C + C.transpose(1, 2))); A = torch.linalg.solve_triangular(L, d['So'][None].expand_as(C), upper=False); A = torch.linalg.solve_triangular(L, A.transpose(1, 2), upper=False); g = 0.5*(A.diagonal(0, 1, 2).sum(1) + 2*L.diagonal(0, 1, 2).log().sum(1) - torch.linalg.slogdet(d['So'])[1] - C.shape[1]); f = f + torch.where(bad == 0, g, torch.full_like(g, math.inf))
+        return f
+    def grad(self, TH, most=32768):         # misfit and its gradient for every row; most: wavefronts per GPU call
+        F, G = [], []
+        for t in TH.split(max(1, most//self.m.M)): x = t.detach().clone().requires_grad_(True); f = self.obj(x); f.sum().backward(); ok = torch.isfinite(f.detach()); F.append(torch.where(ok, f.detach(), math.inf)); G.append(torch.where(ok[:, None], torch.nan_to_num(x.grad), 0.0))
+        return torch.cat(F), torch.cat(G)
+def polish_many(m, TH, its=60):          # polish() for every row of TH; the descents do not depend on each other, but every GPU call serves all that are still running
+    q = Many(m); th = TH.detach().clone(); n, p = th.shape; f, g = q.grad(th); I = torch.eye(p, device=dev); H = (I*0.05)[None].repeat(n, 1, 1); d = torch.zeros_like(th); sl = torch.zeros(n, device=dev); a = torch.ones(n, device=dev); ls = torch.zeros(n, device=dev, dtype=torch.long); it = ls.clone(); run = torch.isfinite(f); ne = n
+    def aim(i):                      # new direction of the descents i
+        v = -(H[i] @ g[i][:, :, None])[:, :, 0]; mx = v.abs().amax(1); v = v*(1.5/mx.clamp(min=1e-30)).clamp(max=1)[:, None]; d[i] = v; sl[i] = (v*g[i]).sum(1); a[i] = 1.0; ls[i] = 0; run[i] = run[i] & (mx > 0) & (sl[i] <= -1e-7) & (it[i] < its)
+    aim(torch.arange(n, device=dev))
+    while bool(run.any()):
+        i = torch.nonzero(run).ravel(); st = a[i][:, None]*d[i]; fn, gn = q.grad(th[i] + st); ne += len(i); ok = fn < f[i] + 1e-4*a[i]*sl[i]; j = i[~ok]; a[j] *= 0.35; ls[j] += 1; run[j] = ls[j] < 8; i, s, fn, gn = i[ok], st[ok], fn[ok], gn[ok]
+        if not len(i): continue
+        y = gn - g[i]; ys = (y*s).sum(1); r = torch.where(ys > 1e-9, 1/ys.clamp(min=1e-9), torch.zeros_like(ys))[:, None, None]; V = I - r*(s[:, :, None]*y[:, None]); H[i] = V @ H[i] @ V.transpose(1, 2) + r*(s[:, :, None]*s[:, None]); dn = f[i] - fn; th[i] += s; f[i] = fn; g[i] = gn; it[i] += 1; run[i] = dn >= 1e-5; aim(i[dn >= 1e-5])
+    return th, f, ne
+def polish_all(m, S, its=60, sub=None):          # list of starts -> [(misfit, end point)], in the same order
+    if sub is None and Many.fits(m): th, f, ne = polish_many(m, torch.stack(S), its); m.ne = ne; return [(float(v), t) for v, t in zip(f, th)]
+    b = [polish(m, th, its, sub) for th in S]; m.ne = sum(q[2] for q in b); return [(q[1], q[0]) for q in b]
 def multistart(m, n=12, seed=0, amp=2.5, its=40, sub=None):
-    gen = torch.Generator(device=dev); gen.manual_seed(seed); b = []; ne = 0
-    for i in range(n): th = m.start(); th[:len(m.js)] += amp*torch.randn(len(m.js), device=dev, generator=gen)*(1.0 if i else 0.2); th, f, k = polish(m, th, its, sub); ne += k; b.append((f, th))
-    b.sort(key=lambda q: q[0]); return b, ne
+    gen = torch.Generator(device=dev); gen.manual_seed(seed); S = [m.start() for _ in range(n)]; [th[:len(m.js)].add_(amp*torch.randn(len(m.js), device=dev, generator=gen)*(1.0 if i else 0.2)) for i, th in enumerate(S)]
+    b = polish_all(m, S, its, sub); b.sort(key=lambda q: q[0]); return b, m.ne
 def cma(m, sigma=1.5, gens=150, lam=24, seed=0, sub=None):
     """covariance matrix adaptation evolution strategy (Hansen): global, no gradients"""
     gen = torch.Generator(device=dev); gen.manual_seed(seed); n = m.nth; mu = lam//2; w = torch.log(torch.tensor(mu + 0.5)) - torch.log(torch.arange(1, mu + 1).float()); w = (w/w.sum()).to(dev); me = 1/float((w**2).sum()); cs = (me + 2)/(n + me + 5); cc = (4 + me/n)/(n + 4 + 2*me/n); c1 = 2/((n + 1.3)**2 + me); cm = min(1 - c1, 2*(me - 2 + 1/me)/((n + 2)**2 + me)); ds = 1 + 2*max(0, math.sqrt((me - 1)/(n + 1)) - 1) + cs; en = math.sqrt(n)*(1 - 1/(4*n) + 1/(21*n*n))

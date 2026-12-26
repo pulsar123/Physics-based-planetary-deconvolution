@@ -11,7 +11,8 @@ def covariance(D, eps, J, L0=10.0, n=56):
     """covariance (um^2 OPD, r0 = 1 m) of the Zernike coefficients j = 2..J of von Karman turbulence over the annular pupil, from its structure function (no random numbers)"""
     from scipy.special import kv, gamma
     x = (np.arange(n) + 0.5 - n/2)*D/n; Y, X = np.meshgrid(x, x, indexing='ij'); r = np.hypot(Y, X)/(D/2); m = (r <= 1) & (r >= eps); y, x = Y[m], X[m]; rho, th = torch.as_tensor(r[m]), torch.as_tensor(np.arctan2(y, x)); Z = np.stack([np.ones(m.sum())] + [fm.zernike(j, rho, th).numpy() for j in range(2, J + 1)]); P = np.linalg.solve(Z @ Z.T, Z)[1:]          # least-squares projection
-    d = np.hypot(y[:, None] - y[None], x[:, None] - x[None]); q = 2*math.pi*np.maximum(d, 1e-9)/L0; S = L0**(5/3)*(2**(1/6)*gamma(11/6)/math.pi**(8/3))*(24/5*gamma(6/5))**(5/6)*(gamma(5/6)/2**(1/6) - q**(5/6)*kv(5/6, q)); S[d < 1e-9] = 0; return -0.5*(P @ S @ P.T)*(0.5/(2*math.pi))**2
+    iy, ix = np.where(m); k = (iy[:, None] - iy[None])**2 + (ix[:, None] - ix[None])**2; d = np.sqrt(np.arange(k.max() + 1))*D/n; q = 2*math.pi*np.maximum(d, 1e-9)/L0          # the distances of a square grid are roots of whole numbers: few different ones
+    S = L0**(5/3)*(2**(1/6)*gamma(11/6)/math.pi**(8/3))*(24/5*gamma(6/5))**(5/6)*(gamma(5/6)/2**(1/6) - q**(5/6)*kv(5/6, q)); S[0] = 0; S = S[k]; return -0.5*(P @ S @ P.T)*(0.5/(2*math.pi))**2
 _cov = {}
 def matched(X, T):
     """random draws X (n, m) with mean 0 and exactly the covariance T: removes most of the sampling error of an average over few draws (it comes from the strengths and accidental
@@ -32,17 +33,16 @@ def modes(D, eps, J, L0=10.0):
         if not i: continue
         w, V = np.linalg.eigh(C[np.ix_(i, i)]); w, V = w[::-1], V[:, ::-1]; V = V*np.where(np.diag(V) < 0, -1.0, 1.0)[None]; B[np.ix_(i, i)] = V; v[i] = w
     od = np.array([n for n, m in nm]); rel = np.array([v[k]/v[od == od[k]].mean() for k in range(J - 1)]); return B, rel
+_wave = {}
+def waves(NS, DS, levels=3):         # the 8 plane waves of every level of subharmonics, as real rows (cos; -sin), and their frequencies: the same for every screen
+    if (NS, DS) not in _wave:
+        df = 1/(NS*DS); xs = (torch.arange(NS, device=dev) - NS/2)*DS; f = [(j*df/3**p, i*df/3**p, df/3**p) for p in range(1, levels + 1) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j]; a = torch.stack([2*math.pi*(fx*xs[None] + fy*xs[:, None]) for fy, fx, _ in f]).view(len(f), -1); _wave[NS, DS] = torch.stack([torch.cos(a), -torch.sin(a)], 1).view(2*len(f), -1), f
+    return _wave[NS, DS]
 def screens(n, r0, L0, NS=256, DS=0.0025, gen=None):
     """n von Karman OPD screens (um), FFT + 3 levels of subharmonics; r0 (m) at 500 nm"""
     fx = torch.fft.fftfreq(NS, d=DS, device=dev); f2 = fx[:, None]**2 + fx[None]**2; df = 1/(NS*DS); P = 0.023*r0**(-5/3)*(f2 + 1/L0**2)**(-11/6); P[0, 0] = 0; R = lambda *s: torch.randn(*s, device=dev, generator=gen)
-    ph = torch.fft.ifft2(torch.complex(R(n, NS, NS), R(n, NS, NS))*torch.sqrt(P)*df).real*NS*NS; xs = (torch.arange(NS, device=dev) - NS/2)*DS
-    for p in range(1, 4):
-        dfp = df/3**p
-        for i in (-1, 0, 1):
-            for j in (-1, 0, 1):
-                if i == 0 and j == 0: continue
-                fy, fx_ = j*dfp, i*dfp; amp = math.sqrt(0.023*r0**(-5/3)*(fx_**2 + fy**2 + 1/L0**2)**(-11/6))*dfp; e = torch.exp(2j*math.pi*(fx_*xs[None] + fy*xs[:, None])); ph += (torch.complex(R(n), R(n))[:, None, None]*amp*e).real
-    return ph*0.5/(2*math.pi)
+    ph = torch.fft.ifft2(torch.complex(R(n, NS, NS), R(n, NS, NS))*torch.sqrt(P)*df).real*NS*NS; W, f = waves(NS, DS); amp = [math.sqrt(0.023*r0**(-5/3)*(fx_**2 + fy**2 + 1/L0**2)**(-11/6))*d for fy, fx_, d in f]
+    return (ph + (torch.stack([q*a for a in amp for q in (R(n), R(n))], 1) @ W).view(n, NS, NS))*0.5/(2*math.pi)
 class Turbulence:
     def __init__(self, o, r0=0.045, L0=10.0, static=None, n=1536, M=512, seed=11, bs=128, r0h=None, fast=None, ratio=None, part=None):
         """o: fm.Optics of the solver (green reference); r0 in m at 500 nm.  r0h: Fried parameter of the distant turbulence whose aberrations differ from point to point of the image

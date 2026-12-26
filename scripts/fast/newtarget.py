@@ -8,7 +8,8 @@
   - such a target, if it is a small planet, can calibrate the blur itself, because its true size is known: --planet uranus (or uranus@2026-11-21T02:15:00; without a time: the middle of the capture)
     writes its apparent polar and equatorial radius (scripts/ephem.py, offline; two numbers, no picture) for outline.py; --north: direction of celestial north in the picture, degrees clockwise from
     up (for the flattening; without it the disk is taken as round)
-usage: newtarget.py name [--D 0.2 --eps 0.465 --pix 0.1054] [--window y0,x0,H,W] [--night data/fast_LABEL.npz] [--planet name[@time]] [--north deg] tag=capture [tag=capture ...]        capture: SER file, .npy, or folder of single raw frames"""
+  - --hotfilter off: the hot-pixel removal of the camera was switched off for these captures.  A bias (black level) that keeps the dark sky above 0 is noticed by solve.py on its own
+usage: newtarget.py name [--hotfilter off] [--D 0.2 --eps 0.465 --pix 0.1054] [--window y0,x0,H,W] [--night data/fast_LABEL.npz] [--planet name[@time]] [--north deg] tag=capture [tag=capture ...]        capture: SER file, .npy, or folder of single raw frames"""
 import sys, os, json, math, numpy as np
 sys.path.insert(0, 'scripts/fast'); import rawio
 from scipy import ndimage as ndi
@@ -37,7 +38,7 @@ def planet_disk(name, when, pix, north=None):          # apparent size of a plan
     if north is not None: o['axis_deg'] = round((north - g['pole_PA'] + 90) % 180 - 90, 1)
     return o
 if __name__ == '__main__':
-    a = sys.argv[2:]; opt = {'--planet': '', '--north': '', '--D': '0.2', '--eps': '0.465', '--pix': '0.1054', '--window': '', '--night': '', '--settings': ''}; caps = []; i = 0
+    a = sys.argv[2:]; opt = {'--planet': '', '--north': '', '--D': '0.2', '--eps': '0.465', '--pix': '0.1054', '--window': '', '--night': '', '--settings': '', '--hotfilter': 'on'}; caps = []; i = 0
     while i < len(a):
         if a[i] in opt: opt[a[i]] = a[i + 1]; i += 2
         else: caps.append(a[i].split('=', 1)); i += 1
@@ -45,6 +46,7 @@ if __name__ == '__main__':
     for tag, src in caps:
         c = dict(tag=tag, **rawio.settings(src)); path = src
         if os.path.isdir(src): path = f'data/{tag}.npy'; (print(f'{tag}: converted', rawio.convert(src, path)) if not os.path.exists(path) else None)
+        if opt['--hotfilter'] == 'off': c['hotfilter'] = False
         c['path'] = path; c.setdefault('dt', 1.02*c.get('texp', 20.0)); c['bayer'] = rawio.pattern(path); rf = f'data/reg_{tag}.npz'
         if not os.path.exists(rf):
             w_ = win
