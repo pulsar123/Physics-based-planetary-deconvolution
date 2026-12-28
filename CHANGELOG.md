@@ -8,6 +8,7 @@
 - **Brightness of the satellites** (`points.py`): found automatically, made up to 100 times brighter for the eye.
 - **Published colour of Saturn** uses globe and B ring together (`ringcolor.py`).
 - README: supported hardware, prerequisites, meaning of every control, what is needed to reproduce the results. `requirements.txt` with exact versions.
+- MIT license.
 
 ### Changed
 - Finished pictures are PNG or JPEG only, without copies in TIFF and FITS. The solver's working data stay as FITS in `out/s15/`.

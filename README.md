@@ -327,3 +327,11 @@ To keep in mind:
 - **Speed.** With derotation the solution takes 27 minutes for Saturn (95 000 frames) and 37 for Jupiter (11 500 frames, larger disk) on the laptop GPU.
 - **Derotation.** On three minutes of Jupiter it hardly shows. On Saturn the rotation is recognised in green only; red and blue are solved without it.
 - **Jupiter's limb.** A faint glow stays just outside one limb.
+
+## Acknowledgements
+
+All the coding was done by Claude, the AI model of Anthropic, working in Claude Code. Sergey Mashchenko directed and supervised the work and tested the results.
+
+## License
+
+[MIT](LICENSE)
