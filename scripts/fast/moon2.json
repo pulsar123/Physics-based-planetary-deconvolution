@@ -20,7 +20,7 @@
    "texp": 8.035,
    "dt": 21.766859521042022,
    "start": 1584.0147173,
-   "path": "/mnt/D/Deconvolution/Moon/2026-11-21-0026_7-Moon.ser",
+   "path": "captures/2026-11-21-0026_7-Moon.ser",
    "bayer": "GRBG",
    "frames": 1625,
    "middle": "2026-11-21T00:26:41"
@@ -31,7 +31,7 @@
    "texp": 8.035,
    "dt": 30.2925655985508,
    "start": 1649.8634491,
-   "path": "/mnt/D/Deconvolution/Moon/2026-11-21-0030_0-Moon.ser",
+   "path": "captures/2026-11-21-0030_0-Moon.ser",
    "bayer": "GRBG",
    "frames": 10000,
    "middle": "2026-11-21T00:30:00"

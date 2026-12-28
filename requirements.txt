@@ -1,0 +1,7 @@
+# Exact versions used for the results in the README. PyTorch is installed separately (see README).
+numpy==2.5.5
+scipy==1.18.1
+astropy==8.0.3
+opencv-python-headless==5.1.0.95
+matplotlib==3.11.2
+pillow==13.0.0

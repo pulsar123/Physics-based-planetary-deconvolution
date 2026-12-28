@@ -1,9 +1,10 @@
-"""tone: from the linear picture to the picture to look at.  Steps of post.py: color, saturation, gamma, dither.  Always applied in this order, whatever the order of the call; the linear FITS file never contains any of them
-  color       real colours.  to=camera: white of the camera measured on moonlight (settings "white"); to=planet: overall colour of the planet from published photometry (ALBEDO); to=auto: camera if known, else planet; r=, b=: by hand
+"""tone: from the linear picture to the picture to look at.  Steps of post.py: color, saturation, satellites, gamma, dither.  Always applied in this order, whatever the order of the call; the linear FITS files of render.py never contain any of them
+  color       real colours.  to=camera: white of the camera measured on moonlight (settings "white"); to=planet: overall colour of the planet from published photometry (ALBEDO); to=rings: Saturn, published colour of its B ring (ringcolor.py); to=published: the planet's, for Saturn the mean of globe and ring (geometric mean of the two corrections); to=auto: camera if known, else planet; r=, b=: by hand
               two numbers for the whole picture: no detail comes from the reference
   saturation  amount = 1 unchanged, 0 grey, 2 twice as strong.  Brightness stays exactly as it is.  Colour noise is measured from the two halves of the frames: each size of colour detail is kept by its share of real signal, as much as needed
               that the colour noise is at most noise x what it was before (default 1: never more; .5: half, also useful with amount=1)
-  gamma       value = 1 linear ... 3 dark parts very bright; brightness^(1/value).  Without this step: the asinh curve
+  satellites  boost = 1 as they are ... 100: satellites found beside the target, that much brighter against it (points.py)
+  gamma       value = .5 dark parts darker still, 1 linear ... 3 dark parts very bright; brightness^(1/value).  Without this step: the asinh curve
   dither      amount = rms of fine grain in % of full brightness, size (px)"""
 import math, numpy as np, torch; from scipy import ndimage as ndi
 f64 = torch.float64; LUM = (.2126, .7152, .0722)
@@ -19,6 +20,10 @@ def step_color(P, to='auto', r=None, b=None):
     have = light(P); ref = published(P.planet, P.I['bands']) if P.planet in ALBEDO else None
     if to == 'start': import saturnfinal as sf; P.gain = (1/P.white[0], 1., 1/P.white[1]) if P.white else (lambda t: (t[0], 1., t[1]))(sf.TINT.get(P.planet, (1., 1.))); return 'as in the finished picture'          # colours of saturnfinal.py
     if r or b: P.gain = (float(r or 1), 1., float(b or 1)); why = 'by hand'
+    elif to == 'rings':
+        import ringcolor; assert ringcolor.known(P), 'to=rings: only for Saturn in three colours, with date and orientation known'; x, y, why = ringcolor.gain(P); P.gain = (x, 1., y)
+    elif to == 'published':
+        import ringcolor; assert ref, 'the colour of this planet is not known'; p = ref[0]/have[0], ref[1]/have[1]; ring = ringcolor.known(P); q = ringcolor.gain(P) if ring else p; P.gain = (math.sqrt(p[0]*q[0]), 1., math.sqrt(p[1]*q[1])); why = 'mean of the published colours of globe and B ring' if ring else f'published colour of {P.planet.capitalize()}' + (' (globe only: date or orientation of the picture not known)' if P.planet == 'saturn' else '')
     elif to == 'camera' or (to == 'auto' and P.white): assert P.white, 'white of this camera is not known (settings "white")'; P.gain = (MOON[0]/P.white[0], 1., MOON[1]/P.white[1]); why = 'white of the camera, measured on moonlight, with the Moon\'s own colour put back'
     else:
         if ref is None: return 'left unchanged: neither the camera\'s white nor the planet is known'
@@ -27,8 +32,15 @@ def step_color(P, to='auto', r=None, b=None):
 def step_saturation(P, amount=1.25, noise=1.):
     if len(P.cols) < 3 or P.dist is None: return 'left unchanged: the picture has one colour only'
     P.sat = (float(amount), float(noise)); saturate(P); a, b, p = P.satinfo; return f'colour x {float(amount):g}, brightness unchanged; colour noise {a:.2f} -> {b:.2f} % of the brightness' + (f' (without control it would be {a*float(amount):.2f} %)' if p > 0 else '')
-def step_gamma(P, value=2.2): assert float(value) > 0; P.gamma = float(value); return f'brightness^(1/{float(value):g}) instead of the asinh curve; linear files unchanged'
-def step_dither(P, amount=.8, size=.45): P.grain_ = (float(amount), float(size)); return f'{float(amount):g} % grain in the picture to look at; linear files without'          # fine grain made by the computer
+def step_gamma(P, value=2.2): assert float(value) > 0; P.gamma = float(value); return f'brightness^(1/{float(value):g}) instead of the asinh curve'
+def places(P):
+    import points
+    if getattr(P, 'found_', None) is None: P.found_ = points.find(P)
+    return P.found_
+def step_satellites(P, boost=10.):
+    assert float(boost) >= 1, 'boost: 1 or more'; t = places(P); P.boost = float(boost) if t else 1.
+    return f'{len(t)} found ({", ".join(f"{z:.2g} %" for *_, z in t)} of the brightness of the target), shown x {float(boost):g}' if t else 'none found beside the target'
+def step_dither(P, amount=.8, size=.45): P.grain_ = (float(amount), float(size)); return f'{float(amount):g} % grain'          # fine grain made by the computer
 def gained(P, V): return V*V.new_tensor(P.gain)[:, None, None]
 def saturate(P):          # -> (3, H, W), linear
     V = gained(P, P.v)
@@ -51,6 +63,8 @@ def grained(P, p):          # p: finished picture 0..1 (H, W, colour); the same 
     if q is None or q[0] != (sz, p.shape[:2]): n = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(p.shape[:2]), sz); q = P.noise_ = ((sz, p.shape[:2]), n/n.std())
     return np.clip(p + (q[1]*a/100*np.clip(p.mean(-1)/.25, 0, 1))[..., None], 0, 1)
 def scale(P, v0): v = np.moveaxis(v0, 0, -1); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)          # brightness curve from the picture before all steps: before and after can be compared
-def picture(P): v = np.moveaxis(saturate(P).cpu().numpy(), 0, -1); return grained(P, curve(P, v, *scale(P, gained(P, P.first_).cpu().numpy())))
+def lit(P):
+    import points; V = saturate(P); return points.boost(V, P.found_, P.boost, P.lod) if getattr(P, 'boost', None) else V
+def picture(P): v = np.moveaxis(lit(P).cpu().numpy(), 0, -1); return grained(P, curve(P, v, *scale(P, gained(P, P.first_).cpu().numpy())))
 def tag(P): return f'gamma{P.gamma:g}' if getattr(P, 'gamma', None) else 'asinh'
-STEPS = dict(color=step_color, saturation=step_saturation, gamma=step_gamma, dither=step_dither)
+STEPS = dict(color=step_color, saturation=step_saturation, satellites=step_satellites, gamma=step_gamma, dither=step_dither)

@@ -23,51 +23,90 @@ deconvolution).
   orientation of the planet are measured or calculated, not built in. Tested on real captures of two telescopes (200 mm Ritchey-Chrétien, 279 mm
   Schmidt-Cassegrain) and two cameras, and on simulated ones from 8 to 40 cm.
 
+## Supported hardware
+
+| | Needed | Tested |
+|---|---|---|
+| GPU | NVIDIA, Turing generation (2018) or newer: GTX 16, RTX 20, 30, 40, 50 and the workstation cards of the same generations | **only an RTX 4060 Laptop (Ada, RTX 40)**. For the others it was only checked that the CUDA code compiles and that PyTorch supports them |
+| GPU memory | 8 GB recommended. The program measures what is free and moves frames that do not fit to main memory or disk | 8 GB. With a limit of 5.2 GB a Jupiter run of 1000 frames passed. A small planet (Neptune, 600 frames) needed 1.9 GB. The post-processing window needs about 2.5 GB for Saturn |
+| Main memory | 8 GB | 8 GB |
+| Disk | 15 GB for the software (PyTorch 7 GB, CUDA toolkit 6 GB), plus the captures (95 000 frames of Saturn: 43 GB). Folders of single frames are converted once and then take the space twice; 16-bit captures get an 8-bit copy, half their size. Frames that fit nowhere else go to temporary files | |
+| System | Linux on x86-64, or Windows 11 with WSL2 | Ubuntu 26.04 in WSL2. Native Linux should work but was not tried |
+
+Not supported: GTX 10 and older (Pascal, Maxwell; dropped by CUDA 13 and by this PyTorch build), AMD and Intel GPUs, Apple computers, and computers
+without a GPU. More GPU memory helps with long captures; a second GPU is not used.
+
 ## Installation
 
 You need:
 
-- Linux or WSL2 with an NVIDIA GPU with 8 GB of memory. Developed on a laptop RTX 4060 under Ubuntu 26.04 (WSL2).
-- The CUDA toolkit (for `nvcc`; used: 13.5) and a C++ compiler.
-- Python (used: 3.14) with PyTorch (CUDA build), NumPy, SciPy, Astropy and OpenCV; Matplotlib for the plots.
-
-Run these commands in the main folder of the repository. [`uv`](https://docs.astral.sh/uv/) is used here; `python3 -m venv` and `pip` work as well.
+- An NVIDIA driver, version 580 or newer. With WSL2, install it in Windows only, never inside Linux.
+- The [CUDA toolkit](https://developer.nvidia.com/cuda-downloads) for `nvcc` (used: 13.5; for WSL2 choose the "WSL-Ubuntu" version, which has no driver).
+- Python 3.12 or newer (used: 3.14, the one that comes with Ubuntu 26.04), and [`uv`](https://docs.astral.sh/uv/) or `python3 -m venv` with `pip`.
+- These Ubuntu packages: a C++ compiler, and Tk for the post-processing window.
 
 ```bash
-uv venv .venv
+sudo apt install build-essential python3-tk
+```
+
+Then, in the main folder of the repository:
+
+```bash
+uv venv --python /usr/bin/python3 .venv
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install numpy scipy astropy opencv-python-headless matplotlib
+uv pip install -r requirements.txt
 export PATH=$PATH:/usr/local/cuda/bin
 bash scripts/fast/build.sh
 mkdir -p data/scratch_s15 data/scratch_s16 out/s15
 ```
 
+`--python /usr/bin/python3` matters: `python3-tk` belongs to the Python of the system. `build.sh` compiles for the GPU in the computer; for another one
+set for example `CUDA_ARCH=sm_86`. WSL2 shows the window by itself on Windows 11. On another computer without a screen, use the browser page (see below).
+
 ### Use
 
-Captures are raw frames, 8 to 16 bit, colour (Bayer) or mono: a SER file, a `.npy` file, or a folder of single frames. Exposure and times come from the
-time stamps or the capture program's text file; what cannot be found is asked for. Always start the programs from the main folder, and run one at a
-time (each uses the whole GPU).
+Captures are raw frames, 8 to 16 bit, colour (Bayer) or mono: a SER file, a `.npy` file, a FITS cube, or a folder of single frames (PNG, TIFF, FITS). AVI and
+other video files are not read. Always start the programs from the main folder, and run one at a time (each uses the whole GPU).
+No captures come with this repository, see [Reproducing the results](#reproducing-the-results).
+
+In the commands, replace the words in capitals: `TARGET` (name of the settings file), `TAG` (short name of a capture; **use a new one for every capture**), `CAPTURE` (your file or folder),
+`RUN` (name of the solution), `PICTURE` (name of the picture).
 
 ```bash
 # 1. settings file, camera, and the position of the target in every frame
 .venv/bin/python scripts/fast/newtarget.py TARGET --planet jupiter --D 0.2794 --eps 0.34 TAG=CAPTURE
 # 2. solve: wavefronts of all frames and the object, turned back to one moment (derotation); writes advice for the next night
 .venv/bin/python scripts/fast/solve.py scripts/fast/TARGET.json RUN
-# 3. planets: what is left of the telescope's aberrations, from the ringing beside the limb; refuses if it would not help
+# 3. large planets: what is left of the telescope's aberrations, from the ringing beside the limb; refuses if it would not help
 .venv/bin/python scripts/fast/aberr.py RUN RUN_c jupiter 2026-03-05T01:04:38
 # 4. picture for a noise budget of 0.44 % (out/s15/) and the plot of its measured contrast (out/contrast_PICTURE_n0.44.png)
 .venv/bin/python scripts/fast/render.py RUN_c 0.44 PICTURE
-# 5. final files: asinh picture, linear TIFF and FITS
+# 5. final picture, non-linear brightness (asinh), PNG 16 bit (out/)
 TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 # 6. optional: report on telescope, air, mount, refraction and camera
 .venv/bin/python scripts/fast/physics.py RUN scripts/fast/TARGET.json
-# 7. optional: post-processing, with sliders in the browser (http://127.0.0.1:8765) or as a chain of steps
-.venv/bin/python scripts/fast/post.py PICTURE gui
+# 7. optional: post-processing, in a window with sliders or as a chain of steps
+.venv/bin/python scripts/fast/post.py
 .venv/bin/python scripts/fast/post.py PICTURE contrast ringing color saturation:amount=1.5 name=NEW
 ```
 
-`--D` is the aperture in m, `--eps` the central obstruction as a fraction of it. The image scale is measured on the planet's disk, or given with
-`--pix` (arcsec per pixel). `--filter` names the filter of a mono camera. If the hot-pixel removal of the camera was off, add `--hotfilter off`.
+Results: step 2 writes `data/fast_RUN.npz` and `out/advice_RUN.txt` (what to do better next time), step 4 `out/s15/PICTURE_n0.44_asinh.png` and the contrast plot, step 5 `out/final_jupiter_PICTURE_n0.44_asinh.png`,
+step 6 `out/physics_RUN.md`. Without step 3, use `RUN` instead of `RUN_c` in step 4.
+
+Options of step 1:
+
+| Option | Meaning |
+|---|---|
+| `--D`, `--eps` | aperture in m, and central obstruction as a fraction of it (0 for a refractor). Always needed |
+| `--pix` | image scale in arcsec per pixel (206265 x pixel size / focal length). **Needed for Saturn, Uranus, Neptune and the Moon.** For the other planets it is measured on the disk if it is left out |
+| `--planet` | name of the planet; `--planet jupiter@2026-03-05T01:04:38` if the capture has no start time (UTC) |
+| `--texp`, `--dt` | exposure and time between two frames in ms. Read from the capture program's text file (SharpCap, FireCapture; same name as the capture) and from the time stamps. Without a text file, give `--texp` |
+| `--filter` | mono cameras: the filter (`L`, `R`, `IR685`, `CH4` ... or centre,width in nm) |
+| `--north` | direction of north in the picture, degrees clockwise from up. Only if the program asks for it |
+| `--hotfilter off` | the hot-pixel removal of the camera was off |
+
+`newtarget.py --help` lists all of them. The program prints which text file and which numbers it used: check them.
+
 Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only).
 
 **Orientation for the derotation.** No satellite and no rings are needed. The program uses `--north ANGLE` if it is given, then the shape of the disk, rings
@@ -78,33 +117,108 @@ not used better than a planet that stands still. If nothing shows, a message ask
 shows, the same for a plain stack and for a perfect telescope, and the real detail against the noise. The true contrast comes from the product of
 two independent halves of the frames, in which the noise drops out. An error of the blur common to both halves cannot be seen this way.
 
-**Post-processing** (`post.py`, step 7). Independent steps, each with an amount. Results: `out/post_NEW_*` with a recipe and a contrast plot before and after.
-
-| Step | What it does |
-|---|---|
-| `contrast` | puts back contrast that the smoothing of the solver took away, only where real detail is clearly stronger than the noise |
-| `ringing` | takes out leftover waves beside the outline. Cleans the sky; on the disk it does little |
-| `limb` | rebuilds the brightness towards the limb from the scattering law and the geometry of the date; takes out wide bands along Saturn's limb. Only when asked for: on a simulated Saturn full of storms it did harm. Refuses where the law does not fit (Jupiter) |
-| `color` | published colour of the planet (Mallama et al. 2017), or the camera's white from moonlight |
-| `saturation` | stronger colours, brightness unchanged, colour noise kept at its level |
-| `gamma`, `dither` | other brightness curve; fine grain. For the picture to look at only |
-
-Without a list of steps, `contrast ringing` is used. The FITS file never contains colour, gamma or grain. The window opens on this computer only and
-works for planets in three colours. Whole-frame Moon: `post.py moon NAME SETTINGS.json`.
+Finished pictures are PNG or JPEG. The FITS files in `out/s15/` and the statistics in `data/fast_RUN*.npz` are the solver's own linear data. Post-processing
+reads them, so keep them.
 
 Several captures of the same target can be given, each with its own tag. `cleanroom.sh` runs steps 2 and 4 without
-network and with nothing but the raw frames in sight. The settings of the Saturn run are in `scripts/fast/saturn.json` (without derotation) and `saturn_turn.json` (with).
+network and with nothing but the raw frames in sight: `RENDER="0.44 PICTURE" bash scripts/fast/cleanroom.sh scripts/fast/TARGET.json RUN TAG` (without the contrast plot). The settings of the Saturn run are in `scripts/fast/saturn.json` (without derotation) and `saturn_turn.json` (with).
 
 - **Grain (optional):** with `GRAIN=1` in front of step 4, a second picture `..._asinh_grain.png` is written. It has fine random grain, 1 % of full
   brightness in the bright areas and less in dark ones (any other number works too). An enlarged picture has no texture below the telescope's limit, and without grain it can look painted.
-  The grain is made by the computer and carries no information. It is never added to the FITS and TIFF files.
-- **Natural colours:** `white.py` measures the colour of moonlight in a Moon capture. Put its two numbers into the settings file as `"white"`.
-- **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --north ANGLE` in step 1. The
+  The grain is made by the computer and carries no information.
+- **Natural colours:** `white.py` measures the colour of moonlight in a Moon capture (only 8-bit captures of the SVBONY SV705C). Put its two numbers into the settings file as `"white"`.
+- **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --north ANGLE --pix SCALE` in step 1. The
   blur is then calibrated on the known apparent size of the planet. Leave out step 3. The way the picture ends at the finest scales (`FADE=1`)
-  did not help these two: use `FADE=0`.
-- **Targets larger than the sensor** (Moon): `moonchain.py NAME [ref=data/fast_EARLIER.npz] TAG=CAPTURE ...` goes from the raw frames to the finished picture of
+  did not help these two: write `FADE=0` in front of step 4.
+- **Targets larger than the sensor** (Moon): `moonchain.py NAME --D 0.2 --eps 0.465 --pix 0.105 [ref=data/fast_EARLIER.npz] TAG=CAPTURE ...` (with your telescope's numbers) goes from the raw frames to the finished picture of
   the whole frame (27 min with `ref`, the telescope's aberrations from an earlier solution). It solves the frame in small windows, each with its own
-  wavefronts. It needs 8-bit frames of a colour camera and λ/D between 4.4 and 8.3 pixels.
+  wavefronts. It needs 8-bit SER or `.npy` captures of a colour camera (at least 512 rows, 150 frames) and λ/D between 4.4 and 8.3 pixels.
+
+## Post-processing
+
+### The window
+
+```bash
+.venv/bin/python scripts/fast/post.py            # choose the picture in the window
+.venv/bin/python scripts/fast/post.py PICTURE    # open this one at once
+```
+
+![The post-processing window](images/window.png)
+
+*The window with the Saturn above. Non-linear brightness (asinh), limb rebuilt, 1 % grain.*
+
+1. Choose a picture from the list (double click), or press **Browse files...** The list has every picture of step 4 and everything saved in this window.
+   A saved picture opens with its source and its slider positions, so you can go on where you stopped.
+2. Move the sliders. The picture follows at once with a quick preview. When you stop, the exact picture replaces it after 1 to 6 seconds.
+3. Enter a name, choose the file type and press **Save**. The picture and `..._recipe.json` (all settings) are written to `out/`. An existing file is only replaced after a question.
+
+It works for planets in three colours. For the Moon use the terminal (below).
+
+| Control | Range, default | Meaning |
+|---|---|---|
+| **Open...** (Ctrl+O) | | choose another picture |
+| **Contrast boost** | 0-1, 1 | puts back contrast that the smoothing of the solver took away. It comes from the frames, and only for detail that is clearly stronger than the noise. 0: off, 1: all that was lost |
+| **Remove ringing** | 0-1, 1 | takes out faint waves that run beside the outline of globe and rings. Cleans the sky; on the disk it does little |
+| **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Does nothing where the law does not fit (Jupiter) |
+| **Color** (list) | as in the finished picture | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
+| **Saturation** | 0-3, 1 | strength of the colours; brightness stays. 0: grey, 1: unchanged |
+| **Color noise allowed** | 0.1-2, 1 | how much colour noise may remain, compared with the finished picture. Lower: smoother colours. Matters most with strong saturation |
+| **Brightness of the satellites** | x 1 to x 100, x 1 | makes satellites beside the planet brighter; the scale is logarithmic. They are found automatically. Grey if none was found |
+| **Brightness** (list) | asinh curve | how brightness is shown. *Asinh curve*: lifts dark areas and keeps bright ones from burning out. *Gamma*: the usual power law |
+| **Gamma** | 0.5-4, 2.2 | only with *Gamma*: shown brightness = brightness^(1/gamma). 1: linear, higher: dark areas brighter |
+| **Grain, %** | 0-3, 0 | fine random grain made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information |
+| **Grain size, px** | 0.3-1.5, 0.45 | width of the grains |
+| **Before (hold)** | | shows the picture without any step while held |
+| **Reset** | | all controls back to their defaults |
+| **Fit** | | whole picture in the window |
+| File type | PNG 16 bit | PNG 16 bit (best for further editing), PNG 8 bit, JPEG 8 bit at quality 100 |
+
+- **One slider back to its default:** double click or right click on it. Arrow keys move the slider used last.
+- **In the picture:** mouse wheel zooms, dragging moves, double click fits.
+- The text below **Save** says what every step did, with numbers.
+- Color, saturation, satellites, brightness and grain are for the eye. Do not measure on such a picture.
+
+**In the browser:** `post.py PICTURE browser` shows a similar page at `http://127.0.0.1:8765`, for computers without Tk. It can be reached from the same computer only.
+
+### In the terminal
+
+```bash
+.venv/bin/python scripts/fast/post.py PICTURE contrast ringing color saturation:amount=1.5 name=NEW image=jpg
+.venv/bin/python scripts/fast/post.py moon NAME SETTINGS.json contrast name=NEW
+```
+
+The steps are those of the window: `contrast`, `ringing`, `limb`, `color` (`to=published`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
+`gamma` (`value`), `dither` (`amount`, `size`). `image` is `png16`, `png8` or `jpg`. Without a value: saturation 1.25, satellites x 10, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
+The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain.py`. Besides picture and recipe, this writes a plot of the measured contrast before and after.
+
+## Reproducing the results
+
+**The numbers and pictures below cannot be reproduced exactly from this repository alone**, because the raw captures (43 GB for Saturn) are not in it.
+The method can be tried on any raw planetary capture. What it needs:
+
+- **Raw frames.** No stacking, no colour conversion, no sharpening, no lossy compression. Colour cameras: save the Bayer mosaic (RAW8 or RAW16).
+- **Short exposures**, 5 to 30 ms, and many frames: 10 000 or more for Jupiter or Saturn. A few captures of the same evening can be combined.
+- **A fine enough scale:** here 3.6 and 5.2 camera pixels per λ/D in green light, which is a focal ratio of about 7 to 10 times the pixel size in µm. The whole-frame Moon needs 4.4 to 8.3 pixels.
+- **The telescope's numbers:** aperture and central obstruction. Start times in UTC, for the derotation. Keep the capture program's text file.
+- Camera's own hot-pixel removal: tell the program if it was off (`--hotfilter off`).
+
+**Settings file.** `newtarget.py` writes `scripts/fast/TARGET.json`. The settings files that come with the code belong to the author's captures and are examples only. The main entries:
+
+| Entry | Meaning |
+|---|---|
+| `telescope`: `D`, `eps`, `pix` (`band`) | aperture (m), obstruction, arcsec per pixel (centre and width of the filter, nm) |
+| `crop` | part of the sensor that is used: first row, first column, rows, columns |
+| `captures`: `tag`, `path`, `frames`, `bayer` | name, file, number of frames, colour pattern (`MMMM`: mono) |
+| `captures`: `texp`, `dt`, `start`, `middle` | exposure and frame interval (ms), start in seconds of the UTC day, middle of the capture (UTC). Several captures of a planet all need `start` |
+| `captures`: `cam`, or `setting`, `wb`, `wbs` | camera as measured on the frames, or gain setting and white-balance factors (SV705C) |
+| `derotate`: `planet`, `utc`, `north` | derotation; leave the entry out to switch it off |
+| `disk`, `night` | small planets: computed size of the disk; numbers from another capture of the same night |
+| `white` | colour of a white source in this camera: red/green, blue/green |
+| `J`, `r0`, `extended` | wavefront modes per frame, first guess of the seeing (m), object larger than the sensor |
+
+The solver draws random numbers with a fixed start. A different GPU, driver or PyTorch version still changes the last digits, and so the noise, a little.
+
+**First test:** `NMAX=600 POST=6 BURN=200` in front of step 2 makes a short run of a few minutes on 600 frames. The picture will be poor, but every step is tried.
 
 The first lines of every program describe what it does and its options. "FINDINGS" in the comments refers to
 laboratory notes that are not part of this repository. Changes between versions: [CHANGELOG.md](CHANGELOG.md).

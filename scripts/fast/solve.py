@@ -6,9 +6,11 @@ Model of a raw frame:  censored noise( mosaic( warp_i( object * PSF_i * pixel ) 
 Everything except the telescope (D, obstruction, pixel scale, band) and the capture's noise numbers is estimated from the frames.
 Only the raw captures named in the configuration can be read (provenance.py stops the program otherwise); the list of files read is stored in the result.
 usage: solve.py config.json label      env SUB (frames per half and capture in the learning stage, 1024), ROUNDS (8), FULL=0 (skip the full pass), NMAX (max frames per capture)
-config: {"telescope": {"D": 0.2, "eps": 0.465, "pix": 0.1054}, "crop": [y0, x0, H, W], "captures": [{"tag", "gain", "read", "black", "dt"}, ...], "J": 36, "r0": 0.045, "warp": [sdy, sdx, ll, lt]}
+config: written by newtarget.py; its entries are explained in the README (Settings file)
 Writes data/fast_{label}.npz: per half object, statistics A, B on the working grid, learned parameters."""
-import sys, os, copy, contextlib, json, time, types, math, numpy as np, torch
+import sys
+if __name__ == '__main__' and (len(sys.argv) < 3 or sys.argv[1] in ('-h', '--help')): sys.exit(__doc__)
+import os, copy, contextlib, json, time, types, math, numpy as np, torch
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
 import memory, rawio, camera, detector, zero, mfbd, image, fmfbd as fm, turb, airerror, aniso, motion, refraction, exchange, moons, speckle, provenance as prov; from fmfbd import dev; from detector import Detector
 f32 = torch.float32; E = os.environ
@@ -122,16 +124,23 @@ class Solve:
         """proximal steps with an upper limit of the true operator (derotate.Moving.limit) and momentum (FISTA, restarted when it overshoots).  even: as many steps as this target needs to come as close to its best picture as one that stands still (limit 3) does in `its` steps, for a fair comparison: the error falls with steps/sqrt(limit)"""
         D = self.slotAB if col is None else col['slots']; st = self.stats if col is None else col['stats']; X = self.x if col is None else col['x']; ob = self.ob if col is None else col['ob']; g = self.g; sg = self.sig2 if col is None else col['sig2']; chg = 0.0
         for h in hs:
-            mv = self.moves[h] if col is None else col['moves'][h]; (setattr(mv, 'sats', self.moves[0].sats), setattr(mv, 'win', getattr(self.moves[0], 'win', None))) if col is None else None; Q = [(list(range(c['slots'][0], sum(c['slots']))), *D[(h, k)]) for k, c in enumerate(self.caps)]; Bt = sum(B.sum(0) + (0 if pin is None else pin[1]) for _, A, B, n, pin in Q); Bs, top = mv.limit(X[h], Bt, [(ks, B, pin) for ks, A, B, n, pin in Q]); Rg = self.expected((X if law is None else law)[h], Bt, sg) if mv.maps else 0*Bt; Rm = Rg; y = X[h].double(); old = y; t = 1.0
+            mv = self.moves[h] if col is None else col['moves'][h]; (setattr(mv, 'sats', self.moves[0].sats), setattr(mv, 'win', getattr(self.moves[0], 'win', None))) if col is None else None; Q = [(list(range(c['slots'][0], sum(c['slots']))), *D[(h, k)]) for k, c in enumerate(self.caps)]; Bt = sum(B.sum(0) + (0 if pin is None else pin[1]) for _, A, B, n, pin in Q); Bs, top = mv.limit(X[h], Bt, [(ks, B, pin) for ks, A, B, n, pin in Q]); Rg = self.expected((X if law is None else law)[h], Bt, sg) if mv.maps else 0*Bt; Rm = Rg; safe = None; B0 = Bs, top; y = X[h].double(); old = y; t = 1.0
             for r in range(4*its if even else its):
                 At = sum(mv.gather(y, A, B, ks, pin)[0] for ks, A, B, n, pin in Q); F = g.toq(torch.fft.rfft2(y)); R = At - Bt*F - (0 if not mv.maps else Rg*F if not self.CLOUDS else g.toq(torch.fft.rfft2(mv.clouds(torch.fft.irfft2(g.fromq((Rg*g.toq(torch.fft.rfft2(mv.clouds(y)))).to(torch.complex128)), s=(g.Hf, g.Wf))))))
-                if r and (c := -float(((F - F0).conj()*(R - R0)).real.sum())/max(float(((F - F0).abs()**2*(Bs + Rm)).sum()), 1e-300)) > 1: Bs = Bs*1.2*c; Rm = Rm*1.2*c; top *= 1.2*c; t = 1.0          # the operator is stronger here than the limit found: smaller steps from now on
-                F0, R0 = F, R; new = picture(ob[h], g.fromq(R + (Bs + Rm)*F), g.fromq(Bs + Rm), y, lam, 60, sg).double(); d = new - old; t2 = 1.0 if float(((y - new)*d).sum()) > 0 else (1 + math.sqrt(1 + 4*t*t))/2; y = new + ((t - 1)/t2 if t2 > 1 else 0.0)*d; t = t2; e = float(d.pow(2).mean().sqrt()/new.pow(2).mean().sqrt()); old = new
+                if r: c = -float(((F - F0).conj()*(R - R0)).real.sum())/max(float(((F - F0).abs()**2*(Bs + Rm)).sum()), 1e-300); c = c if math.isfinite(c) else 10.
+                if r and c > 1: Bs = Bs*1.2*c; Rm = Rm*1.2*c; top *= 1.2*c; t = 1.0          # the operator is stronger here than the limit found: smaller steps from now on
+                if r and c > 2:          # much stronger (few frames, noisy): the last step went much too far.  Back to where it began, with a limit that is certain
+                    if safe is None and mv.maps and self.CLOUDS: Bs, top = B0; safe = self.leaks(mv, Rg); Rm = safe
+                    F, R, y, old, ob[h]._admm = F0, R0, y0, y0, dual
+                F0, R0, y0, dual = F, R, y, ob[h]._admm; new = picture(ob[h], g.fromq(R + (Bs + Rm)*F), g.fromq(Bs + Rm), y, lam, 60, sg).double(); d = new - old; t2 = 1.0 if float(((y - new)*d).sum()) > 0 else (1 + math.sqrt(1 + 4*t*t))/2; y = new + ((t - 1)/t2 if t2 > 1 else 0.0)*d; t = t2; e = float(d.pow(2).mean().sqrt()/new.pow(2).mean().sqrt()); old = new
                 if e < tol*min(1., 3/top if even else 1.) or even and r + 1 >= its*math.sqrt(max(1., top/3)): break
             X[h] = old; chg = max(chg, 100*e); self.settled = (r + 1, top); Bw = Bt; At = Bt = 0
             for (ks, A, B, n, pin), k in zip(Q, range(len(Q))): a, b = mv.gather(old, A, B, ks, pin, W=Bw/Bs); st[(h, k)] = (a, b, n); At = At + a; Bt = Bt + b          # b stays what the frames really know: later steps weigh with it
             if col is None: self.AB = getattr(self, 'AB', [None, None]); self.AB[h] = (g.fromq(At), g.fromq(Bt))
         return chg
+    def leaks(self, mv, Rg):         # certain upper limit, scale by scale, of the damping inside the globe only: its mask carries damping from one scale to others (Cauchy-Schwarz: sum |M| x (|M| * Rg), M: spectrum of the mask)
+        g = self.g; full = lambda q: torch.fft.fftn(torch.fft.irfft2(q.to(torch.complex128), s=(g.Hf, g.Wf))).real; M = torch.fft.fft2(mv.inner.double()).abs()/(g.Hf*g.Wf); w = full(g.fromq(Rg))
+        return M.sum()*g.toq(torch.fft.ifft2(torch.fft.fft2(w)*torch.fft.fft2(M)).real[:, :g.Wf//2 + 1]).clamp(min=0)
     def moved(self, h, xo, fb, g_, lam, AB=None):          # picture step inside the rounds
         if AB is not None:           # sampling stage: statistics of the slots, averaged over the rounds like the others
             self.slotAB = getattr(self, 'slotAB', {}); self.stats = getattr(self, 'stats', {})

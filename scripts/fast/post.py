@@ -1,8 +1,8 @@
 """post: last improvements of a finished picture (any result of render.py or of the whole-frame Moon).  A chain of independent steps with plain parameters, so that a window with sliders can be put on top later.
    post.py NAME[:BUDGET] [step:key=value,...] ...               planet: out/s15/NAME_nBUDGET_*.fits
-   post.py moon NAME SETTINGS.json [step:key=value,...] ...     Moon:   data/scratch_s16/moon_NAME.npz and out/final_moon_full_NAME_linear.fits
-   post.py NAME gui: window with sliders in the browser (gui.py)
-   default: contrast ringing;   name=NEW: name of the result (default NAME_post)
+   post.py moon NAME SETTINGS.json [step:key=value,...] ...     Moon:   data/scratch_s16/moon_NAME.npz and out/s15/final_moon_full_NAME_linear.fits
+   post.py: desktop window with sliders, choose the picture there (window.py; needs the Ubuntu package python3-tk);   post.py NAME[:BUDGET]: the same with this picture;   post.py NAME browser: the same as a page in the browser (gui.py)
+   Without steps but with name= or image=: contrast ringing;   name=NEW: name of the result (default NAME_post);   image=png16 (default), png8 or jpg (8 bit, quality 100): file of the picture to look at;   existing files are only replaced after a question, or with overwrite=1
 Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.half and returns a line of text):
   contrast   most = largest noise allowed (%): the point moves to coarser sizes until it is kept (default: MOST x the budget of the picture for the three automatic points, no limit for a size in arcsec)
              to = noise (default: where real detail and noise are equally strong), half, eighty (where the picture shows 50, 80 % of the true contrast), or a size in arcsec;  amount = 0..1
@@ -14,11 +14,11 @@ Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.
              A colour stays unchanged where the detail gained is less than WORTH x the noise gained
   ringing    amount = 0..1: leftover waves beside the outline, found by themselves and taken out (waves.py)
   limb       amount = 0..1: brightness towards the limb rebuilt from the scattering law (falloff.py); takes out wide bands along the limb; only when asked for
-  color, saturation, gamma, dither: only for the picture to look at (tone.py)
-Result: out/post_NAME_* : asinh.png or gamma2.2.png (non-linear brightness, for the eye), linear.tif (with the colours if step color was asked for), linear.fits (32 bit, as measured), recipe.json (all steps, to repeat them), contrast.png (contrast against the size of the detail, before and after)
+  color, saturation, satellites, gamma, dither: only for the picture to look at (tone.py)
+Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again in the window), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  The linear data stay in the files of render.py
 Chosen by hand: GENTLE, STEEP, BESIDE, SOFT, LOCAL, AROUND, WORTH, MOST, ROLL (below)"""
-import sys, os, json, math, time, shutil, numpy as np, torch
-sys.path[:0] = [q for q in ('scripts/fast', 'scripts') if q not in sys.path]
+import sys, os, json, math, time, numpy as np, torch
+sys.path[:] = ['scripts/fast', 'scripts'] + [q for q in sys.path if q not in ('scripts/fast', 'scripts')]          # always in this order
 import contrast, show, tone; from astropy.io import fits; from scipy import ndimage as ndi
 dev = contrast.dev; f64, f32 = torch.float64, torch.float32
 GENTLE = 1.8           # brightness range over twice the width / over the width of an edge: 1 for a step, 2 for an even slope
@@ -40,8 +40,14 @@ def hard(x, lod, step):          # where hard edges are: brightness steps higher
     r = .75*lod; h = pool(x, r) - pool(x, r, -1); h2 = pool(x, 2*r) - pool(x, 2*r, -1); return smooth(h/step - 1)*smooth((GENTLE - h2/h.clamp(min=1e-9))/.3) > 0          # a slope that goes on is no edge
 def spread(v, sg):          # Gaussian mean, sg in px
     n = 2*int(3*sg) + 1; t = torch.arange(n, device=dev, dtype=v.dtype) - n//2; g = torch.exp(-.5*(t/sg)**2); g = g/g.sum(); q = torch.nn.functional.pad(v[None, None], (n//2,)*4, mode='reflect'); return torch.nn.functional.conv2d(torch.nn.functional.conv2d(q, g[None, None, :, None]), g[None, None, None, :])[0, 0]
+IMAGES = dict(png16=('png', 16), png8=('png', 8), jpg=('jpg', 8))
+def write(P, o, p):          # picture to look at, p: 0..1, RGB; P.image: kind of file
+    import cv2; e, n = IMAGES[getattr(P, 'image', 'png16')]; m = 2**n - 1; f = f'{o}{tone.tag(P)}.{e}'; assert cv2.imwrite(f, (np.clip(p, 0, 1)*m + .5).astype(np.uint16 if n == 16 else np.uint8)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444] if e == 'jpg' else []), f'{f} could not be written'; return f
+def existing(P, name):          # -> files of an earlier result with this name.  Finished renders are never replaced
+    import glob
+    if isinstance(P, Moon): assert name != P.name, f'{name} is the name of a finished picture, choose another'; return sorted(f for t in ('recipe.json', 'contrast.png', 'asinh.*', 'gamma*') for f in glob.glob(f'out/post_{glob.escape(name)}_{t}'))
+    a = sorted(glob.glob(f'out/post_{glob.escape(name)}_n{P.budget:g}_*')); b = sorted(glob.glob(f'out/s15/{glob.escape(name)}_n{P.budget:g}_*')); assert name != P.name and (a or not b), f'{name} is the name of a finished render, choose another'; return a
 class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W), linear, on the fine grid
-    real = False          # True: step color was asked for, linear.tif gets the colours too
     def __init__(s, name, budget=.44):
         s.name, s.budget, s.pre = name, budget, f'out/s15/{name}_n{budget:g}'; s.parts, s.I = contrast.load(name, budget); s.T = contrast.table({c: [v] for c, v in s.parts.items()}, s.I); s.S = contrast.summary(s.T, s.I); s.cols = [c for c in 'RGB' if c in s.parts]
         s.head = fits.getheader(s.pre + '_fine.fits'); s.v = torch.as_tensor(fits.getdata(s.pre + '_fine.fits').astype(np.float64), device=dev); p = s.parts['G']; s.F = s.v.shape[1]//p.H; s.pix = s.I['pix']/s.F; s.lod = s.I['bands']['G'][0]*1e-9/s.I['D']*206264.8/s.pix
@@ -59,17 +65,15 @@ class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W)
     def filtered(s, D, w, c):          # w(k) applied to pictures on the fine grid, k in cycles per camera pixel
         p = s.parts[c]; F = s.F; q = torch.zeros(*D.shape[:-2], p.Hf*F, p.Wf*F, dtype=f64, device=dev); cut = (..., slice(p.py*F, (p.py + p.H)*F), slice(p.px*F, (p.px + p.W)*F)); q[cut] = D
         k = torch.hypot(torch.fft.fftfreq(p.Hf*F, device=dev, dtype=f64)[:, None], torch.fft.rfftfreq(p.Wf*F, device=dev, dtype=f64)[None])*F; return torch.fft.irfft2(torch.fft.rfft2(q)*w(k), s=q.shape[-2:])[cut]
-    def out(s, name):          # files like those of render.py, so that every program can go on with them
-        F = s.F; pre = f'out/s15/{name}_n{s.budget:g}'; V = torch.cat([s.v[None], s.half]); k = torch.tensor([.25, .5, .25], device=dev, dtype=f64); q = V.reshape(-1, 1, *V.shape[-2:])
-        cam = (torch.nn.functional.conv2d(torch.nn.functional.pad(q, (1, 1, 1, 1), mode='replicate'), (k[:, None]*k[None])[None, None])[..., ::2, ::2] if F == 2 else q[..., ::F, ::F]).reshape(3, len(s.cols), *[n//F for n in V.shape[-2:]]).cpu().numpy().astype(np.float32); h = s.head.copy(); h['POST'] = f'out/post_{name}_n{s.budget:g}_recipe.json'
-        for i, c in enumerate(s.cols): h['NOISE'] = round(s.noise(i), 4); fits.writeto(f'{pre}_{c}.fits', cam[:, i], h, overwrite=True)
-        t = lambda a: a if len(a) == 3 else np.repeat(a, 3, 0); fits.writeto(pre + '_fine.fits', t(s.v.cpu().numpy().astype(np.float32)), h, overwrite=True); r = t(cam[0]); fits.writeto(pre + '_rgb.fits', r, h, overwrite=True); shutil.copy(s.pre + '_inputs.json', pre + '_inputs.json')
-        import cv2; o = f'out/post_{name}_n{s.budget:g}_'; u = lambda a: (np.clip(a, 0, 1)*65535 + .5).astype(np.uint16)[..., ::-1]; cv2.imwrite(o + tone.tag(s) + '.png', u(tone.picture(s) if len(s.cols) == 3 else tone.grained(s, tone.curve(s, np.moveaxis(t(s.v.cpu().numpy()), 0, -1), *tone.scale(s, t(s.first_.cpu().numpy())))))); r3 = np.moveaxis(r, 0, -1)*(np.array(s.gain) if s.real else 1.)
-        cv2.imwrite(o + 'linear.tif', u(r3/(1.05*np.percentile(r3, 99.99)))); shutil.copy(pre + '_rgb.fits', o + 'linear.fits'); return o
+    def out(s, name):          # -> start of the file names
+        o = f'out/post_{name}_n{s.budget:g}_'; write(s, o, tone.picture(s) if len(s.cols) == 3 else tone.grained(s, tone.curve(s, np.moveaxis(np.repeat(s.v.cpu().numpy(), 3, 0), 0, -1), *tone.scale(s, np.repeat(s.first_.cpu().numpy(), 3, 0))))); return o
+    def coarse(s):          # {colour: all, even, odd} in camera pixels, as in the files of render.py
+        F = s.F; V = torch.cat([s.v[None], s.half]); k = torch.tensor([.25, .5, .25], device=dev, dtype=f64); q = V.reshape(-1, 1, *V.shape[-2:]); q = torch.nn.functional.conv2d(torch.nn.functional.pad(q, (1, 1, 1, 1), mode='replicate'), (k[:, None]*k[None])[None, None])[..., ::2, ::2] if F == 2 else q[..., ::F, ::F]
+        q = q.reshape(3, len(s.cols), *[n//F for n in V.shape[-2:]]).cpu().numpy().astype(np.float32); return {c: q[:, i] for i, c in enumerate(s.cols)}
     def noise(s, i): d = (s.half[0, i] - s.half[1, i])/2; return 100*float(d[s.quiet].std())/s.top/max(float(s.v[i][s.quiet].median()/s.v[s.cols.index('G')][s.quiet].median()), 1e-6)
-    def check(s, name): return contrast.run(name, s.budget)
+    def check(s, name): p, I = contrast.load(s.name, s.budget, pics=s.coarse()); T = contrast.table({c: [v] for c, v in p.items()}, I); print(contrast.text(T, I, f'{name}, green')); return T, I
 class Moon:          # whole-frame Moon: v = brightness of moonfinal.py; the correction is put together from all windows and goes into every colour alike
-    dist = None; F = 1; cols = ['G']; budget = .44; planet = None; white = None; gain = (1., 1., 1.); real = False
+    dist = None; F = 1; cols = ['G']; budget = .44; planet = None; white = None; gain = (1., 1., 1.)
     def __init__(s, name, cfg):
         import finish; s.name = name; t = json.load(open(cfg))['telescope']; band = tuple(t.get('band', (535., 45.))); s.I = dict(D=t['D'], eps=t['eps'], pix=t['pix'], bands={c: band for c in 'RGB'}, planet=None, mono=True); s.pix = t['pix']; s.lod = band[0]*1e-9/t['D']*206264.8/s.pix
         P, _ = contrast.moon(name); s.T = contrast.table({'G': P}, s.I); s.S = contrast.summary(s.T, s.I); del P; z = np.load(f'data/scratch_s16/moon_{name}.npz'); s.z = {k: z[k] for k in z.files}; L = torch.as_tensor(z['L'].astype(np.float64), device=dev); s.v, s.half, s.old = L[:1].clone(), L[1:, None].clone(), L[0].clone(); s.H, s.W = L.shape[1:]; s.top = float(z['peak'])
@@ -84,10 +88,14 @@ class Moon:          # whole-frame Moon: v = brightness of moonfinal.py; the cor
     def filtered(s, D, w, c): n = 32; q = torch.nn.functional.pad(D.reshape(-1, 1, s.H, s.W), (n,)*4, mode='reflect'); h, l = q.shape[-2:]; k = torch.hypot(torch.fft.fftfreq(h, device=dev, dtype=f64)[:, None], torch.fft.rfftfreq(l, device=dev, dtype=f64)[None]); return torch.fft.irfft2(torch.fft.rfft2(q)*w(k), s=(h, l))[..., n:-n, n:-n].reshape(D.shape)
     def noise(s, i): return s.grain(((s.half[0, 0] - s.half[1, 0])/2).cpu().numpy(), s.quiet.cpu().numpy(), s.top)
     def out(s, name):
-        import cv2; D = (s.v[0] - s.old).cpu().numpy(); f = f'out/final_moon_full_{s.name}_linear.fits'; a = fits.getdata(f).astype(np.float64); h, w = a.shape[1:]; L = s.old.cpu().numpy(); g = a[1]; b = min(((float(np.std((g - L[y:y + h, x:x + w])[::7, ::7])), y, x) for y in range(0, s.H - h + 1, 4) for x in range(0, s.W - w + 1, 4))); assert b[0] < .2*float(np.std(g[::7, ::7])), f'{f} does not belong to moon_{s.name}.npz'; a = np.maximum(a + D[b[1]:b[1] + h, b[2]:b[2] + w], 0)
-        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); u = lambda q: (np.clip(q, 0, 1)*65535 + .5).astype(np.uint16)[..., ::-1]; cv2.imwrite(o + tone.tag(s) + '.png', u(tone.grained(s, show.curve(v, 1., top) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top)))); cv2.imwrite(o + 'linear.tif', u(v/top)); hd = fits.Header(); hd['POST'] = o + 'recipe.json'; fits.writeto(o + 'linear.fits', a.astype(np.float32), hd, overwrite=True)
-        np.savez(f'data/scratch_s16/moon_{name}.npz', **dict(s.z, L=torch.cat([s.v, s.half[:, 0]]).cpu().numpy().astype(np.float32))); return o
-    def check(s, name): s.win = None; return contrast.run_moon(s.name, s.I['D'], s.I['eps'], s.I['pix'], s.I['bands']['G'], out=name)
+        import cv2; D = (s.v[0] - s.old).cpu().numpy(); f = [f'{q}/final_moon_full_{s.name}_linear.fits' for q in ('out/s15', 'out')]; f = f[0] if os.path.exists(f[0]) else f[1]; a = fits.getdata(f).astype(np.float64); h, w = a.shape[1:]; L = s.old.cpu().numpy(); g = a[1]; b = min(((float(np.std((g - L[y:y + h, x:x + w])[::7, ::7])), y, x) for y in range(0, s.H - h + 1, 4) for x in range(0, s.W - w + 1, 4))); assert b[0] < .2*float(np.std(g[::7, ::7])), f'{f} does not belong to moon_{s.name}.npz'; a = np.maximum(a + D[b[1]:b[1] + h, b[2]:b[2] + w], 0)
+        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); write(s, o, tone.grained(s, show.curve(v, 1., top) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top)))
+        return o
+    def check(s, name):
+        s.win = None; t = f'{name}_check{os.getpid()}'; f = f'data/scratch_s16/moon_{t}.npz'; b = s.I['bands']['G']; I = dict(D=s.I['D'], eps=s.I['eps'], pix=s.I['pix'], bands={c: tuple(b) for c in 'RGB'}, planet=None, mono=True)
+        try: np.savez(f, **dict(s.z, L=torch.cat([s.v, s.half[:, 0]]).cpu().numpy().astype(np.float32))); p, _ = contrast.moon(s.name, t)          # only for the plot
+        finally: os.path.exists(f) and os.remove(f)
+        T = contrast.table({'G': p}, I); print(contrast.text(T, I, f'{name}, Moon, green')); return T, I
 def point(P, c, to):          # size (arcsec) down to which the contrast is asked for, and why
     S, l = P.S[c], P.I['line'][c]
     if not l: return None, 'not measurable'
@@ -155,13 +163,32 @@ def compare(P, T, I, out, title, asked=None):          # contrast and noise agai
 STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'limb': step_limb, **tone.STEPS}
 def run(P, steps, name, log=print):          # steps: [(step, parameters)]
     R = []
-    for n, a in steps: t = STEPS[n](P, **a); P.real |= n == 'color'; log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
-    o = P.out(name); json.dump(dict(source=P.name, steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
+    for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
+    o = P.out(name); json.dump(dict(source=P.name, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
 if __name__ == '__main__':
-    torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); a = [v for v in a if not v.startswith('name=')]
+    torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); opt = dict(v.split('=') for v in a if v.startswith(('image=', 'overwrite='))); a = [v for v in a if not v.startswith(('name=', 'image=', 'overwrite='))]; assert opt.get('image', 'png16') in IMAGES, 'image: ' + ', '.join(IMAGES)
+    top = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if not os.path.isdir('out/s15') and os.path.isdir(top + '/out/s15'): os.chdir(top)          # started from another folder
+    a = [v for v in a if v != 'gui']
+    if not a or (len(a) == 1 and a[0] != 'moon' and not name and not opt):          # no steps: window
+        import importlib.util as iu, gui
+        pick = tuple((a[0].split(':') + ['0.44'])[:2]) if a else None
+        pick = pick and (gui.which(f'{pick[0]}_n{float(pick[1]):g}_') or pick)
+        if pick and len(pick) < 3: sys.exit(f'No finished picture "{pick[0]}" with a noise of {pick[1]} % in {os.path.abspath("out/s15")}.   Without a name, the window lets you choose one')
+        if not iu.find_spec('tkinter'): sys.exit('The window needs one Ubuntu package. Install it with:   sudo apt install python3-tk\nUntil then, the same sliders open as a page in the browser:   post.py NAME browser')
+        import window; window.open_window(pick); sys.exit()
+    import gui
+    w = None if a[0] == 'moon' else gui.which('{}_n{:g}_'.format(*(lambda n, b='.44': (n, float(b)))(*a[0].split(':'))))
+    if a[0] != 'moon' and (w is None or w[2]): sys.exit(f'No finished picture "{a[0]}" in {os.path.abspath("out/s15")}' if w is None else f'{w[0]} was made from {json.load(open(w[2]))["source"]}: give the steps for that one')
     if a[0] == 'moon': n = a[1]; P = Moon(n, a[2]); a = a[2:]
     else: n, b = (a[0].split(':') + ['0.44'])[:2]; P = Planet(n, float(b))
-    if a[1:] == ['gui']: import gui; gui.serve(P); sys.exit()
-    st = [parse(v) for v in a[1:]] or [('contrast', {}), ('ringing', {})]; name = name or n + '_post'; o = run(P, st, name); print(f'wrote {o}*   [{time.time() - t0:.0f}s]')
+    if a[1:] == ['browser']: import gui; gui.serve(P); sys.exit()
+    st = [parse(v) for v in a[1:]] or [('contrast', {}), ('ringing', {})]; name = name or n + '_post'; P.image = opt.get('image', 'png16')
+    try: there = existing(P, name)
+    except AssertionError as e: sys.exit(f'Nothing written: {e}')
+    if there and opt.get('overwrite') != '1':
+        print(f'{len(there)} files of an earlier result "{name}" exist, for example {there[0]}')
+        if not sys.stdin.isatty() or input('Replace them? [y/N] ').strip().lower() not in ('y', 'yes'): sys.exit('Nothing written.  Choose another name with name=NEW, or replace them with overwrite=1')
+    o = run(P, st, name); print(f'wrote {o}*   [{time.time() - t0:.0f}s]')
     if int(os.environ.get('CONTRAST', 1)): T, I = P.check(name); compare(P, T, I, o + 'contrast.png', (n + ', green') if len(T) > 1 or a[0] == 'moon' else n, getattr(P, 'asked', {}).get('G'))

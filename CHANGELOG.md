@@ -1,5 +1,29 @@
 # Change log
 
+## 2026-12-28, window and first public documentation
+
+### Added
+- **Window with sliders** (`window.py`, needs `python3-tk`): `post.py` without arguments opens it. List of all pictures with search, live preview, file types PNG 16 bit, PNG 8 bit and JPEG,
+  question before a file is replaced. Double or right click on a slider: its default. A saved picture opens again with its slider positions.
+- **Brightness of the satellites** (`points.py`): found automatically, made up to 100 times brighter for the eye.
+- **Published colour of Saturn** uses globe and B ring together (`ringcolor.py`).
+- README: supported hardware, prerequisites, meaning of every control, what is needed to reproduce the results. `requirements.txt` with exact versions.
+
+### Changed
+- Finished pictures are PNG or JPEG only, without copies in TIFF and FITS. The solver's working data stay as FITS in `out/s15/`.
+- The exact picture in the window is calculated as it is saved, also at partial contrast (before: up to 6 of 255 apart).
+- `post.py`: a result cannot replace the finished Moon picture it was made from.
+
+### Fixed
+- Derotation with few frames (a trial run of 600) stopped with `linalg.inv: singular`. The step size of the picture now has a certain upper limit, used when the quick estimate fails. Runs in which it does not fail give the same result as before.
+- `newtarget.py` and `moonchain.py` no longer fall back to the author's telescope: `--D` and `--eps` are required. The exposure is never taken from another capture's text file.
+  A tag or settings name that belongs to other captures is refused.
+- `cleanroom.sh` works with SER and 16-bit captures. `physics.py` works when the orientation of the planet was not found. `white.py` refuses cameras it does not know.
+- Clear messages for a missing CUDA library, a missing GPU, missing arguments and AVI files.
+
+### Known limits
+- Tested on one GPU only (RTX 4060 Laptop, WSL2). The window does not open pictures of the Moon.
+
 ## 2026-12-28, post-processing
 
 ### Added
@@ -15,7 +39,7 @@
 - README: Saturn picture and table are now those of 2026-12-28 (derotation, post-processing), measured as before; the solver's picture and the post-processed one have their own columns.
 
 ### Known limits
-- Ringing on the disk itself is hardly corrected. The window was tested through its addresses, not yet in a browser. No window for the Moon.
+- Ringing on the disk itself is hardly corrected. No window for the Moon.
 
 ## 2026-12-28, derotation
 

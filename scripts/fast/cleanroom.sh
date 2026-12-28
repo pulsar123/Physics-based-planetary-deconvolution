@@ -6,12 +6,22 @@
 #   RENDER="0.44 name"   also makes the final images in there (render.py with this noise budget and name; they appear in out/s15/)
 #   ONLYRENDER=1         makes only the images, from the statistics data/fast_LABEL.npz of an earlier run (name no tags)
 set -e; P=$(cd "$(dirname "$0")/../.." && pwd); CFG=$(realpath "$1"); LABEL=$2; shift 2; TAGS="$*"; ROOM=$P/room_$LABEL; rm -rf "$ROOM"; mkdir -p "$ROOM"/{scripts/fast,data,out,.venv}
-for f in solve fmfbd detector motion refraction turb aniso exchange moons speckle outline provenance rawio image render zero coarse fade show derotate satellites edgering limbsmooth memory camera airerror advise framepower contrast; do cp "$P/scripts/fast/$f.py" "$ROOM/scripts/fast/"; done; cp "$P/scripts/ephem.py" "$ROOM/scripts/fast/"; cp "$P"/scripts/fast/*.so "$ROOM/scripts/fast/"; cp "$P/scripts/mfbd.py" "$P/scripts/psfmodel.py" "$ROOM/scripts/" 2>/dev/null || true; cp "$CFG" "$ROOM/config.json"
-for t in $TAGS; do touch "$ROOM/data/$t.npy" "$ROOM/data/reg_$t.npz"; done
+for f in solve fmfbd detector motion refraction turb aniso exchange moons speckle outline provenance rawio image render zero coarse fade show derotate satellites edgering limbsmooth memory camera airerror advise framepower contrast; do cp "$P/scripts/fast/$f.py" "$ROOM/scripts/fast/"; done; cp "$P/scripts/ephem.py" "$ROOM/scripts/fast/"; cp "$P"/scripts/fast/*.so "$ROOM/scripts/fast/"; cp "$P/scripts/mfbd.py" "$P/scripts/psfmodel.py" "$ROOM/scripts/" 2>/dev/null || true; 
+# captures lie at their own places (SER files on a data drive, .npy in data/): in the room each one is data/TAG.EXTENSION
+FILES=$("$P/.venv/bin/python" - "$CFG" "$ROOM/config.json" "$P" $TAGS <<'PY'
+import json, os, sys
+c = json.load(open(sys.argv[1])); tags = sys.argv[4:]
+for q in c['captures']:
+    f = q.get('path') or f"data/{q['tag']}.npy"
+    if q['tag'] in tags: q['path'] = f"data/{q['tag']}{os.path.splitext(f)[1]}"; print(os.path.realpath(os.path.join(sys.argv[3], f)), q['path'], sep='\t')
+json.dump(c, open(sys.argv[2], 'w'), indent=1)
+PY
+)
+while IFS=$'\t' read -r src dst; do [ -z "$src" ] || touch "$ROOM/$dst"; done <<< "$FILES"; for t in $TAGS; do touch "$ROOM/data/reg_$t.npz"; done
 if [ -n "$ONLYRENDER" ]; then cp "$P/data/fast_$LABEL.npz" "$ROOM/data/"; fi
-export P ROOM LABEL TAGS RENDER ONLYRENDER; PY=$(readlink -f "$P/.venv/bin/python"); export PY
+export P ROOM LABEL TAGS RENDER ONLYRENDER FILES; PY=$(readlink -f "$P/.venv/bin/python"); export PY
 unshare -rnm bash -c '
-  set -e; for t in $TAGS; do mount --bind "$P/data/$t.npy" "$ROOM/data/$t.npy"; mount -o remount,ro,bind "$ROOM/data/$t.npy"; mount --bind "$P/data/reg_$t.npz" "$ROOM/data/reg_$t.npz"; done
+  set -e; while IFS=$(printf "\t") read -r src dst; do if [ -n "$src" ]; then mount --bind "$src" "$ROOM/$dst"; mount -o remount,ro,bind "$ROOM/$dst"; fi; done <<< "$FILES"; for t in $TAGS; do mount --bind "$P/data/reg_$t.npz" "$ROOM/data/reg_$t.npz"; done
   mount --bind "$P/.venv" "$ROOM/.venv"; H=$(mktemp -d); mkdir -p "$H/pyroot"
   exec 9<"$ROOM"; mkdir -p /tmp/keep_$$; mount --rbind "$ROOM" /tmp/keep_$$; case "$PY" in /home/*) B=$(echo "$PY" | sed -E "s#(/home/[^/]+/.*/[^/]*python[^/]*)/bin/.*#\1#"); mkdir -p /tmp/py_$$; mount --bind "$B" /tmp/py_$$;; *) B="";; esac
   mount -t tmpfs none /mnt; U=$(echo "$P" | cut -d/ -f1-3); mount -t tmpfs none "$U"; mkdir -p "$P"; mount --rbind /tmp/keep_$$ "$P"; if [ -n "$B" ]; then mkdir -p "$B"; mount --bind /tmp/py_$$ "$B"; fi

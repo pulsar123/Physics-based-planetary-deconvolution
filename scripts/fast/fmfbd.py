@@ -15,6 +15,9 @@ import memory
 from concurrent.futures import ThreadPoolExecutor
 import rawio
 dev = 'cuda'; f32, c64 = torch.float32, torch.complex64; HERE = os.path.dirname(os.path.abspath(__file__))
+
+if not os.path.exists(os.path.join(HERE, 'libfk.so')): raise SystemExit('The CUDA library is missing.  Build it first:  bash scripts/fast/build.sh')
+if not torch.cuda.is_available(): raise SystemExit('No NVIDIA GPU found (or its driver does not work): this program needs one.  Test: nvidia-smi')
 _lib = ctypes.CDLL(os.path.join(HERE, 'libfk.so')); _lib.fk_i0.restype = ctypes.c_double; _lib.fk_i0.argtypes = [ctypes.c_double]
 NT, KMAX = 6, 0.225
 _s = 1/(2*0.23); BETA = math.pi*math.sqrt((NT/_s)**2*(_s - 0.5)**2 - 0.8)

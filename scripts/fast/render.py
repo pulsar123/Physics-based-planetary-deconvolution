@@ -12,13 +12,14 @@
   5. fade-out     (FADE=1, default for planets; replaces 3) a picture of the rule as weak as the budget allows; what the rule took away is put back from the frames, frequency by frequency, up to the noise budget, and the beam is the finest
                   one whose edges do not ring and do not look painted: fade.py.  env RING=0.7 (ringing allowed / noise allowed), BEYOND=0.5 (% of the detail that may be finer than the telescope's limit, i.e. drawn by the rule), QUIET=0.6 (share of the budget that noise of the rule may fill), BEAM (fixed beam, px), SHOWFADE=1
 usage: render.py label budget[,budget...] [name]     env F=2, FILT=1 (noise removed by frequency, signal/(signal + mu noise); 0: by a wider beam), FMIN=1.0 (px), RULE=1 (see 3), TGT=auto (or a fixed beam, e.g. G3w: Gaussian 3 px fwhm x band taper), BETA=auto (camera px; 0: rule on the brightness itself), EPS=auto (brightness per px), ITO=4000, CAPS
-writes out/s15/{name}_n{budget}_{G,R,B}.fits (planes all, even, odd; camera pixels), _rgb.{fits,png,tif} (camera pixels), _fine.{fits,png,tif} (F times finer),
+writes out/s15/{name}_n{budget}_{G,R,B}.fits (planes all, even, odd; camera pixels), _rgb.{fits,png} (camera pixels), _fine.{fits,png} (F times finer),
        _asinh.png (the picture to look at: F times finer, 16 bit, non-linear brightness; with GRAIN=1 also _asinh_grain.png: the same with 1 % of fine grain made by the computer, which hides that an enlarged picture has no
        texture below the telescope's limit; for the eye only, never in the data files),
        _view.png (enlarged, linear brightness), _natural.png (the same with the settings' white reference).  All others are linear in brightness unless GAMMA is set (display only; default 1)
 white balance: _rgb, _fine, _view: red and blue scaled so that the target is grey on average;  _natural: red and blue divided by the colour of a white source in this camera ("white": [R/G, B/G] in the settings,
        e.g. measured on moonlight), nothing assumed about the target"""
 import sys, os, time, json, math, numpy as np, torch, cv2
+if len(sys.argv) < 3 and __name__ == '__main__': sys.exit(__doc__)
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
 from scipy import ndimage as ndi
 from astropy.io import fits
@@ -178,7 +179,7 @@ for N in BUD:
     order = [CH.index(c) for c in (0, 1, 2)] if len(CH) == 3 else [0, 0, 0]
     for tag, a in (('rgb', Rn[0]), ('fine', Rf[0])):
         G_ = a[0].astype(float); f = F if tag == 'fine' else 1; m = ndi.binary_erosion(ndi.gaussian_filter(G_, 3*f) > .5*np.percentile(G_, 99.5), iterations=5*f); m = m if m.sum() > 50 else G_ > .5*np.percentile(G_, 99.5); wb = [np.median(G_[m])/np.median(a[i][m]) for i in order]; rgb = np.stack([a[i]*w for i, w in zip(order, wb)], -1).astype(float)
-        fits.writeto(f'out/s15/{pre}_{tag}.fits', np.stack([a[i] for i in order]).astype(np.float32), hd, overwrite=True); v = u16(rgb, 1.05*np.percentile(rgb, 99.99))[..., ::-1]; [cv2.imwrite(f'out/s15/{pre}_{tag}.{e}', v) for e in ('png', 'tif')]
+        fits.writeto(f'out/s15/{pre}_{tag}.fits', np.stack([a[i] for i in order]).astype(np.float32), hd, overwrite=True); v = u16(rgb, 1.05*np.percentile(rgb, 99.99))[..., ::-1]; cv2.imwrite(f'out/s15/{pre}_{tag}.png', v)
     show_ = lambda v, f_: cv2.imwrite(f_, (255*np.clip((b_ := cv2.resize(v.astype(np.float32), None, fx=1.7, fy=1.7, interpolation=cv2.INTER_CUBIC) if max(v.shape) < 1200 else v)/(1.03*np.percentile(b_, 99.95)), 0, 1)[..., ::-1]**(1/float(E.get('GAMMA', 1))) + .5).astype(np.uint8)); show_(rgb, f'out/s15/{pre}_view.png'); hd['WB_R'], hd['WB_B'] = round(float(wb[0]), 4), round(float(wb[2]), 4)
     cv2.imwrite(f'out/s15/{pre}_asinh.png', (65535*look(Rf[0], order, wb) + .5).astype(np.uint16)[..., ::-1]); GRAIN and cv2.imwrite(f'out/s15/{pre}_asinh_grain.png', (65535*show.dither(look(Rf[0], order, wb), GRAIN) + .5).astype(np.uint16)[..., ::-1])
     if WHITE is not None and len(CH) == 3: show_(np.stack([Rf[0][order[0]]/WHITE[0], Rf[0][order[1]], Rf[0][order[2]]/WHITE[1]], -1), f'out/s15/{pre}_natural.png')

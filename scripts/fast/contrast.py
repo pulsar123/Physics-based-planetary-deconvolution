@@ -68,11 +68,11 @@ def cross(x, y, level):          # size where y falls to the level, coming from 
     for i in range(1, len(x)):
         if np.isfinite(y[i]) and np.isfinite(y[i - 1]) and y[i] < level <= y[i - 1]: return float(math.exp(np.interp(level, [y[i], y[i - 1]], [math.log(x[i]), math.log(x[i - 1])])))
     return None
-def load(name, budget, label=None):          # a finished picture (render.py) with the statistics behind it -> {colour: Part}, facts
+def load(name, budget, label=None, pics=None):          # a finished picture (render.py; pics: {colour: all, even, odd in camera pixels} instead of its files) with the statistics behind it -> {colour: Part}, facts
     pre = f'out/s15/{name}_n{budget:g}'; label = label or next(os.path.basename(f['file'])[5:-4] for f in json.load(open(pre + '_inputs.json'))['files'] if 'statistics' in f['role']); Z = np.load(f'data/fast_{label}.npz', allow_pickle=True); Hf, Wf = Z['x'].shape[1:]; o = {}; K = range(len(Z['tags'])); op = 'mean_0' in Z.files; n = Z['n'].sum(0) if 'n' in Z.files else np.ones(len(K))
     for c, q in NAME.items():
         if f'A{q}_0_0' not in Z.files or not os.path.exists(f'{pre}_{c}.fits'): continue
-        A, B = [np.stack([full(sum(Z[f'{v}{q}_{h}_{k}'] for k in K), Hf, Wf) for h in (0, 1)]) for v in 'AB']; st = [Z[f'{t}_{k}'].astype(float)*n[k] for t in ('stack', 'mean') for k in K if f'{t}_{k}' in Z.files] if c == 'G' else []; o[c] = Part(fits.getdata(f'{pre}_{c}.fits'), A, B, *Z['pad'], stack=sum(st)/n.sum() if len(st) == len(K) else None, open_=op)
+        A, B = [np.stack([full(sum(Z[f'{v}{q}_{h}_{k}'] for k in K), Hf, Wf) for h in (0, 1)]) for v in 'AB']; st = [Z[f'{t}_{k}'].astype(float)*n[k] for t in ('stack', 'mean') for k in K if f'{t}_{k}' in Z.files] if c == 'G' else []; o[c] = Part(fits.getdata(f'{pre}_{c}.fits') if pics is None else pics[c], A, B, *Z['pad'], stack=sum(st)/n.sum() if len(st) == len(K) else None, open_=op)
     mo = json.loads(str(Z['motion'])) if 'motion' in Z.files else {}; b = json.loads(str(Z['bands'])) if 'bands' in Z.files else {}; return o, dict(D=float(Z['D']) if 'D' in Z.files else .2, eps=float(Z['eps']) if 'eps' in Z.files else .465, pix=float(Z['pix']) if 'pix' in Z.files else .1054, bands={c: b.get(i, d) for c, i, d in (('R', '0', (620., 45.)), ('G', '1', (535., 45.)), ('B', '2', (465., 40.)))}, planet=mo.get('planet'), motion=mo, mono=bool(Z['mono']) if 'mono' in Z.files else False)
 def table(parts, I):          # {colour: [Part, ...]} -> {colour: rows with sizes in arcsec}
     T = {}
@@ -139,6 +139,7 @@ def run(name, budget=.44, label=None, log=print):
     with torch.no_grad(): p, I = load(name, budget, label); T = table({c: [v] for c, v in p.items()}, I)
     write(T, I, f'out/contrast_{name}_n{budget:g}', f'{next((q for q in ("Mercury", "Venus", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune") if q.lower() in f"{I['planet']} {name}".lower()), name)}, {"green" if not I["mono"] else "one filter"}', log); return T, I
 if __name__ == '__main__':
+    if len(sys.argv) < 2: sys.exit(__doc__)
     sys.path[:0] = [q for q in ('scripts/fast', 'scripts') if q not in sys.path]
     if sys.argv[1] == 'moon':          # last step of moonchain.py: a failure here must not cost the picture
         try: t_ = json.load(open(sys.argv[3]))['telescope']; run_moon(sys.argv[2], t_['D'], t_['eps'], t_['pix'], t_.get('band', (535., 45.)))

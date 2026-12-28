@@ -29,6 +29,7 @@ def pixel_um(path):                 # None: not known
     import re; return next((PIXEL[int(n)] for n in re.findall(r'(?<!\d)\d{3,4}(?!\d)', re.sub(r'(?i)5III', ' ', camera_name(path))) if int(n) in PIXEL), None)
 def open_raw(path):
     if not path.lower().endswith('.ser'):
+        if not path.lower().endswith('.npy'): sys.exit(f'{path}: this kind of file is not read.  Captures are SER files, .npy arrays, FITS cubes, or folders of single raw frames (PNG, TIFF, FITS).  AVI and other video files are not suitable')
         A = np.load(path, mmap_mode='r'); assert A.ndim == 3 and A.dtype.kind == 'u' and A.dtype.itemsize <= 2, f'{path}: raw frames (frames, rows, columns) of 8 or 16 bit expected, not {A.dtype} {A.shape}'; return A
     h = header(path); A = np.memmap(path, np.uint8 if h['bytes'] == 1 else '<u2', 'r', 178, (h['N'], h['H'], h['W']))
     if h['bytes'] == 2:          # programs do not agree on the meaning of the byte order flag: the right order gives the smoother picture
@@ -54,14 +55,15 @@ def convert(folder, out, threads=16):
     def rd(i): A[i] = read(fs[i])
     with ThreadPoolExecutor(threads) as ex: list(ex.map(rd, range(len(fs)), chunksize=32))
     A.flush(); return len(fs), a0.shape
-def textfile(path): c = [path + '.txt', os.path.splitext(path)[0] + '.CameraSettings.txt', os.path.splitext(path)[0] + '.txt', *sorted(glob.glob(os.path.join(path if os.path.isdir(path) else os.path.dirname(path) or '.', '*ettings*.txt')))]; f = next((q for q in c if os.path.exists(q)), None); return {} if f is None else dict({k.strip(): v.strip() for k, v in (l.split('=', 1) for l in open(f, errors='replace') if '=' in l)}, **{'[camera]': next((l.strip()[1:-1] for l in open(f, errors='replace') if re.match(r'\[.+\]\s*$', l)), '')})
+def textfile(path):                         # settings written by the capture program: for a file only a text file with the same beginning of the name (another capture's would give a wrong exposure), for a folder the one inside
+    b = os.path.splitext(path)[0]; c = [path + '.txt', b + '.CameraSettings.txt', b + '.txt', *(sorted(glob.glob(os.path.join(glob.escape(path), '*ettings*.txt'))) if os.path.isdir(path) else sorted(glob.glob(glob.escape(b) + '*ettings*.txt')))]; f = next((q for q in c if os.path.exists(q)), None); return {} if f is None else dict({k.strip(): v.strip() for k, v in (l.split('=', 1) for l in open(f, errors='replace') if '=' in l)}, **{'[file]': f, '[camera]': next((l.strip()[1:-1] for l in open(f, errors='replace') if re.match(r'\[.+\]\s*$', l)), '')})
 def middle(path):                           # UTC time of the middle of a capture: from the capture program's text file or the time stamps of a SER file ('' if there is none)
     import datetime as dt; t = textfile(path); p = [dt.datetime.fromisoformat(t[k][:19]) for k in ('StartCapture', 'EndCapture') if k in t]
     if p: return (p[0] + (p[-1] - p[0])/2).isoformat(timespec='seconds')
     if stamps(path) is None: return ''
     h = header(path); q = np.fromfile(path, '<i8', offset=178 + h['N']*h['H']*h['W']*h['bytes'], count=h['N']); return (dt.datetime(1, 1, 1) + dt.timedelta(microseconds=int(q[len(q)//2])//10)).isoformat(timespec='seconds')
 def settings(path):                         # path: capture file or folder; looks for the text file next to it (SharpCap, FireCapture) and for time stamps in the file
-    t = textfile(path); num = lambda k: float(re.match(r'[-+0-9.]+', t[k]).group()) if k in t and re.match(r'[-+0-9.]*[0-9]', t[k]) else None; g = lambda *k: next((v for v in map(num, k) if v is not None), None); o = {}
+    t = {k: re.sub(r'^([-+]?\d+),(\d+)', r'\1.\2', v) if k in ('Exposure', 'Shutter', 'Gain', 'Resolution', 'ActualFrameRate', 'FPS (avg.)', 'Duration') else v for k, v in textfile(path).items()}; num = lambda k: float(re.match(r'[-+0-9.]+', t[k]).group()) if k in t and re.match(r'[-+0-9.]*[0-9]', t[k]) else None; g = lambda *k: next((v for v in map(num, k) if v is not None), None); o = {}
     if t.get('[camera]') or t.get('Camera'): o['camera'] = t.get('[camera]') or t['Camera']
     if g('Gain') is not None: o['setting'] = g('Gain')
     e = next((k for k in ('Exposure', 'Shutter') if num(k) is not None), None)
@@ -147,6 +149,7 @@ def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4,
     if out: np.savez(out, shift=S)
     return S
 if __name__ == '__main__':
+    if len(sys.argv) < 2: sys.exit(__doc__)
     if sys.argv[1] == 'convert': print(convert(sys.argv[2], sys.argv[3]))
     elif sys.argv[1] == 'register': register(sys.argv[2], sys.argv[3], [int(v) for v in sys.argv[4].split(',')] if len(sys.argv) > 4 else None)
     elif sys.argv[1] == 'settings': print(settings(sys.argv[2]))
