@@ -4,8 +4,8 @@ Sharp images of planets from raw video frames, by modelling everything that blur
 
 ![Saturn, this code](images/saturn_best.png)
 
-*Saturn on 2026-11-20 with a 200 mm telescope, made by this code (version of 2026-12-26) from 95 000 raw frames. Non-linear brightness (asinh), with the optional fine
-grain (`GRAIN=1`), which is made by the computer.*
+*Saturn on 2026-11-20 with a 200 mm telescope, made by this code (version of 2026-12-28) from 95 000 raw frames, with
+derotation and post-processing (`contrast ringing limb`). Non-linear brightness (asinh), with the optional fine grain, which is made by the computer. The dot at the lower right is a satellite.*
 
 ## Purpose
 
@@ -162,40 +162,45 @@ with its PSF size set to 8 px by hand.
 
 ![Saturn, AutoStakkert!4 and BlurXTerminator](images/saturn_as4_bxt.png)
 
-**This code, 0.44 % noise**
+**This code, 0.44 % noise, post-processed**
 
 ![Saturn, this code](images/saturn_best.png)
 
 *Both pictures are shown with the same non-linear brightness curve (asinh), colour reference (moonlight) and scale (0.053" per pixel; the BXT
 picture was enlarged twice). The second one has the optional grain. The numbers below were measured without it.*
 
-Measured on the linear green images, in camera pixels of 0.105". The last column is a Saturn computed for that moment. It was used for checks only, never in the solution.
+Measured on the linear green images, in camera pixels of 0.105". "Solver" is the picture of step 4, "post-processed" the one shown (`post.py PICTURE contrast ringing limb`).
+The last column is a Saturn computed for that moment. It was used for checks only, never in the solution. The step `limb` uses the computed position of the
+globe and a scattering law fitted to the picture, not the computed Saturn.
 
-| | AS!4 + BXT | This code | Computed Saturn |
-|---|---|---|---|
-| Depth of the Cassini division, right / left | .17 / .23 | **.56 / .57** | .75 / .76 |
-| Width of the ring edge | 13.0 px | **8.8 px** | 8.6 px |
-| Width of the globe's limb, left / right (10-90 %) | 39.0 / 32.1 px | **31.4 / 18.2 px** | 27.1 / 15.4 px |
-| Difference to the computed globe, left / right (rms) | 6.4 / 11.2 % | **1.3 / 1.8 %** | 0 |
-| Waviness of the outline, globe / rings (rms) | .14 / .89 px | **.11 / .16 px** | |
+| | AS!4 + BXT | This code, solver | This code, post-processed | Computed Saturn |
+|---|---|---|---|---|
+| Depth of the Cassini division, right / left | .17 / .23 | **.54 / .53** | **.55 / .54** | .75 / .76 |
+| Width of the ring edge | 13.0 px | **9.1 px** | **9.1 px** | 8.6 px |
+| Width of the globe's limb, left / right (10-90 %) | 39.0 / 32.1 px | **30.1 / 17.7 px** | **30.2 / 19.3 px** | 27.1 / 15.4 px |
+| Difference to the computed globe, left / right (rms) | 6.4 / 11.2 % | **1.2 / 1.8 %** | **1.6 / 2.0 %** | 0 |
+| Bands near the limb, finer than 12 px, left / right (rms) | 1.37 / 1.30 % | **.54 / .54 %** | **.44 / .24 %** | 0 |
+| Waviness of the outline, globe / rings (rms) | .14 / .89 px | **.13 / .15 px** | **.13 / .17 px** | |
 
 To keep in mind:
 
 - The two results do not start from the same data: this code used all four captures, BXT one of them.
-- BXT needs about 30 seconds. This code needs about 21 minutes on the laptop GPU: 1 for the positions of the target, 18.4 for the solution, the rest for
-  correction and picture. The basics (telescope, seeing, vibration, camera, refraction) are the first minute of the solution.
+- Post-processing weakens the bands near the limb. In return the right limb gets wider (19.3 against 17.7 px) and the globe is slightly further from the computed one.
+- Against the version of 2026-12-26 (no derotation), the satellite is a point instead of a streak, and the limb in the solver's picture is a little sharper. The Cassini division is slightly less
+  deep (.54 against .56) and the ring edge slightly wider (9.1 against 8.8 px).
+- BXT needs about 30 seconds. This code needs about 30 minutes on the laptop GPU: 1 for the positions of the target, 27 for the solution, the rest for
+  correction and picture. Without derotation the solution takes 18.4 minutes. The basics (telescope, seeing, vibration, camera, refraction) are the first minute of the solution.
 - With Photoshop's Shake Reduction on top, BXT gets a darker Cassini division (.79 / 1.00) and a sharper ring edge (8.8 px) than this
   code, but with ripples next to the edges.
 
 ## Remaining challenges
 
-- **Dark band inside Saturn's right limb** (6-9 px from the edge, all colours and captures). About a fifth of it is a one-sided error of the blur, the rest is
+- **Dark band inside Saturn's right limb** (about 1 % deep, 6-9 px from the edge, all colours and captures). About a fifth of it is a one-sided error of the blur, the rest is
   not explained. The step `limb` of `post.py` takes it out of the picture, not out of the solution.
 - **Contrast of Saturn's finest detail.** Two checks disagree at 0.7": the power of the frames asks for about 1.4 times more contrast (`framepower.py`),
-  the sky beside the limb for none. The picture above is without that factor. Its Cassini division is less deep than in the first version (.56 against .67).
+  the sky beside the limb for none. The picture above is without that factor. Its Cassini division is less deep than in the first version (.54 against .67).
 - **Painted look.** Much weaker than before, now that edges are no sharper than the telescope allows. The grain hides the rest; it does not add detail.
-- **Dark ring inside the right limb** of Saturn, about 1 % deep. It is not an error of the telescope; the cause is unknown. Faint lines above the ring shadow
-  are at least partly ringing.
+- **Faint lines above Saturn's ring shadow** are at least partly ringing.
 - **Faint glow and echo.** 1-3 % of extra light lies next to the outer edges of globe and rings, and the outermost edges are about 1 px too far out.
   Image and wavefronts have not fully converged there.
 - **Slow exposures.** At 200 ms (Uranus, Neptune) the frames alone cannot fix the blur. It has to be calibrated on the planet's known size, so the

@@ -11,6 +11,9 @@
 ### Changed
 - `contrast.py` hands the orientation of the planet on, and lets `post.py` use its windows on the Moon.
 
+### Results
+- README: Saturn picture and table are now those of 2026-12-28 (derotation, post-processing), measured as before; the solver's picture and the post-processed one have their own columns.
+
 ### Known limits
 - Ringing on the disk itself is hardly corrected. The window was tested through its addresses, not yet in a browser. No window for the Moon.
 
@@ -40,7 +43,7 @@
 ### Results
 - Jupiter of another observer (279 mm, f/13.5, ASI676MC, 3 minutes): half of the true contrast is left at .44" in green, real detail equals the noise at .47" (telescope's limit .39").
 - Saturn: detail within 2 % of the solution without derotation; its satellite is a point instead of a 26 px streak.
-- Known limits are in the README. The Saturn picture and its table there are still those of 2026-12-26.
+- Known limits are in the README.
 
 ## 2026-12-26, third version
 
