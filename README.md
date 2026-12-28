@@ -4,7 +4,7 @@ Sharp images of planets from raw video frames, by modelling everything that blur
 
 ![Saturn, this code](images/saturn_best.png)
 
-*Saturn on 2026-11-20 with a 200 mm telescope, made by this code from 95 000 raw frames. Non-linear brightness (asinh), with the optional fine
+*Saturn on 2026-11-20 with a 200 mm telescope, made by this code (version of 2026-12-26) from 95 000 raw frames. Non-linear brightness (asinh), with the optional fine
 grain (`GRAIN=1`), which is made by the computer.*
 
 ## Purpose
@@ -19,8 +19,9 @@ deconvolution).
   (`provenance.py`) stops the program if it opens anything but the raw captures, and every result lists the files it was made from.
   Detail beyond the telescope's resolution limit can only come from the two rules of the image step (see below), not from the frames.
   `render.py` prints its share for every picture and keeps what the rules alone draw below 0.5 % (`BEYOND`).
-- **Meant to be general:** other planets, the Moon, other telescopes and cameras. So far it has been tested on one
-  night, one telescope and one camera only.
+- **Meant to be general:** other planets, the Moon, other telescopes and cameras. Telescope scale, camera, exposure and the
+  orientation of the planet are measured or calculated, not built in. Tested on real captures of two telescopes (200 mm Ritchey-Chrétien, 279 mm
+  Schmidt-Cassegrain) and two cameras, and on simulated ones from 8 to 40 cm.
 
 ## Installation
 
@@ -28,14 +29,14 @@ You need:
 
 - Linux or WSL2 with an NVIDIA GPU with 8 GB of memory. Developed on a laptop RTX 4060 under Ubuntu 26.04 (WSL2).
 - The CUDA toolkit (for `nvcc`; used: 13.5) and a C++ compiler.
-- Python (used: 3.14) with PyTorch (CUDA build), NumPy, SciPy, Astropy and OpenCV.
+- Python (used: 3.14) with PyTorch (CUDA build), NumPy, SciPy, Astropy and OpenCV; Matplotlib for the plots.
 
 Run these commands in the main folder of the repository. [`uv`](https://docs.astral.sh/uv/) is used here; `python3 -m venv` and `pip` work as well.
 
 ```bash
 uv venv .venv
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install numpy scipy astropy opencv-python-headless
+uv pip install numpy scipy astropy opencv-python-headless matplotlib
 export PATH=$PATH:/usr/local/cuda/bin
 bash scripts/fast/build.sh
 mkdir -p data/scratch_s15 data/scratch_s16 out/s15
@@ -43,29 +44,39 @@ mkdir -p data/scratch_s15 data/scratch_s16 out/s15
 
 ### Use
 
-Captures are 8-bit raw Bayer frames: a SER file, or a folder of single PNG or TIFF frames, with the settings file
-written by SharpCap next to them. Always start the programs from the main folder, and run one at a time (each fills the GPU).
+Captures are raw frames, 8 to 16 bit, colour (Bayer) or mono: a SER file, a `.npy` file, or a folder of single frames. Exposure and times come from the
+time stamps or the capture program's text file; what cannot be found is asked for. Always start the programs from the main folder, and run one at a
+time (each uses the whole GPU).
 
 ```bash
-# 1. settings file, and the position of the target in every frame
-.venv/bin/python scripts/fast/newtarget.py TARGET --D 0.2 --eps 0.465 --pix 0.1054 TAG=CAPTURE
-# 2. solve: wavefronts of all frames and the object
+# 1. settings file, camera, and the position of the target in every frame
+.venv/bin/python scripts/fast/newtarget.py TARGET --planet jupiter --D 0.2794 --eps 0.34 TAG=CAPTURE
+# 2. solve: wavefronts of all frames and the object, turned back to one moment (derotation); writes advice for the next night
 .venv/bin/python scripts/fast/solve.py scripts/fast/TARGET.json RUN
-# 3. planets: measure what is left of the telescope's aberrations from the ringing beside the limb, and take it out
-.venv/bin/python scripts/fast/aberr.py RUN RUN_c saturn 2026-11-21T01:06:00
-# 4. picture for a noise budget of 0.44 %, written to out/s15/
+# 3. planets: what is left of the telescope's aberrations, from the ringing beside the limb; refuses if it would not help
+.venv/bin/python scripts/fast/aberr.py RUN RUN_c jupiter 2026-03-05T01:04:38
+# 4. picture for a noise budget of 0.44 % (out/s15/) and the plot of its measured contrast (out/contrast_PICTURE_n0.44.png)
 .venv/bin/python scripts/fast/render.py RUN_c 0.44 PICTURE
+# 5. final files: asinh picture, linear TIFF and FITS
+TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
+# 6. optional: report on telescope, air, mount, refraction and camera
+.venv/bin/python scripts/fast/physics.py RUN scripts/fast/TARGET.json
 ```
 
-`solve.py` reads the camera's dark level from the frames, also when a raised black level keeps the dark sky above zero (better for faint planets).
-If the hot-pixel removal of the camera was off, add `--hotfilter off` to the first command.
+`--D` is the aperture in m, `--eps` the central obstruction as a fraction of it. The image scale is measured on the planet's disk, or given with
+`--pix` (arcsec per pixel). `--filter` names the filter of a mono camera. If the hot-pixel removal of the camera was off, add `--hotfilter off`.
+Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only).
 
-The picture to look at is `PICTURE_n0.44_asinh.png` (16 bit, non-linear brightness). The FITS and TIFF files are linear.
+**Orientation for the derotation.** No satellite and no rings are needed. The program uses `--north ANGLE` if it is given, then the shape of the disk, rings
+and shadows, then the motion of the planet's own detail between the frames. The rotation is used only if it predicts frames that were
+not used better than a planet that stands still. If nothing shows, a message asks for `--north`.
 
-`--D` is the aperture in m, `--eps` the central obstruction as a fraction of it, `--pix` the image scale in arcsec per pixel.
-Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only) to fit 16 numbers of the blur. It has been tried on Saturn only; without it, give RUN to step 4.
+**Measured contrast** (`contrast.py`, last output of step 4). For every size of detail in arcsec: the share of the true contrast that the picture
+shows, the same for a plain stack and for a perfect telescope, and the real detail against the noise. The true contrast comes from the product of
+two independent halves of the frames, in which the noise drops out. An error of the blur common to both halves cannot be seen this way.
+
 Several captures of the same target can be given, each with its own tag. `cleanroom.sh` runs steps 2 and 4 without
-network and with nothing but the raw frames in sight. The settings of the Saturn run are in `scripts/fast/saturn.json`.
+network and with nothing but the raw frames in sight. The settings of the Saturn run are in `scripts/fast/saturn.json` (without derotation) and `saturn_turn.json` (with).
 
 - **Grain (optional):** with `GRAIN=1` in front of step 4, a second picture `..._asinh_grain.png` is written. It has fine random grain, 1 % of full
   brightness in the bright areas and less in dark ones (any other number works too). An enlarged picture has no texture below the telescope's limit, and without grain it can look painted.
@@ -74,10 +85,9 @@ network and with nothing but the raw frames in sight. The settings of the Saturn
 - **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --north ANGLE` in step 1. The
   blur is then calibrated on the known apparent size of the planet. Leave out step 3. The way the picture ends at the finest scales (`FADE=1`)
   did not help these two: use `FADE=0`.
-- **Targets larger than the sensor** (Moon): `moonchain.sh` goes from the raw frames to the finished picture of the whole frame. It solves the
-  frame in 286 small windows, each with its own wavefronts, and starts from the picture of the stack. It needs the telescope's aberrations from an
-  earlier solution of one piece (`newtarget.py --window y0,x0,H,W`, then `solve.py`). `moon_ref.json` and `moon_full.json` are the settings of the one
-  data set it was written for.
+- **Targets larger than the sensor** (Moon): `moonchain.py NAME [ref=data/fast_EARLIER.npz] TAG=CAPTURE ...` goes from the raw frames to the finished picture of
+  the whole frame (27 min with `ref`, the telescope's aberrations from an earlier solution). It solves the frame in small windows, each with its own
+  wavefronts. It needs 8-bit frames of a colour camera and λ/D between 4.4 and 8.3 pixels.
 
 The first lines of every program describe what it does and its options. "FINDINGS" in the comments refers to
 laboratory notes that are not part of this repository. Changes between versions: [CHANGELOG.md](CHANGELOG.md).
@@ -97,8 +107,9 @@ laboratory notes that are not part of this repository. Changes between versions:
 | Camera | photon noise, gain, read noise with a tail of noisier reads, black level, clipping at zero, white-balance factors, 8-bit rounding |
 | Camera | the hot-pixel filter inside the camera, which changes about 15 % of all pixels |
 | Camera | Bayer mosaic and pixel size: every raw pixel is used where it is, without colour interpolation |
+| Target | rotation of the globe during the captures, with the jets of Jupiter and Saturn; motion of satellites |
 
-Not modelled: the rotation of the planet during the captures.
+Not modelled: satellites and their shadows in front of the disk, and the field rotation of an alt-azimuth mount.
 
 ## Numerical methods and tricks
 
@@ -173,7 +184,8 @@ To keep in mind:
   On simulated Neptune frames of 25 ms with a raised black level, the code finds blur and aberrations from the planet alone.
 - **Moon.** Detail is reliable to about 0.7" (simulated Moon with known truth), not to the telescope's limit of 0.55". Below 1.0" the picture has about 80 % of
   the contrast of BXT followed by Shake Reduction, above that more.
-- **Generality.** Only one night, telescope and camera so far. Other cameras need their own noise numbers and hot-pixel rule, and only 8-bit raw frames can be read.
-- **Speed.** The stage with all frames takes 12.1 of the 18.4 minutes. The GPU is fully busy there: only fewer rounds or a cheaper wavefront transform would shorten it.
-- **Memory.** About 95 000 frames of Saturn fill the 8 GB of the GPU. More have to be thinned out (`NMAX`).
-- **Rotation of the planet** is not modelled. Saturn turns by about 15° during the four captures. Its bands hardly show it, Jupiter and Mars would.
+- **Generality.** Two telescopes and cameras so far. Exposures of 60 ms and more make the finest detail too strong, and below about 20 photons per pixel contrast is lost.
+  From a single focus position the sign of the spherical aberration can stay open.
+- **Speed.** With derotation the solution takes 27 minutes for Saturn (95 000 frames) and 37 for Jupiter (11 500 frames, larger disk) on the laptop GPU.
+- **Derotation.** On three minutes of Jupiter it hardly shows. On Saturn the rotation is recognised in green only; red and blue are solved without it.
+- **Jupiter's limb.** A faint glow stays just outside one limb.

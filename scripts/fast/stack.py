@@ -11,7 +11,7 @@ dev = 'cuda'; _l = fm._lib; _p = lambda t: ctypes.c_void_p(t.data_ptr()); _st = 
 class Reader:                    # batches of whole frames, read ahead by threads while the GPU works
     def __init__(s, path, idx, bs, threads=8):
         A = rawio.open_raw(path); s.N, s.H, s.W = A.shape; s.off = A.offset; s.fd = os.open(path, os.O_RDONLY); s.idx, s.bs = np.asarray(idx), bs; s.ex = ThreadPoolExecutor(threads); s.bufs = [torch.empty((bs, s.H, s.W), dtype=torch.uint8).pin_memory() for _ in range(3)]
-    def _rd(s, b, j, i): os.preadv(s.fd, [memoryview(s.bufs[b].numpy()[j])], s.off + int(i)*s.H*s.W)
+    def _rd(s, b, j, i): rawio.fill(s.fd, s.bufs[b].numpy()[j], s.off + int(i)*s.H*s.W)
     def __iter__(s):
         sub = lambda n: [s.ex.submit(s._rd, n % 3, j, i) for j, i in enumerate(s.idx[n*s.bs:(n + 1)*s.bs])]; m = math.ceil(len(s.idx)/s.bs); q = {0: sub(0), 1: sub(1) if m > 1 else []}
         for n in range(m):
@@ -19,8 +19,8 @@ class Reader:                    # batches of whole frames, read ahead by thread
             if n + 2 < m: q[n + 2] = sub(n + 2)
             yield ix, t
 class Stack:
-    def __init__(s, path, win=30.0, wide=110.0, cell=16, patch=256, power=3.0, reg=.15, stiff=1.0, its=3, log=print):
-        s.path, s.log, s.reg, s.stiff, s.its = path, log, reg, stiff, its; A = rawio.open_raw(path); s.N, s.H, s.W = A.shape; s.pat = rawio.pattern(path); s.h, s.w = s.H//2, s.W//2; s.cell, s.patch, s.power = cell, patch, power; s.G = [(i//2, i % 2) for i, c in enumerate(s.pat) if c == 'G']
+    def __init__(s, path, win=30.0, wide=110.0, cell=16, patch=256, power=3.0, reg=.15, stiff=1.0, its=3, log=print, pat=None):
+        s.path, s.log, s.reg, s.stiff, s.its = path, log, reg, stiff, its; A = rawio.open_raw(path); s.N, s.H, s.W = A.shape; s.pat = pat or rawio.pattern(path); assert A.dtype == np.uint8 and sorted(s.pat) == list('BGGR'), f'{path}: 8-bit frames of a colour camera expected ({A.dtype}, {s.pat})'; s.h, s.w = s.H//2, s.W//2; s.cell, s.patch, s.power = cell, patch, power; s.G = [(i//2, i % 2) for i, c in enumerate(s.pat) if c == 'G']
         ky = torch.fft.fftfreq(s.h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(s.w, device=dev)[None]/2; s.ky, s.kx = ky, kx; k2 = ky**2 + kx**2; g = lambda sig: torch.exp(-2*math.pi**2*sig**2*k2)     # cycles per full px
         s.bp = g(2.6)*(1 - g(14.0)); s.hp = g(1.3)*(1 - g(4.0)); s.lo = g(6.0)*(1 - g(40.0))
         s.edge = torch.hann_window(s.h, device=dev)[:, None].clamp(min=0)**.2*torch.hann_window(s.w, device=dev)[None].clamp(min=0)**.2

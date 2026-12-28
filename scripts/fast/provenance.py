@@ -11,7 +11,8 @@ import sys, os, json, hashlib, time
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')); CODE = ('.py', '.pyc', '.so', '.cu', '.h')
 TESTS = {'planet', 'truth', 'synphys', 'synth', 'synth2', 'saturn_render', 'edgecal', 'psf_synth', 'calib', 'twin', 'fitstatic'}         # tools that contain or use synthetic planets: never in a result
 S = dict(on=False, allowed={}, read={}, code=set(), wrote=set(), kind='', config=None)
-def _mine(p): return (p.startswith(ROOT + '/') and '/.venv/' not in p) or p.startswith('/mnt/') or '/scratchpad/' in p
+PROGRAMS = tuple({os.path.realpath(v) + '/' for v in (sys.prefix, sys.base_prefix, os.path.join(ROOT, '.venv'))})          # Python and its libraries, wherever they are installed
+def _mine(p): return p in S['allowed'] or not p.startswith(PROGRAMS) and (p.startswith((ROOT + '/', '/mnt/', '/media/', '/run/media/', '/srv/', os.path.expanduser('~') + '/')) and '/.cache/' not in p or '/scratchpad/' in p)
 OUTSIDE = {'socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyaddr', 'socket.sendto', 'socket.sendmsg', 'socket.bind', 'http.client.connect', 'urllib.Request', 'ftplib.connect',
            'webbrowser.open', 'subprocess.Popen', 'os.system', 'os.exec', 'os.posix_spawn', 'os.fork', 'os.forkpty', 'pty.spawn', 'shutil.copyfile', 'os.link', 'os.symlink', 'os.rename'}          # network, other programs, renaming of files
 def _hook(ev, args):
@@ -20,7 +21,7 @@ def _hook(ev, args):
     if ev != 'open' or not isinstance(args[0], (str, bytes)): return
     p = os.path.realpath(os.fsdecode(args[0])); mode, flags = args[1], args[2]
     if not _mine(p) or os.path.isdir(p): return
-    if (mode and any(c in mode for c in 'wax')) or (flags & os.O_ACCMODE) == os.O_WRONLY or flags & os.O_TRUNC: S['wrote'].add(p); return
+    if (mode and any(c in mode for c in 'wax')) or (flags & os.O_ACCMODE) == os.O_WRONLY or flags & os.O_TRUNC or (flags & os.O_CREAT and not os.path.exists(p)): S['wrote'].add(p); return          # the last: temporary files on disks without nameless ones
     b, e = os.path.splitext(os.path.basename(p)); b = b.split('.')[0]
     if e in CODE:
         if b in TESTS: raise RuntimeError(f'provenance guard: {p} works with synthetic images and must not be part of a result')

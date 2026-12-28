@@ -6,7 +6,7 @@ contrast, odd ones as correlations between contrast and phase, so signs of coma 
   Model(...)     the same covariance predicted for given aberrations and seeing (Monte Carlo over wavefronts with fixed random numbers: a smooth, differentiable function)
   misfit         Kullback-Leibler distance between the two (nats per frame, 0 = perfect): a cheap objective for GLOBAL searches: multistart() (all starts together: Many, polish_many), cma(), anneal()"""
 import math, numpy as np, torch
-import fmfbd as fm
+import memory, fmfbd as fm
 dev = 'cuda'; f32, f64, c64 = torch.float32, torch.float64, torch.complex64
 def normalise(h, kc, w, its=3, shift=False):
     """h (n, m) complex: relative transfer of n frames.  Removes image shift and flux of every frame (weighted least squares) and the mean transfer; returns h/<h> - 1"""
@@ -15,35 +15,40 @@ def normalise(h, kc, w, its=3, shift=False):
     return (h/h.mean(0) - 1, tot) if shift else h/h.mean(0) - 1
 def taper(n, part=0.25): u = torch.arange(n, device=dev).float() + 0.5; return 0.5 - 0.5*torch.cos(math.pi*(torch.minimum(u, n - u)/(part*n)).clamp(max=1))
 def measure(cap, o, g, crop, gp=None, n=8192, ch=1, kmax=0.125, dk=1/64, p=70, bs=512, log=print, lin=True, gmax=3.0):
-    y0, x0, H, W = crop; N = cap['N']; idx = np.unique(np.linspace(0, N - 1, min(n, N)).astype(int)); fr = fm.Frames(cap['path'], cap['reg'], idx, crop, ch, ref=cap['ref']); n = fr.n; ky = torch.fft.fftfreq(H//2, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(W//2, device=dev)[None]/2; kr = torch.sqrt(ky**2 + kx**2)
+    y0, x0, H, W = crop; bs = memory.portion(bs, 48*(H//2)*(W//2), .7, 16); N = cap['N']; idx = np.unique(np.linspace(0, N - 1, min(n, N)).astype(int)); fr = fm.Frames(cap['path'], cap['reg'], idx, crop, ch, ref=cap['ref']); n = fr.n; ky = fm.raster(H//2, fr.P)[:, None]; kx = fm.rrast(W//2, fr.P)[None]; det = cap['det']; kr = torch.sqrt(ky**2 + kx**2)
     use = (kr < kmax) & (kr > 0.35*dk) & ((kx > 0) | (ky > 0)); q = torch.nonzero(use.reshape(-1)).ravel(); KY, KX = ky.expand_as(kr).reshape(-1)[q], kx.expand_as(kr).reshape(-1)[q]
-    mr = torch.stack([sum(fr.D[j:j + 2048, k].float().sum(0, dtype=f64) for j in range(0, n, 2048)).float()/n for k in range(len(fr.sub))]); det = cap['det']; e_ = 0.25; lt = det.light(mr.contiguous()); gn = ((det.light((mr + e_).contiguous()) - det.light((mr - e_).clamp(min=0).contiguous()))/((mr + e_) - (mr - e_).clamp(min=0))).clamp(0.5, gmax) if lin else torch.ones_like(mr); lt = lt if lin else mr
+    mr = torch.stack([sum(det.lin(fr.D[j:j + 2048, k]).sum(0, dtype=f64) for j in range(0, n, 2048)).float()/n for k in range(len(fr.sub))]); e_ = 0.25 if det.edges is None else .25*float(det.val[1:9].diff().mean()); lt = det.light(mr.contiguous()); gn = ((det.light((mr + e_).contiguous()) - det.light((mr - e_).clamp(min=0).contiguous()))/((mr + e_) - (mr - e_).clamp(min=0))).clamp(0.5, gmax) if lin else torch.ones_like(mr); lt = lt if lin else mr
     tp = taper(H//2)[:, None]*taper(W//2)[None] if g.open else 1.0          # object continues outside the window: soft edges
-    def spec(b): return torch.stack([torch.fft.rfft2(((fr.D[b, k].float() - mr[k])*gn[k] + lt[k])*tp).view(len(b), -1)[:, q]*torch.exp(2j*math.pi*(KY[None]*(fr.r[b, :1] - sy) + KX[None]*(fr.r[b, 1:] - sx))) for k, (sy, sx) in enumerate(fr.sub)])
+    chess = 1 - 2.*((torch.arange(H//2, device=dev)[:, None] + torch.arange(W//2, device=dev)[None]) % 2) if len(fr.sub) == 1 else None          # one lattice (red, blue): its black and white fields serve as two, their difference shows the noise (what they fold back lies beyond .8 of the telescope's limit)
+    def spec(b): q_ = raw(b); return q_ if len(q_) < 4 else torch.stack([q_[0] + q_[3], q_[1] + q_[2]])/2          # four lattices (no colour filters): two pairs, whose difference shows the noise
+    def raw(b): return torch.stack([torch.fft.rfft2(((det.lin(fr.D[b, k]) - mr[k])*gn[k] + lt[k])*tp*mk).view(len(b), -1)[:, q]*torch.exp(2j*math.pi*(KY[None]*(fr.r[b, :1] - sy) + KX[None]*(fr.r[b, 1:] - sx))) for k, (sy, sx) in enumerate(fr.sub) for mk in ((1.,) if chess is None else (1 + chess, 1 - chess))])
     B = [torch.arange(j, min(j + bs, n), device=dev) for j in range(0, n, bs)]; P1 = sum(spec(b).sum(1) for b in B)/n; P = P1.mean(0); a, c = torch.round(KX/dk).long(), torch.round(KY/dk).long(); cell = a*1000 + c + 500; u, inv = torch.unique(cell, return_inverse=True); m0 = len(u); pw = P.abs()**2; S = torch.zeros(m0, device=dev).index_add_(0, inv, pw); S0_ = S; ad = lambda v: torch.zeros(*v.shape[:-1], m0, dtype=v.dtype, device=dev).index_add_(v.dim() - 1, inv, v)
     kc = torch.stack([ad(KY*pw)/S, ad(KX*pw)/S], 1); h = torch.cat([ad(spec(b)*torch.conj(P))/S for b in B], 1)                       # (lattices, n, m)
-    d = h - h.mean(1, keepdim=True); L = len(fr.sub); nv = ((d[0] - d[1]).abs()**2).mean(0)/4 if L > 1 else torch.full((m,), 1e-3, device=dev); tot = (d.mean(0).abs()**2).mean(0); ok = nv < 6*(tot - nv); h, kc, S, nv, tot = h[:, :, ok], kc[ok], S[ok], nv[ok], tot[ok]; m = len(kc); wt = 1/tot
+    d = h - h.mean(1, keepdim=True); L = len(h); nv = ((d[0] - d[1]).abs()**2).mean(0)/4 if L > 1 else torch.full((m,), 1e-3, device=dev); tot = (d.mean(0).abs()**2).mean(0); ok = nv < 6*(tot - nv); h, kc, S, nv, tot = h[:, :, ok], kc[ok], S[ok], nv[ok], tot[ok]; m = len(kc); wt = 1/tot
+    if m < 8: del fr; return None          # too faint: the fluctuations of the frames drown in the noise
     U = normalise(torch.cat([h.mean(0)] + ([h[0], h[1]] if L > 1 else [])), kc, wt) if L == 1 else None
     if L > 1: q_, sft = normalise(h.mean(0), kc, wt, shift=True); b_ = [q_]; ref = h.mean(0); al = ref/(b_[0] + 1); D_ = (h[0] - h[1])/2/al; dn = D_ - D_.mean(0)          # noise of the mean of the two lattices: half their difference
-    ri = lambda z: torch.cat([z.real, z.imag], 1).double(); u0 = ri(b_[0]); Cn = torch.zeros(2*m, 2*m, device=dev, dtype=f64); un = ri(dn); Cn = un.T @ un/n; C = u0.T @ u0/n; sg = 1/torch.sqrt(torch.diagonal(Cn)); Cw, Cnw = sg[:, None]*C*sg[None], sg[:, None]*Cn*sg[None]; ev, V = torch.linalg.eigh(Cw - Cnw); V = V.flip(1); ev = ev.flip(0); p = min(p, int((ev > 0.1).sum())); V = V[:, :p]; Q = sg[:, None]*V
+    ri = lambda z: torch.cat([z.real, z.imag], 1).double(); u0 = ri(b_[0]); Cn = torch.zeros(2*m, 2*m, device=dev, dtype=f64); un = ri(dn); Cn = un.T @ un/n; C = u0.T @ u0/n; sg = 1/torch.sqrt(torch.diagonal(Cn)); Cw, Cnw = sg[:, None]*C*sg[None], sg[:, None]*Cn*sg[None]; ev, V = torch.linalg.eigh(Cw - Cnw); V = V.flip(1); ev = ev.flip(0); p = min(p, int((ev > 0.1).sum()), max(3, n//10)); V = V[:, :p]; Q = sg[:, None]*V
     out = dict(tag=cap['tag'], n=n, kc=kc, wt=wt, Q=Q, So=Q.T @ C @ Q, Nn=Q.T @ Cn @ Q, m=m, p=p, ev=ev, texp=cap.get('texp'), L=torch.as_tensor(cap['motion']['L'][idx], device=dev, dtype=f32) if cap.get('motion') is not None and cap['motion'].get('L') is not None else None, Lq=[torch.as_tensor(v, device=dev, dtype=f32) for v in (np.sqrt(cap['motion']['var']), *cap['motion']['vib'])] if cap.get('motion') is not None and cap['motion'].get('vib') is not None else None, y=(u0 @ Q), idx=fr.idx, shift=sft if L > 1 else None, src=None)
     if gp is not None:                # fluctuations caused by the distortion of the image: first order, from the mean frame itself
         full = torch.zeros(H//2*(W//4 + 1), dtype=c64, device=dev); full[q] = P; full = full.view(H//2, -1); full[0, 0] = 0; iy = torch.arange(H//2, device=dev); neg = (-iy) % (H//2); mir = torch.conj(full[neg, 0]); full[:, 0] = torch.where(full[:, 0].abs() > 0, full[:, 0], mir); gr = [torch.fft.irfft2(2j*math.pi*k*full, s=(H//2, W//2)) for k in (ky, kx)]
-        nb = gp.K - gp.nc; f = gp.B[gp.nc:].view(nb, 2, gp.Cy, gp.Cx); up = torch.nn.functional.interpolate(f, size=((gp.Cy - 1)*8 + 1, (gp.Cx - 1)*8 + 1), mode='bilinear', align_corners=True)[:, :, :H//2, :W//2]; e = torch.fft.rfft2(up[:, 0]*gr[0] + up[:, 1]*gr[1]).view(nb, -1)[:, q]; hw = ad(e*torch.conj(P)); Sf = torch.zeros(m0, device=dev).index_add_(0, inv, pw); hw = (hw/Sf)[:, ok]
-        b = torch.stack([torch.ones(m, dtype=c64, device=dev), -2j*math.pi*kc[:, 0], -2j*math.pi*kc[:, 1]]).to(c64); Gi = torch.linalg.inv(((torch.conj(b)[:, None]*b[None])*wt).real.sum(2)); a = ((torch.conj(b)[None]*hw[:, None]*wt).real.sum(2)) @ Gi; hw = hw - a.to(c64) @ b; yw = ri(hw) @ Q; out['Cw'] = yw.T @ yw; out['wsh'] = a[:, 1:]; out['dist'] = Distortion(gp, full, q, P, inv, m0, ok, S0_, ad, H, W)
+        nb = gp.K - gp.nc; f = gp.B[gp.nc:].view(nb, 2, gp.Cy, gp.Cx); up = torch.nn.functional.interpolate(f, size=((gp.Cy - 1)*8 + 1, (gp.Cx - 1)*8 + 1), mode='bilinear', align_corners=True)[:, :, :H//2, :W//2] if fr.P == 2 else nodes(f, H//2, W//2, fr.P); e = torch.fft.rfft2(up[:, 0]*gr[0] + up[:, 1]*gr[1]).view(nb, -1)[:, q]; hw = ad(e*torch.conj(P)); Sf = torch.zeros(m0, device=dev).index_add_(0, inv, pw); hw = (hw/Sf)[:, ok]
+        b = torch.stack([torch.ones(m, dtype=c64, device=dev), -2j*math.pi*kc[:, 0], -2j*math.pi*kc[:, 1]]).to(c64); Gi = torch.linalg.inv(((torch.conj(b)[:, None]*b[None])*wt).real.sum(2)); a = ((torch.conj(b)[None]*hw[:, None]*wt).real.sum(2)) @ Gi; hw = hw - a.to(c64) @ b; yw = ri(hw) @ Q; out['Cw'] = yw.T @ yw; out['wsh'] = a[:, 1:]; out['dist'] = Distortion(gp, full, q, P, inv, m0, ok, S0_, ad, H, W, fr.P)
     log(f'{cap["tag"]}: {n} frames, {m} cells of the spectrum below {kmax} cycles/px, {p} significant combinations, strongest signal/noise {float(ev[0]):.0f}, total signal {float(ev.clamp(min=0).sum()):.0f}'); del fr; return out
+def nodes(f, h, w, P):          # displacement field (n, 2, Cy, Cx) on the nodes (fm.CELL px apart) -> at the pixels of a lattice of pitch P px
+    y, x = [torch.arange(n, device=dev)*P/fm.CELL/(c - 1)*2 - 1 for n, c in ((h, f.shape[2]), (w, f.shape[3]))]; g = torch.stack(torch.meshgrid(y, x, indexing='ij')[::-1], -1)[None].expand(len(f), -1, -1, -1); return torch.nn.functional.grid_sample(f, g, mode='bilinear', align_corners=True, padding_mode='border')
 class Distortion:
     """effect of the image distortion on the relative transfer of a frame: random displacement fields of the distant layer applied to the mean frame itself (exact, not to first order), for a
     ladder of strengths w = r0^(-5/6); interpolated in log w"""
     W = np.geomspace(0.3**(-5/6), 0.06**(-5/6), 12)
-    def __init__(self, gp, full, q, P, inv, m0, ok, S, ad, H, W): self.a = (gp, full, q, P, inv, m0, ok, S, ad, H, W); self.t = None
+    def __init__(self, gp, full, q, P, inv, m0, ok, S, ad, H, W, pitch=2): self.a = (gp, full, q, P, inv, m0, ok, S, ad, H, W); self.t = None; self.pitch = pitch
     def table(self, M, seed=17, bs=256):
         if self.t is not None and self.t.shape[1] == M: return self.t
         gp, full, q, P, inv, m0, ok, S, ad, H, W = self.a; g = torch.Generator(device=dev); g.manual_seed(seed); nb = gp.K - gp.nc; x = torch.randn(M//2, nb, device=dev, generator=g); x = torch.cat([x, -x]); x = x/x.pow(2).mean(0).sqrt(); h, w = H//2, W//2; img = torch.fft.irfft2(full, s=(h, w))[None, None]; yy, xx = torch.meshgrid(torch.arange(h, device=dev).float(), torch.arange(w, device=dev).float(), indexing='ij'); out = []
         for s in self.W:
             o = []
             for i in range(0, M, bs):
-                f = (x[i:i + bs]*float(s)) @ gp.B[gp.nc:]; f = f.view(len(f), 2, gp.Cy, gp.Cx); u = torch.nn.functional.interpolate(f, size=((gp.Cy - 1)*8 + 1, (gp.Cx - 1)*8 + 1), mode='bilinear', align_corners=True)[:, :, :h, :w]/2; gr = torch.stack([(xx[None] + u[:, 1])/(w - 1)*2 - 1, (yy[None] + u[:, 0])/(h - 1)*2 - 1], -1); v = torch.nn.functional.grid_sample(img.expand(len(f), -1, -1, -1), gr, mode='bicubic', padding_mode='border', align_corners=True)[:, 0]; o.append((ad(torch.fft.rfft2(v).view(len(f), -1)[:, q]*torch.conj(P))/S)[:, ok])
+                f = (x[i:i + bs]*float(s)) @ gp.B[gp.nc:]; f = f.view(len(f), 2, gp.Cy, gp.Cx); u = torch.nn.functional.interpolate(f, size=((gp.Cy - 1)*8 + 1, (gp.Cx - 1)*8 + 1), mode='bilinear', align_corners=True)[:, :, :h, :w]/2 if self.pitch == 2 else nodes(f, h, w, self.pitch)/self.pitch; gr = torch.stack([(xx[None] + u[:, 1])/(w - 1)*2 - 1, (yy[None] + u[:, 0])/(h - 1)*2 - 1], -1); v = torch.nn.functional.grid_sample(img.expand(len(f), -1, -1, -1), gr, mode='bicubic', padding_mode='border', align_corners=True)[:, 0]; o.append((ad(torch.fft.rfft2(v).view(len(f), -1)[:, q]*torch.conj(P))/S)[:, ok])
             out.append(torch.cat(o))
         self.t = torch.stack(out); return self.t
     def __call__(self, w, M, sub=None): t = self.table(M); l = (torch.log(w) - math.log(self.W[0]))/math.log(self.W[1]/self.W[0]); l = l.clamp(0, len(self.W) - 1.001); i = int(l.detach()); f = l - i; r = t[i]*(1 - f) + t[i + 1]*f; return r if sub is None else r[:sub]
@@ -137,8 +142,17 @@ def polish_many(m, TH, its=60):          # polish() for every row of TH; the des
 def polish_all(m, S, its=60, sub=None):          # list of starts -> [(misfit, end point)], in the same order
     if sub is None and Many.fits(m): th, f, ne = polish_many(m, torch.stack(S), its); m.ne = ne; return [(float(v), t) for v, t in zip(f, th)]
     b = [polish(m, th, its, sub) for th in S]; m.ne = sum(q[2] for q in b); return [(q[1], q[0]) for q in b]
+def distinct(b, stat, near=0.030, within=1.0):          # sorted [(misfit, start)] -> the different solutions [(misfit, start, how many starts found it)]; closer than 30 nm rms = the same
+    K = []
+    for f, th in b:
+        if f > b[0][0] + within: break
+        s = stat(th); i = next((i for i, k in enumerate(K) if float((s - k[3]).norm()) < near), None)
+        if i is None: K.append([f, th, 1, s])
+        else: K[i][2] += 1
+    return [tuple(k[:3]) for k in K]
 def multistart(m, n=12, seed=0, amp=2.5, its=40, sub=None):
     gen = torch.Generator(device=dev); gen.manual_seed(seed); S = [m.start() for _ in range(n)]; [th[:len(m.js)].add_(amp*torch.randn(len(m.js), device=dev, generator=gen)*(1.0 if i else 0.2)) for i, th in enumerate(S)]
+    for f in (.04, .08, .12): th = m.start(); th[0] = f/.02; S.append(th)          # nothing but a focus error (um): the most common fault of all, and random mixtures of twelve aberrations can miss it
     b = polish_all(m, S, its, sub); b.sort(key=lambda q: q[0]); return b, m.ne
 def cma(m, sigma=1.5, gens=150, lam=24, seed=0, sub=None):
     """covariance matrix adaptation evolution strategy (Hansen): global, no gradients"""

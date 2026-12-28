@@ -1,5 +1,12 @@
 """newtarget: writes the settings file of solve.py for new captures; nothing in it depends on the object, it is all read from the captures.
-  - gain setting, exposure, frame interval and start time come from the capture program's text file, the Bayer pattern from the SER header
+  - exposure, frame interval and start time come from the capture program's text file and the time stamps of the SER file, the colour pattern from the SER header (checked on the frames; --bayer RGGB ...,
+    --bayer mono for a camera without colour filters: recognised by itself).  What cannot be found is asked for: --texp (ms), --dt (ms);
+    without any note of the exposure, but with time stamps, the camera is taken as running without pauses (printed)
+  - the camera needs no description: gain, read noise, zero level and the camera's own hot-pixel removal are measured on the frames (camera.py), any bit depth.  Only for the SV705C in 8-bit mode the
+    known calibration of the gain setting is used (--camera measured: not even there).  A target too small to measure it (star, tiny disk): --gain (raw numbers per electron), --read (read noise, electrons)
+  - telescope: --D aperture (m), --eps central obstruction / aperture, --pix arcsec per px of the camera.  --filter: name (L R G B IR685 IR742 IR807 IR850 CH4 UV Ha ...) or centre,width in nm; default: colour camera
+    behind a UV/IR blocking filter, a camera without colour filters needs it.  With --planet the pixel scale is checked against the known size of the planet, or measured on it (--pix auto, or --D without --pix;
+    Jupiter, Mars, Venus at gibbous phase: good to .3 %)
   - the target's position in every frame is measured (rawio.register) if data/reg_{tag}.npz does not exist yet; single-frame folders are converted once to data/{tag}.npy
   - the window is put around everything brighter than 1.5 % of the target, with a margin for the light that seeing and optics spread; an object larger than the sensor (Moon) is marked as
     'extended' and needs --window y0,x0,H,W (one piece at a time; the engine takes care of the light that comes in from outside the piece)
@@ -9,21 +16,37 @@
     writes its apparent polar and equatorial radius (scripts/ephem.py, offline; two numbers, no picture) for outline.py; --north: direction of celestial north in the picture, degrees clockwise from
     up (for the flattening; without it the disk is taken as round)
   - --hotfilter off: the hot-pixel removal of the camera was switched off for these captures.  A bias (black level) that keeps the dark sky above 0 is noticed by solve.py on its own
-usage: newtarget.py name [--hotfilter off] [--D 0.2 --eps 0.465 --pix 0.1054] [--window y0,x0,H,W] [--night data/fast_LABEL.npz] [--planet name[@time]] [--north deg] tag=capture [tag=capture ...]        capture: SER file, .npy, or folder of single raw frames"""
-import sys, os, json, math, numpy as np
+  - --planet also switches derotation on (globe and satellites, derotate.py; FINDINGS 43); several captures need their start times (capture program's text file, or "start" in seconds in the settings)
+usage: newtarget.py name [--hotfilter off] [--D 0.2 --eps 0.465 --pix 0.1054|auto] [--window y0,x0,H,W] [--filter NAME|centre,width] [--bayer PATTERN|mono] [--texp ms --dt ms] [--gain G --read E] [--night data/fast_LABEL.npz] [--planet name[@time]] [--north deg] [--derotate off] tag=capture [tag=capture ...]        capture: SER file, .npy, or folder of single raw frames"""
+import sys, os, re, json, math, numpy as np
 sys.path.insert(0, 'scripts/fast'); import rawio
 from scipy import ndimage as ndi
-def mean_green(A, reg, n=256):              # registered mean of the green pixels (GRBG), other pixels interpolated
-    N, H, W = A.shape; ix = np.unique(np.linspace(0, N - 1, n).astype(int)); s = np.zeros((H, W)); w = np.zeros((H, W)); m = np.zeros((H, W), bool); m[::2, ::2] = m[1::2, 1::2] = True
-    for i in ix: d = np.round(reg[i]).astype(int); s += np.roll(np.where(m, A[i], 0), (-d[1], -d[0]), (0, 1)); w += np.roll(m, (-d[1], -d[0]), (0, 1))
+FILTERS = dict(l=(400, 700), r=(590, 690), g=(490, 580), b=(400, 510), ir685=(685, 950), ir742=(742, 970), ir807=(807, 980), ir850=(850, 990), ch4=(880, 898), uv=(320, 390), ha=(653, 659), rgb=None)          # nm, edges; long-pass filters: up to where silicon goes blind
+def band(name):          # filter -> (centre, standard deviation) in nm
+    n = str(name).strip().lower().replace(' ', '').replace('-', '').replace('_', '')
+    if re.match(r'^\d+(\.\d+)?,\d+(\.\d+)?$', str(name).strip()): c, w = [float(v) for v in str(name).split(',')]; return [c, round(w/2.355, 1)]
+    k = n if n in FILTERS else {'lum': 'l', 'luminance': 'l', 'clear': 'l', 'red': 'r', 'green': 'g', 'blue': 'b', 'methane': 'ch4', 'ch4889': 'ch4', 'ir': 'ir742', 'irpass': 'ir742', 'irpass685': 'ir685', 'irpass742': 'ir742', 'irpass850': 'ir850', 'halpha': 'ha', 'uvircut': 'rgb', 'uv/ircut': 'rgb', 'none': 'rgb', 'color': 'rgb', 'colour': 'rgb'}.get(n)
+    assert k, f'filter "{name}" is not known: use one of {", ".join(FILTERS)}, or centre,width in nm (--filter 850,60)'; e = FILTERS[k]; return None if e is None else [round((e[0] + e[1])/2, 1), round((e[1] - e[0])/math.sqrt(12), 1)]
+def mean_green(A, reg, bayer='GRBG', lut=None):              # registered mean of the green pixels (all pixels without colour filters), other pixels interpolated; lut: brightness of the 256 codes
+    N, H, W = A.shape; n = int(np.clip(6e8/(H*W), 48, 256)); ix = np.unique(np.linspace(0, N - 1, n).astype(int)); s = np.zeros((H, W)); w = np.zeros((H, W)); m = np.zeros((H, W), bool)
+    for k, c in enumerate(bayer): m[k//2::2, k % 2::2] = c in 'GM'
+    for i in ix: d = np.round(reg[i]).astype(int); f = A[i] if lut is None else lut[A[i]]; s += np.roll(np.where(m, f, 0), (-d[1], -d[0]), (0, 1)); w += np.roll(m, (-d[1], -d[0]), (0, 1))
     k = np.ones((3, 3)); return ndi.convolve(s, k)/np.maximum(ndi.convolve(w, k), 1e-9)
-def window(img, reach, margin=28, step=16):      # reach: how far the target moves on the sensor
-    a = ndi.gaussian_filter(img, 2); sky = np.percentile(a, 5); top = np.percentile(a, 99.8); m = a - sky > 0.015*(top - sky); l, n = ndi.label(m); m = l == (1 + np.argmax(ndi.sum(a - sky, l, range(1, n + 1)))); ys, xs = np.where(m); H, W = img.shape; edge = [ys.min() < 4, ys.max() > H - 5, xs.min() < 4, xs.max() > W - 5]
-    if sum(edge) >= 2: return None
-    o = []
-    for lo, hi, L, r in ((ys.min(), ys.max(), H, reach[1]), (xs.min(), xs.max(), W, reach[0])):
-        n = min(int(np.ceil((hi - lo + 1 + 2*margin)/step))*step, int((L - 2*r)//step*step)); s = int(round((lo + hi)/2 - n/2)); s = 2*(min(max(s, int(r)), L - n - int(r))//2); o += [(s, n)]
-    return [o[0][0], o[1][0], o[0][1], o[1][1]]
+def window(img, reg, pix=.1054, lod=5.24, step=16, keep=.8):      # reg (frames, 2: x, y): where the target goes on the sensor
+    """window (y0, x0, H, W) around everything brighter than 1.5 % of the target, with room for the light spread by the air (3 arcsec) and the telescope (5.3 lambda/D); None: larger than the sensor"""
+    a = ndi.gaussian_filter(img, 2); H, W = a.shape; fine = a - ndi.gaussian_filter(a, 8); nz = 1.4826*np.median(np.abs(fine - np.median(fine))); sky = np.percentile(a, 5) + 1.6*nz; top = float(np.partition(a.reshape(-1), -30)[-30:].mean()); m = a - sky > max(.015*(top - sky), 4*nz); l, n = ndi.label(m)
+    if n == 0: return None
+    m = l == (1 + np.argmax(ndi.sum(a - sky, l, range(1, n + 1)))); ys, xs = np.where(m); edge = [ys.min() < 4, ys.max() > H - 5, xs.min() < 4, xs.max() > W - 5]
+    if (edge[0] and edge[1]) or (edge[2] and edge[3]) or sum(edge) >= 2 and m.sum() > .2*H*W: return None
+    margin = int(np.ceil(max(28*.1054/pix, 5.35*lod) - .02)); best = None
+    for mg in range(margin, max(int(.35*margin), 6) - 1, -max(2, margin//8)):          # full margins if the target stays on the sensor with them in most frames, smaller ones if not
+        o = []; ok = np.ones(len(reg), bool)
+        for lo, hi, L, d in ((ys.min(), ys.max(), H, reg[:, 1]), (xs.min(), xs.max(), W, reg[:, 0])):
+            n = min(int(np.ceil((hi - lo + 1 + 2*mg)/step))*step, L//step*step); s0 = int(round((lo + hi)/2 - n/2)); c = 2*np.unique(np.clip(np.arange(s0 - n//2 + (hi - lo)//2 + 6, s0 + n//2 - (hi - lo)//2 - 5), 0, L - n)//2) if n - (hi - lo) > 14 else np.array([2*(min(max(s0, 0), L - n)//2)]); c = c if len(c) else np.array([2*(min(max(s0, 0), L - n)//2)]); e = 2*np.round(d/2); f = np.array([((q + e >= 0) & (q + e + n <= L)).mean() for q in c]); g = np.nonzero(f > f.max() - .005)[0]; s = int(c[g[np.argmin(np.abs(c[g] - s0))]]); ok &= (s + e >= 0) & (s + e + n <= L); o += [(s, n)]
+        r = [o[0][0], o[1][0], o[0][1], o[1][1]]; best = (ok.mean(), r) if best is None or ok.mean() > best[0] + .03 else best
+        if best[0] >= keep: break
+    return best[1]
+def modes(D, r0=.045): return int(np.clip(round((.2944*(D/r0)**(5/3)/.11)**(1/.866)), 55, 105))          # Zernike modes per frame: what they leave out is .11 rad^2 (55 for .2 m in average air)
 def same_night(result, settings='', tel=(0.2, 0.465, 0.1054)):              # what a result of solve.py says about telescope, air and mount; settings: its settings file (only for results that do not name their captures)
     z = np.load(result); n = len(z['tags']); st = sum(z[f'stat_{k}'] for k in range(n))/n; av = np.mean([float(np.mean(z[f'av_{k}'][2:]))**(-3/5) for k in range(n)]); caps = json.loads(str(z['caps'])) if 'caps' in z.files else json.load(open(settings))['captures'] if settings else []
     o = dict(night=dict(source=f'{os.path.basename(result)}: {", ".join(str(t) for t in z["tags"])}', static_nm={str(j + 2): round(float(v)*1e3, 1) for j, v in enumerate(st) if j >= 2 and abs(v) > 5e-4}, r0=round(float(np.mean([float(z[f"r0_{k}"]) for k in range(n)])), 4), layer_r0=round(float(av), 3)))
@@ -37,28 +60,57 @@ def planet_disk(name, when, pix, north=None):          # apparent size of a plan
     o = dict(radius_px=[round(p, 3), round(r, 3)] if north is not None else round(math.sqrt(p*r), 3), source=f"{name} {when}: {g['ang_radius_arcsec']:.4f} arcsec equatorial radius, latitude of the Earth {g['B_earth']:+.2f}, phase {g['phase']:.2f} deg")
     if north is not None: o['axis_deg'] = round((north - g['pole_PA'] + 90) % 180 - 90, 1)
     return o
+def measured(img, opt, middle):       # image scale from the size of the planet's disk -> True, written into opt
+    import disksize; sys.path.insert(0, 'scripts'); import ephem; name, _, when = opt['--planet'].lower().partition('@'); when = when or middle; assert when, 'no start time found next to the capture: name it, --planet jupiter@2026-03-05T01:04:38'; g = ephem.geometry(name, when); lod = math.degrees(535e-9/float(opt['--D']))*3600
+    assert name != 'saturn' and g['ang_radius_arcsec'] > 7.6*lod and g['phase'] < 15, f'the image scale cannot be measured on {name} (rings, small disk or broad night side): give --pix (arcsec per px), for example from a capture of Jupiter with the same set-up'
+    f, b = 1 - g['flat'], math.radians(g['B_earth']); q = disksize.scale(img, 1 - math.hypot(f*math.cos(b), math.sin(b)), math.radians(g['phase'])); assert q and q[1] < 1.5, f'the size of the disk is not clear {q}: give --pix (arcsec per px)'
+    opt['--pix'] = f'{g["ang_radius_arcsec"]/q[0]:.5g}'; print(f'image scale: {name} has a radius of {g["ang_radius_arcsec"]:.2f} arcsec at {when} and {q[0]:.2f} px here -> {opt["--pix"]} arcsec per px (misfit {q[1]:.2f} %)' + (f', f/{(rawio.pixel_um(opt["path"]) or 0)*1e-6/float(opt["--pix"])*206265/float(opt["--D"]):.1f} with the pixels of the {rawio.camera_name(opt["path"])}' if opt.get('path') and rawio.pixel_um(opt['path']) else '')); return True
 if __name__ == '__main__':
-    a = sys.argv[2:]; opt = {'--planet': '', '--north': '', '--D': '0.2', '--eps': '0.465', '--pix': '0.1054', '--window': '', '--night': '', '--settings': '', '--hotfilter': 'on'}; caps = []; i = 0
+    if len(sys.argv) < 3 or not any('=' in v and not v.startswith('-') for v in sys.argv[2:]) or {'-h', '--help'} & set(sys.argv): sys.exit(__doc__)
+    a = sys.argv[2:]; opt = {'--bayer': '', '--texp': '', '--dt': '', '--filter': '', '--camera': '', '--planet': '', '--north': '', '--D': '', '--eps': '', '--pix': '', '--window': '', '--night': '', '--settings': '', '--gain': '', '--read': '', '--hotfilter': 'on', '--derotate': 'on'}; caps = []; i = 0
     while i < len(a):
-        if a[i] in opt: opt[a[i]] = a[i + 1]; i += 2
-        else: caps.append(a[i].split('=', 1)); i += 1
-    win = [int(v) for v in opt['--window'].split(',')] if opt['--window'] else None; out = []
+        if a[i] in opt: assert i + 1 < len(a), f'{a[i]} needs a value'; opt[a[i]] = a[i + 1]; i += 2
+        else: assert '=' in a[i] and not a[i].startswith('--'), f'{a[i]}: neither an option ({" ".join(opt)}) nor tag=capture'; caps.append(a[i].split('=', 1)); i += 1
+    import torch, camera; torch.set_grad_enabled(False); own = {'--D': '0.2', '--eps': '0.465', '--pix': '0.1054'}; opt['--pix'] = opt['--pix'] or ('auto' if opt['--D'] else ''); auto = opt['--pix'] == 'auto'; assert not auto or opt['--planet'], 'image scale: give --pix (arcsec per px), or --planet: then it is measured on the disk'; left = [k for k in own if not opt[k]]; opt.update({k: own[k] for k in left}); print(f'telescope: {1000*float(opt["--D"]):.0f} mm, obstruction {opt["--eps"]}, ' + ('image scale from the size of the disk' if auto else f'{opt["--pix"]} arcsec per px') + (f'   (NOT given, this project\'s own telescope assumed: {" ".join(left)})' if left else '')); bands = {}
+    win = [int(v) for v in opt['--window'].split(',')] if opt['--window'] else None; out = []; means = []
     for tag, src in caps:
-        c = dict(tag=tag, **rawio.settings(src)); path = src
-        if os.path.isdir(src): path = f'data/{tag}.npy'; (print(f'{tag}: converted', rawio.convert(src, path)) if not os.path.exists(path) else None)
+        assert os.path.exists(src), f'{src} does not exist'; c = dict(tag=tag, **rawio.settings(src)); path = src; c.pop('pix', None)
+        if os.path.isdir(src) or src.lower().endswith(('.fit', '.fits')): path = f'data/{tag}.npy'; (print(f'{tag}: converted', rawio.convert(src, path)) if not os.path.exists(path) else None)
+        if opt['--texp']: c['texp'] = float(opt['--texp'])
+        if opt['--dt']: c['dt'] = float(opt['--dt'])
+        if 'texp' not in c and 'dt' in c: c['texp'] = round(.99*c['dt'], 2); print(f'{tag}: exposure time not found (no text file of the capture program next to the capture): the frames came every {c["dt"]:.2f} ms, {c["texp"]:.2f} ms used; give --texp in ms if the camera waited between the frames')
+        assert 'texp' in c, f'{tag}: exposure time not found (no text file of the capture program next to the capture, no time stamps): give --texp in ms'
+        if 'dt' not in c: c['dt'] = 1.02*c['texp']; print(f'{tag}: time between frames not found, the camera is taken as running without pauses ({c["dt"]:.2f} ms); otherwise give --dt in ms')
+        if c['dt'] < c['texp']: print(f'{tag}: {c["dt"]:.2f} ms between frames is less than the exposure of {c["texp"]:.2f} ms: {1.001*c["texp"]:.2f} ms used'); c['dt'] = 1.001*c['texp']
+        if c.get('gaps'): print(f'{tag}: {100*c["gaps"]:.0f} % of the frames came late (dropped frames); usual interval {c["dt"]:.2f} ms')
         if opt['--hotfilter'] == 'off': c['hotfilter'] = False
-        c['path'] = path; c.setdefault('dt', 1.02*c.get('texp', 20.0)); c['bayer'] = rawio.pattern(path); rf = f'data/reg_{tag}.npz'
+        f = opt['--filter'] or c.pop('filter', ''); c.pop('filter', None); A = rawio.open_raw(path); named = opt['--bayer'].upper() or rawio.pattern(path, None); named = 'MMMM' if named and named.startswith('M') else named; known = 'SV705C' in c.get('camera', 'SV705C' if 'setting' in c and 'wbs' in c else '') and A.dtype == np.uint8 and 'setting' in c and opt['--camera'] != 'measured'
+        if known: c['bayer'] = named or 'GRBG'; camera.pattern(A, c['bayer'])
+        else:
+            [c.pop(k, None) for k in ('setting', 'wb', 'wbs')]; print(f'{tag}: camera measured on the frames ({A.dtype}):'); path, c['bayer'], c['cam'] = camera.prepare(path, tag, named); q_ = c['cam']
+            if opt['--gain']: g_ = float(opt['--gain'])*q_['unit']/q_['gain']['1']; [q_[k].update({a: v*g_ for a, v in q_[k].items()}) for k in ('gain', 'b')]; q_['refined'] = True          # known gain (raw numbers per electron, green or mono)
+            if opt['--read']: q_['read_e'] = {a: float(opt['--read']) for a in q_['read_e']}
+        assert set(c['bayer']) == {'M'} or sorted(c['bayer']) == list('BGGR'), f'colour pattern {c["bayer"]}: RGGB, BGGR, GRBG, GBRG or mono expected'; mono = c['bayer'] == 'MMMM'; b_ = band(f) if f else None; assert not mono or b_, f'{tag}: a camera without colour filters: name the filter, --filter (for example L, R, IR742 or centre,width in nm)'
+        if b_: bands[tag] = b_
+        c['path'] = path; rf = f'data/reg_{tag}.npz'
         if not os.path.exists(rf):
             w_ = win
             if win and out:          # the same piece of the target in a later capture: found in single frames, the window follows it
                 A0 = rawio.open_raw(out[0][0]['path']); r0 = np.load(f'data/reg_{out[0][0]["tag"]}.npz')['shift'].mean(1); r0 = r0 - r0.mean(0); i0 = len(A0)//2; A1 = rawio.open_raw(path); ds = [rawio.displacement(np.array(A0[i0]), np.array(A1[i])) for i in np.linspace(0, len(A1) - 1, 24).astype(int)]; ds = np.array([d for d in ds if d[2] > .3]); assert len(ds) > 5, f'{tag} does not show the target of the first capture'
                 m = np.median(ds[:, :2], 0) + r0[i0, ::-1]; w_ = [int(2*round((win[0] + m[0])/2)), int(2*round((win[1] + m[1])/2)), *win[2:]]; print(f'{tag}: the window lies at {w_[:2]} there (moved by {m[0]:+.0f} {m[1]:+.0f} px, correlation {np.median(ds[:, 2]):.2f})')
             rawio.register(path, rf, w_, c['bayer'])
-        A = rawio.open_raw(path); reg = np.load(rf)['shift'].mean(1); reg = reg - reg.mean(0); c['frames'] = int(A.shape[0]); c.update(middle=rawio.middle(src)) if rawio.middle(src) else None; reach = np.quantile(np.abs(reg), 0.98, axis=0); w = window(mean_green(A, reg), reach); out.append((c, w)); print(f'{tag}: {A.shape[0]} frames of {A.shape[2]} x {A.shape[1]}, moves up to {reach[0]:.0f} x {reach[1]:.0f} px; window {w if w else "larger than the sensor"}')
+        A = rawio.open_raw(path); reg = np.load(rf)['shift'].mean(1); assert len(reg) == len(A), f'{rf} belongs to another capture ({len(reg)} positions, {len(A)} frames): choose another name than {tag}, or delete it'; reg = reg - reg.mean(0); c['frames'] = int(A.shape[0]); c.update(middle=rawio.middle(src)) if rawio.middle(src) else None; reach = np.quantile(np.abs(reg), 0.98, axis=0); lut = None if 'cam' not in c else np.r_[0, (np.array(c['cam']['edges'])[1:-1] + np.array(c['cam']['edges'])[2:])/2]; img = mean_green(A, reg, c['bayer'], lut); opt['path'] = path; auto = auto and not measured(img, opt, rawio.middle(src)); lc = bands.get(tag, [535])[0]; w = window(img, reg, float(opt['--pix']), lc*1e-9/float(opt['--D'])/math.radians(float(opt['--pix'])/3600)); c.update(cam=camera.refine(path, reg, w, c['bayer'], c['cam'])) if 'cam' in c and c['cam'].get('clipped') and w else None; means.append(img); out.append((c, w)); print(f'{tag}: {A.shape[0]} frames of {A.shape[2]} x {A.shape[1]}, moves up to {reach[0]:.0f} x {reach[1]:.0f} px; window {w if w else "larger than the sensor"}')
     # captures are aligned to the first one by solve.py: its window counts
     w = win or out[0][1]; assert w is not None, 'the object is larger than the sensor: name a piece of it with --window y0,x0,H,W'
     night = same_night(opt['--night'], opt['--settings'], [float(opt[v]) for v in ('--D', '--eps', '--pix')]) if opt['--night'] else {}
     if opt['--planet']:
         name, _, when = opt['--planet'].partition('@'); assert when or 'middle' in out[0][0], 'no start time found next to the capture: name it, --planet uranus@2026-11-21T02:15:00'
-        night['disk'] = planet_disk(name.lower(), when or out[0][0]['middle'], float(opt['--pix']), float(opt['--north']) if opt['--north'] else None); print('size of the planet:', night['disk'])
-    cfg = dict(telescope=dict(D=float(opt['--D']), eps=float(opt['--eps']), pix=float(opt['--pix'])), crop=w, **({'extended': True} if out[0][1] is None else {}), J=55, r0=0.045, captures=[c for c, _ in out], **night); f = f'scripts/fast/{sys.argv[1]}.json'; json.dump(cfg, open(f, 'w'), indent=1); print(f'wrote {f}: ' + json.dumps({k: v for k, v in cfg.items() if k != 'captures'}))
+        name = name.lower(); when = when or out[0][0]['middle']; nor = float(opt['--north']) if opt['--north'] else None; sys.path.insert(0, 'scripts'); import ephem; geo = ephem.geometry(name, when); lod_ = math.degrees(535e-9/float(opt['--D']))*3600; small = geo['ang_radius_arcsec'] < 7.6*lod_ and geo['ang_radius_arcsec']*(1 - math.cos(math.radians(geo['phase']))) < .06*lod_          # small and fully lit
+        if name != 'saturn' and geo['ang_radius_arcsec'] > 7.6*lod_ and geo['phase'] < 15 and out[0][1] and not opt['--window']:          # is the pixel scale right?
+            import disksize; f_, b_ = 1 - geo['flat'], math.radians(geo['B_earth']); q = disksize.check(means[0], geo['ang_radius_arcsec']/float(opt['--pix']), 1 - math.hypot(f_*math.cos(b_), math.sin(b_)), math.radians(geo['phase']))
+            if q: print(f'size of {name} on the sensor against its size in the sky: ' + (f'WARNING: {opt["--pix"]} arcsec per px does not fit (areas wrong by {q[0]:.1f} %), {float(opt["--pix"])/q[2]:.4f} fits better ({q[1]:.1f} %); check --pix' if abs(q[2] - 1) > .03 and q[0] > 3*q[1] + .5 else f'{opt["--pix"]} arcsec per px fits (areas to {q[0]:.1f} %)'))
+        if small: night['disk'] = planet_disk(name, when, float(opt['--pix']), nor); print('size of the planet:', night['disk'])          # large planets show enough detail to find the blur themselves
+        if opt['--derotate'] != 'off' and name: night['derotate'] = dict(planet=name, utc=when, **({} if nor is None else dict(north=nor))); print('the picture will be derotated:', night['derotate'])          # without --north the orientation is found from the picture and the motion (solve.sense)
+    b_ = {tuple(v) for v in bands.values()}; assert len(b_) < 2, f'captures through different filters: one settings file per filter ({bands})'; assert len({c['bayer'] == 'MMMM' for c, _ in out}) == 1, 'cameras with and without colour filters: one settings file each'
+    b_ = {} if not b_ else dict(band=list(next(iter(b_)))) if out[0][0]['bayer'] == 'MMMM' else dict(band=list(next(iter(b_))), bands={k: list(next(iter(b_))) for k in '012'})
+    cfg = dict(telescope=dict(D=float(opt['--D']), eps=float(opt['--eps']), pix=float(opt['--pix']), **b_), crop=w, **({'extended': True} if out[0][1] is None else {}), J=modes(float(opt['--D'])), r0=0.045, captures=[c for c, _ in out], **night); f = f'scripts/fast/{sys.argv[1]}.json'; json.dump(cfg, open(f, 'w'), indent=1); print(f'wrote {f}: ' + json.dumps({k: v for k, v in cfg.items() if k != 'captures'}))

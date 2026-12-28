@@ -43,14 +43,15 @@ class Fade:
         s.blur = q[int(np.argmin(v))]; return 100*min(v)/s.peak
     def beyond(s, mu, b):         # what the rule alone has drawn finer than the telescope's limit, % of all detail finer than 50 px (green, all frames); noise of the frames near the limit does not count
         T = s.gauss(b, s.k2); w = image.finer(s.share(mu, b)[:1].to(torch.complex128), s.F).real[0]; q = torch.full((T.shape[-1],), 2., device=dev, dtype=f64); q[0] = q[-1] = 1; P = lambda a: q*(a*T).abs()**2
-        return 100*float(P((1 - w)*s.X[0, 0])[s.k2 > s.lod**-2].sum()/P(torch.fft.rfft2(s.back(mu, b))[0, 0])[s.k2 > .02**2].sum())
-    def choose(s, N, ring, bmin, bmax=8., beam=None, most=inf):          # table: beam tried, noise of the rule's picture alone, ringing, blur (px) that explains the test object best
+        return 100*float(P((1 - w)*s.X[0, 0])[s.k2 > s.lod**-2].sum()/P(torch.fft.rfft2(s.back(mu, b))[0, 0])[s.k2 > (.105/s.lod)**2].sum())
+    def choose(s, N, ring, bmin, bmax=None, beam=None, most=inf):          # table: beam tried, noise of the rule's picture alone, ringing, blur (px) that explains the test object best
         s.table = []
         if beam: b = beam; mu, n0, n1 = s.level(N, b); return b, mu, s.ringing(mu, b), n0, n1
         s.table = []
         def bad(b): mu, n0, n1 = s.level(N, b); r = s.ringing(mu, b); s.table.append((b, n0[0], r, s.blur)); return n0[0] > N or r > ring*N or (most < inf and s.beyond(mu, b) > most)
-        lo, hi = bmin, bmax
+        lo, hi = bmin, bmax or 1.5*s.lod
         if not bad(bmin): hi = bmin
         else:
+            while bad(hi) and hi < 12*s.lod: lo, hi = hi, 1.4*hi          # faint target or few frames
             while hi - lo > .03: m = (lo + hi)/2; lo, hi = (m, hi) if bad(m) else (lo, m)
         mu, n0, n1 = s.level(N, hi); return hi, mu, s.ringing(mu, hi), n0, n1

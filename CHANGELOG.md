@@ -1,5 +1,33 @@
 # Change log
 
+## 2026-12-28
+
+### Added
+- **Derotation** (`derotate.py`, `satellites.py`): globe and satellites are turned back to one moment inside the solution; no frame is resampled. Orientation from `--north`, from the
+  shape of disk, rings and shadows, or from the planet's own motion. Used only if it predicts unused frames better than a planet that stands still, for every colour separately.
+  Simulated Saturn: error of the spots .98 -> .51 %.
+- **Measured contrast** (`contrast.py`): last output of `render.py` and `moonchain.py`, a plot and a table of contrast against the size of the detail in arcsec. Tests with known truth: the share
+  of the contrast is right to .5 points down to .48" in Jupiter's conditions (4 points at the last size), and to 2 points on a simulated Saturn.
+- **Advice for the next night** (`advise.py`): what cost how much recording time (focus, collimation, exposure, refraction, vibration ...). **Physics report** (`physics.py`).
+- **Any camera** (`camera.py`): gain, read noise and zero level measured on the frames; 8 to 16 bit, any Bayer pattern, mono, filters. **Image scale** from the planet's disk (`disksize.py`).
+- **Memory plan** (`memory.py`): captures of any length; frames that do not fit wait in a file. A run limited to 5.2 GB passed.
+- `airerror.py`: the error of the blur is calculated from the air. Cures the drift of the aberrations on small planets with short exposures.
+- `moonchain.py`: whole-frame Moon with one command (27 min); `bigfinish.py`: its finish. `saturnfinal.py`: final files of any planet.
+
+### Changed
+- About 60 numbers that belonged to one telescope, camera, exposure or planet are measured, calculated from the settings, or refused with a message.
+- Picture steps run until they are equally close to the best picture (`solve.settle`), whatever the target. Leaps of the accelerator that the wavefronts cannot follow are undone (`exchange.py`).
+- `aberr.py` refuses a correction that makes the globe worse. `solve.py` also saves the plain stack.
+- README: new steps, orientation, limits.
+
+### Removed
+- `moonchain.sh`, replaced by `moonchain.py`.
+
+### Results
+- Jupiter of another observer (279 mm, f/13.5, ASI676MC, 3 minutes): half of the true contrast is left at .44" in green, real detail equals the noise at .47" (telescope's limit .39").
+- Saturn: detail within 2 % of the solution without derotation; its satellite is a point instead of a 26 px streak.
+- Known limits are in the README. The Saturn picture and its table there are still those of 2026-12-26.
+
 ## 2026-12-26, third version
 
 ### Changed

@@ -5,6 +5,7 @@ Covariance of the displacements of two field points (von Karman spectrum, annula
   <u_a(0) u_b(D)> = (lam/2pi)^2 pi Int kappa Phi(kappa) q(kappa)^2 [ delta_ab J0(z) - (2 e_a e_b - delta_ab) J2(z) ] dkappa,   z = 2 pi kappa h |D|,  e = D/|D|
 q: Fourier transform of the slope estimator over the annulus.  No tuning: telescope, pixel scale, layer distances; the layer strengths are learned from the frames."""
 import math, numpy as np, torch
+import fmfbd as fm
 from scipy.special import jv
 dev = 'cuda'; TILT = 'Z'
 def slope(k, R, a):              # Fourier transform of the slope estimator over the annulus a < r < R, -> 2 pi k for k -> 0
@@ -45,7 +46,7 @@ class LayerWarp:
         the object, not turbulence.  Replaces the slow EM step of learn().  start: value found by the start stage, known to a factor exp(+-sg) in strength (counts like one piece of evidence against
         that of all nf frames)"""
         H, gr = self.normal(S); b = torch.einsum('nij,nj->ni', H, a - am) - gr; r = self.r0(av); q = np.geomspace(1/span, span, n); e = []
-        for f in q: d = self.av0(r*f).sqrt(); M = H*d[None, :, None]*d[None, None] + torch.eye(self.K, device=dev); L = torch.linalg.cholesky(M); y = torch.linalg.solve_triangular(L, (b*d)[..., None], upper=False)[..., 0]; e.append(float((0.5*(y**2).sum(1, dtype=torch.float64) - torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1, dtype=torch.float64)).mean()) - (0.5*(5/3*math.log(r*f/start)/sg)**2/nf if start else 0.0))
+        for f in q: d = self.av0(r*f).sqrt(); M = H*d[None, :, None]*d[None, None] + torch.eye(self.K, device=dev); L = fm.chol(M); y = torch.linalg.solve_triangular(L, (b*d)[..., None], upper=False)[..., 0]; e.append(float((0.5*(y**2).sum(1, dtype=torch.float64) - torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1, dtype=torch.float64)).mean()) - (0.5*(5/3*math.log(r*f/start)/sg)**2/nf if start else 0.0))
         i = int(np.clip(np.argmax(e), 1, n - 2)); l = np.log(q); c = np.polyfit(l[i - 1:i + 2] - l[i], np.array(e[i - 1:i + 2]) - e[i], 2); x = l[i] + (np.clip(-c[1]/(2*c[0]), l[i - 1] - l[i], l[i + 1] - l[i]) if c[0] < 0 else 0.0); return self.av0(r*math.exp(float(np.clip(x, -lim, lim))))
     def rms(self, av): return float((self.sum2*av[2:]).sum().sqrt())           # differential displacement, px per axis
     def field(self, a, r): return ((a @ self.B).view(-1, 2, self.Cy, self.Cx) + r[:, :, None, None]).permute(0, 2, 3, 1).contiguous()
@@ -55,7 +56,7 @@ class LayerWarp:
         H, gr = self.normal(S); H.diagonal(dim1=1, dim2=2).add_(iv); L, _ = torch.linalg.cholesky_ex(H); st = torch.cholesky_solve((gr + a*iv)[..., None], L)[..., 0]; mx = ((st @ self.B).abs().amax(1, keepdim=True)/4.0).clamp(min=1.0); return a - st/mx, L          # at most 4 px per step
     def evidence(self, S, a, r0s):   # log marginal likelihood per frame of the displacement field for layer strengths r0s (relative), from the sums S taken at the coefficients a
         H, gr = self.normal(S); b = torch.einsum('nij,nj->ni', H, a) - gr; out = []
-        for r in r0s: d = self.av0(r).sqrt(); M = H*d[None, :, None]*d[None, None] + torch.eye(self.K, device=dev); L = torch.linalg.cholesky(M); y = torch.linalg.solve_triangular(L, (b*d)[..., None], upper=False)[..., 0]; out.append(float((0.5*(y**2).sum(1, dtype=torch.float64) - torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1, dtype=torch.float64)).mean()))
+        for r in r0s: d = self.av0(r).sqrt(); M = H*d[None, :, None]*d[None, None] + torch.eye(self.K, device=dev); L = fm.chol(M); y = torch.linalg.solve_triangular(L, (b*d)[..., None], upper=False)[..., 0]; out.append(float((0.5*(y**2).sum(1, dtype=torch.float64) - torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1, dtype=torch.float64)).mean()))
         return out
 def averaging(layer, D, eps, pix, path, sep=80.0, L0=20.0, n=160):
     """variance of the exposure-averaged differential displacement of two points `sep` px apart relative to a snapshot, when the layer moves by `path` (m) during the exposure (mean over directions)"""

@@ -1,40 +1,80 @@
 """rawio: raw captures as arrays, and the position of the target in every frame.  Everything a new capture needs before solve.py can run, without any setting that depends on the object.
-  open_raw(path)       .npy (N, H, W) uint8 or a SER file (8-bit raw Bayer): memory-mapped array; nothing is copied
-  convert(folder, out) folder of single raw frames (PNG/TIFF, 8 bit) -> one .npy (once; 16 threads)
+  open_raw(path)       .npy (N, H, W) or a SER file, 8 to 16 bit, with or without colour filters: memory-mapped array; nothing is copied (more than 8 bits: camera.py makes 8-bit codes finer than the noise)
+  stamps(path)         time of every frame from the end of a SER file (seconds of the day, UTC), None if there are none
+  convert(folder, out) folder of single raw frames (PNG/TIFF/FITS, 8 or 16 bit) or a FITS cube -> one .npy (once; 16 threads)
   settings(path)       numbers from the capture program's text file (SharpCap): gain setting, exposure, frame interval, start time
   register(path, out)  position of the target in every frame, both green lattices separately, all on the GPU: every frame is matched to the mean image (maximum likelihood shift from the low
                        spatial frequencies), the mean image is rebuilt from the registered frames, four times.  Works for a planet in a dark sky and for a piece of the Moon
 usage: rawio.py convert folder out.npy  |  rawio.py register capture reg.npz [y0,x0,H,W]"""
-import sys, os, glob, re, math, struct, time, numpy as np
+import sys, os, errno, glob, re, math, struct, time, numpy as np
 from concurrent.futures import ThreadPoolExecutor
-def open_raw(path):
-    if not path.lower().endswith('.ser'): return np.load(path, mmap_mode='r')
+def fill(fd, buf, off):          # read len(buf) bytes at off, all of them.  A read may come back short, and a drive outside Linux (WSL: /mnt/D) refuses large ones while the memory is in pieces ("Cannot allocate memory"): then in smaller parts, after a moment
+    v = memoryview(buf).cast('B'); at = 0; n = len(v); part = n; miss = 0
+    while at < n:
+        try: k = os.preadv(fd, [v[at:at + part]], off + at)
+        except OSError as e:
+            if e.errno not in (errno.ENOMEM, errno.EAGAIN, errno.EINTR, errno.EIO) or miss > 60: raise
+            miss += 1; part = max(4096, part//2); time.sleep(min(1., .01*2**min(miss, 7))); continue
+        if k <= 0: raise EOFError(f'the file ends at byte {off + at}: frames are missing (capture or copy not complete?)')
+        at += k; miss = 0
+def header(path):
     with open(path, 'rb') as f: h = f.read(178)
-    assert h[:14] == b'LUCAM-RECORDER', f'{path}: not a SER file'; col, end, W, H, depth, N = struct.unpack('<6i', h[18:42]); assert depth <= 8 and col < 100, f'{path}: only 8-bit raw frames are supported (depth {depth}, colour code {col})'
-    return np.memmap(path, np.uint8, 'r', 178, (min(N, (os.path.getsize(path) - 178)//(H*W)), H, W))
-def pattern(path, default='GRBG'):          # Bayer pattern stored in a SER file
+    assert h[:14] == b'LUCAM-RECORDER', f'{path}: not a SER file'; col, end, W, H, depth, N = struct.unpack('<6i', h[18:42]); assert col < 100, f'{path}: the frames were already turned into colour pictures (colour code {col}), interpolated pixels are of no use here: record RAW frames'
+    b = 1 if depth <= 8 else 2; have = (os.path.getsize(path) - 178)//(H*W*b); return dict(col=col, end=end, W=W, H=H, depth=depth, N=min(N, have) if N > 0 else have, bytes=b)
+PIXEL = {120: 3.75, 130: 3.75, 174: 5.86, 178: 2.4, 183: 2.4, 224: 3.75, 226: 1.85, 249: 5.86, 287: 6.9, 290: 2.9, 294: 4.63, 385: 3.75, 432: 9., 455: 3.76, 462: 2.9, 464: 2.9, 482: 5.8, 485: 2.9, 533: 3.76, 571: 3.76, 585: 2.9, 662: 2.9, 664: 2.9, 676: 2., 678: 2., 715: 1.45, 1600: 3.8, 2600: 3.76, 6200: 3.76}          # size of the pixels (micrometres) by the number of the sensor in the camera's name (Sony IMX..., ZWO ASI..., QHY5III...)
+def camera_name(path):              # as the capture program wrote it into the file
+    if not path.lower().endswith('.ser'): return ''
+    with open(path, 'rb') as f: f.seek(82); return f.read(40).decode('latin1').strip('\0 ')
+def pixel_um(path):                 # None: not known
+    import re; return next((PIXEL[int(n)] for n in re.findall(r'(?<!\d)\d{3,4}(?!\d)', re.sub(r'(?i)5III', ' ', camera_name(path))) if int(n) in PIXEL), None)
+def open_raw(path):
+    if not path.lower().endswith('.ser'):
+        A = np.load(path, mmap_mode='r'); assert A.ndim == 3 and A.dtype.kind == 'u' and A.dtype.itemsize <= 2, f'{path}: raw frames (frames, rows, columns) of 8 or 16 bit expected, not {A.dtype} {A.shape}'; return A
+    h = header(path); A = np.memmap(path, np.uint8 if h['bytes'] == 1 else '<u2', 'r', 178, (h['N'], h['H'], h['W']))
+    if h['bytes'] == 2:          # programs do not agree on the meaning of the byte order flag: the right order gives the smoother picture
+        q = np.array(A[len(A)//2]); rough = [np.abs(np.diff(v.astype(float), axis=1)).mean()/max(v.std(), 1e-9) for v in (q[::2, ::2], q.byteswap()[::2, ::2])]
+        if rough[1] < .8*rough[0]: A = np.memmap(path, '>u2', 'r', 178, (h['N'], h['H'], h['W']))
+    return A
+def stamps(path):
+    if not path.lower().endswith('.ser'): return None
+    h = header(path); at = 178 + h['N']*h['H']*h['W']*h['bytes']
+    if os.path.getsize(path) < at + 8*h['N'] or h['N'] < 3: return None
+    t = np.fromfile(path, '<i8', offset=at, count=h['N']); d = np.diff(t); return (t - t[0]//864000000000*864000000000)/1e7 if t[0] > 6e17 and (d >= 0).mean() > .99 and d.max() > 0 else None          # .NET ticks, 100 ns
+def pattern(path, default='GRBG'):          # Bayer pattern stored in a SER file; MMMM: no colour filters
     if not path.lower().endswith('.ser'): return default
-    with open(path, 'rb') as f: return {8: 'RGGB', 9: 'GRBG', 10: 'GBRG', 11: 'BGGR'}.get(struct.unpack('<i', f.read(22)[18:22])[0], default)
+    return {0: 'MMMM', 8: 'RGGB', 9: 'GRBG', 10: 'GBRG', 11: 'BGGR'}.get(header(path)['col'], default)
 def convert(folder, out, threads=16):
     import cv2
-    fs = sorted(sum((glob.glob(os.path.join(folder, e)) for e in ('*.png', '*.tif', '*.tiff')), []), key=lambda f: [int(v) if v.isdigit() else v for v in re.split(r'(\d+)', os.path.basename(f))]); a0 = cv2.imread(fs[0], cv2.IMREAD_UNCHANGED); assert a0.dtype == np.uint8 and a0.ndim == 2, 'single-channel 8-bit raw frames expected'; A = np.lib.format.open_memmap(out, 'w+', np.uint8, (len(fs), *a0.shape))
-    def rd(i): A[i] = cv2.imread(fs[i], cv2.IMREAD_UNCHANGED)
+    fits = lambda f: f.lower().endswith(('.fit', '.fits')); fix = lambda a: np.asarray(a, a.dtype.newbyteorder('=')) if a.dtype.kind == 'u' else np.clip(np.round(a), 0, 65535).astype(np.uint16)
+    def read(f):
+        if fits(f): from astropy.io import fits as F; return fix(F.getdata(f))
+        return cv2.imread(f, cv2.IMREAD_UNCHANGED)
+    if os.path.isfile(folder): a = read(folder); assert a.ndim == 3 and min(a.shape[1:]) > 16, 'a FITS cube of raw frames is expected'; np.save(out, a); return len(a), a.shape[1:]
+    e = ('.png', '.tif', '.tiff', '.fit', '.fits'); fs = sorted([os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith(e)], key=lambda f: [int(v) if v.isdigit() else v for v in re.split(r'(\d+)', os.path.basename(f))]); assert fs, f'{folder}: no single frames (PNG, TIFF, FITS)'; a0 = read(fs[0]); assert a0.dtype in (np.uint8, np.uint16) and a0.ndim == 2, f'{fs[0]}: single-channel raw frames expected, not {a0.dtype} {a0.shape}'; A = np.lib.format.open_memmap(out, 'w+', a0.dtype, (len(fs), *a0.shape))
+    def rd(i): A[i] = read(fs[i])
     with ThreadPoolExecutor(threads) as ex: list(ex.map(rd, range(len(fs)), chunksize=32))
     A.flush(); return len(fs), a0.shape
-def middle(path):                           # UTC time of the middle of a capture, from the capture program's text file ('' if there is none)
-    import datetime as dt; c = [path + '.txt', os.path.splitext(path)[0] + '.CameraSettings.txt', *glob.glob(os.path.join(path if os.path.isdir(path) else os.path.dirname(path), '*ettings*.txt'))]; f = next((q for q in c if os.path.exists(q)), None)
-    if f is None: return ''
-    t = dict(l.strip().split('=', 1) for l in open(f, errors='replace') if '=' in l); p = [dt.datetime.fromisoformat(t[k][:19]) for k in ('StartCapture', 'EndCapture') if k in t]; return (p[0] + (p[-1] - p[0])/2).isoformat(timespec='seconds') if p else ''
-def settings(path):                         # path: capture file or folder; looks for the text file next to it
-    c = [path + '.txt', os.path.splitext(path)[0] + '.CameraSettings.txt', *glob.glob(os.path.join(path if os.path.isdir(path) else os.path.dirname(path), '*ettings*.txt'))]; f = next((q for q in c if os.path.exists(q)), None)
-    if f is None: return {}
-    t = dict(l.strip().split('=', 1) for l in open(f, errors='replace') if '=' in l); g = lambda k: float(re.match(r'[-+0-9.]+', t[k]).group()) if k in t and re.match(r'[-+0-9.]+', t[k]) else None; o = {}
+def textfile(path): c = [path + '.txt', os.path.splitext(path)[0] + '.CameraSettings.txt', os.path.splitext(path)[0] + '.txt', *sorted(glob.glob(os.path.join(path if os.path.isdir(path) else os.path.dirname(path) or '.', '*ettings*.txt')))]; f = next((q for q in c if os.path.exists(q)), None); return {} if f is None else dict({k.strip(): v.strip() for k, v in (l.split('=', 1) for l in open(f, errors='replace') if '=' in l)}, **{'[camera]': next((l.strip()[1:-1] for l in open(f, errors='replace') if re.match(r'\[.+\]\s*$', l)), '')})
+def middle(path):                           # UTC time of the middle of a capture: from the capture program's text file or the time stamps of a SER file ('' if there is none)
+    import datetime as dt; t = textfile(path); p = [dt.datetime.fromisoformat(t[k][:19]) for k in ('StartCapture', 'EndCapture') if k in t]
+    if p: return (p[0] + (p[-1] - p[0])/2).isoformat(timespec='seconds')
+    if stamps(path) is None: return ''
+    h = header(path); q = np.fromfile(path, '<i8', offset=178 + h['N']*h['H']*h['W']*h['bytes'], count=h['N']); return (dt.datetime(1, 1, 1) + dt.timedelta(microseconds=int(q[len(q)//2])//10)).isoformat(timespec='seconds')
+def settings(path):                         # path: capture file or folder; looks for the text file next to it (SharpCap, FireCapture) and for time stamps in the file
+    t = textfile(path); num = lambda k: float(re.match(r'[-+0-9.]+', t[k]).group()) if k in t and re.match(r'[-+0-9.]*[0-9]', t[k]) else None; g = lambda *k: next((v for v in map(num, k) if v is not None), None); o = {}
+    if t.get('[camera]') or t.get('Camera'): o['camera'] = t.get('[camera]') or t['Camera']
     if g('Gain') is not None: o['setting'] = g('Gain')
-    if 'Exposure' in t: v = g('Exposure'); o['texp'] = v*(1e-3 if 'us' in t['Exposure'] or 'µs' in t['Exposure'] else 1 if 'ms' in t['Exposure'] else 1e3)
+    e = next((k for k in ('Exposure', 'Shutter') if num(k) is not None), None)
+    if e: v = g(e); o['texp'] = v*(1e-3 if 'us' in t[e] or 'µs' in t[e] else 1 if 'ms' in t[e] else 1e3)
     if g('White Bal (R)') and g('White Bal (B)'): o['wb'] = g('White Bal (G)') or 128; o['wbs'] = {'0': g('White Bal (R)'), '2': g('White Bal (B)')}          # colour factors x 128, applied by the camera
-    if g('ActualFrameRate'): o['dt'] = 1000/g('ActualFrameRate')
-    elif g('Duration') and g('FrameCount'): o['dt'] = 1000*g('Duration')/g('FrameCount')
+    if t.get('Filter'): o['filter'] = t['Filter']
+    if g('Resolution') and '"' in t['Resolution']: o['pix'] = g('Resolution')
+    if g('ActualFrameRate', 'FPS (avg.)'): o['dt'] = 1000/g('ActualFrameRate', 'FPS (avg.)')
+    elif g('Duration') and g('FrameCount', 'Frames captured'): o['dt'] = 1000*g('Duration')/g('FrameCount', 'Frames captured')
     if 'StartCapture' in t: m = re.search(r'T(\d+):(\d+):([\d.]+)', t['StartCapture']); o['start'] = int(m[1])*3600 + int(m[2])*60 + float(m[3]) if m else 0.0
+    s = None if os.path.isdir(path) else stamps(path)
+    if s is not None:                       # time stamps: the usual interval counts, not the mean (dropped frames)
+        d = np.diff(s)*1e3; o['dt'] = float(np.median(d)); o.setdefault('start', float(s[0])); late = float((d > 1.5*o['dt']).mean()); o.update(gaps=round(late, 3)) if late > .02 else None
     return o
 def displacement(a, b):          # (dy, dx, correlation): where the target of picture a lies in picture b (same size).  Only structure of 6-60 px counts: a brightness gradient over the field (terminator of the Moon) must not decide
     import torch
@@ -45,7 +85,7 @@ def displacement(a, b):          # (dy, dx, correlation): where the target of pi
 def track(path, i0, n=1024, q=4, jump=10, threads=8):          # coarse position (y, x: px, relative to frame i0; error about q px) of the target in every frame from the WHOLE frames: cannot lose the target when the mount is pushed.  n frames first, then every frame where neighbours differ
     import torch
     A = open_raw(path); N, FH, FW = A.shape; h, w = len(range(0, FH, q)), len(range(0, FW, q)); fd = os.open(path, os.O_RDONLY); dev = 'cuda'; ky = torch.fft.fftfreq(h, device=dev)[:, None]; kx = torch.fft.rfftfreq(w, device=dev)[None]; k2 = (ky**2 + kx**2)/q**2; bp = torch.exp(-k2/(2*0.03**2))*(1 - torch.exp(-k2/(2*0.012**2))); t = torch.hann_window(h, device=dev)[:, None]**.25*torch.hann_window(w, device=dev)[None]**.25; pos = {}
-    def rd(i): b = np.empty(FH*FW, np.uint8); os.preadv(fd, [memoryview(b)], A.offset + int(i)*FH*FW); return b.reshape(FH, FW)[::q, ::q].copy()
+    def rd(i): b = np.empty(FH*FW, np.uint8); fill(fd, b, A.offset + int(i)*FH*FW); return b.reshape(FH, FW)[::q, ::q].copy()
     def spec(ix):
         with ThreadPoolExecutor(threads) as ex: v = torch.as_tensor(np.stack(list(ex.map(rd, ix)))).to(dev).float()
         return torch.fft.rfft2((v - v.mean((1, 2), keepdim=True))*t)*bp
@@ -59,13 +99,13 @@ def track(path, i0, n=1024, q=4, jump=10, threads=8):          # coarse position
 def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4, log=print):
     """crop (y0, x0, H, W): use only this part of the sensor (extended objects).  -> shift (N, 2 green lattices, (x, y)) in px, relative to the mean position"""
     import torch
-    dev = 'cuda'; t0 = time.time(); A = open_raw(path); N, FH, FW = A.shape; b_ = bayer or pattern(path); G = [(i//2, i % 2) for i, c in enumerate(b_) if c == 'G']; y0, x0, H, W = crop or (0, 0, FH, FW); y0, x0, H, W = [2*(v//2) for v in (y0, x0, H, W)]; h, w = H//2, W//2
+    dev = 'cuda'; t0 = time.time(); A = open_raw(path); N, FH, FW = A.shape; assert A.dtype == np.uint8, f'{path}: 8-bit codes expected (newtarget.py makes them)'; b_ = bayer or pattern(path); G = [(i//2, i % 2) for i, c in enumerate(b_) if c == 'G'] or [(0, 0), (1, 1)]; y0, x0, H, W = crop or (0, 0, FH, FW); y0, x0, H, W = [2*(v//2) for v in (y0, x0, H, W)]; h, w = H//2, W//2
     ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2; kr = torch.sqrt(ky**2 + kx**2); sel = torch.nonzero((kr < kmax) & (kr > 0.7/min(H, W))); iy, ix = sel[:, 0], sel[:, 1]; KY, KX = ky[iy, 0], kx[0, ix]; wt = torch.where(ix > 0, 2.0, 1.0)
     ty = torch.hann_window(h//4*2, periodic=False, device=dev); tx = torch.hann_window(w//4*2, periodic=False, device=dev); wy = torch.ones(h, device=dev); wx = torch.ones(w, device=dev); wy[:h//4], wy[-(h//4):] = ty[:h//4], ty[-(h//4):]; wx[:w//4], wx[-(w//4):] = tx[:w//4], tx[-(w//4):]
     fd = os.open(path, os.O_RDONLY); off = A.offset
     def load(idx, sh=None):                 # spectra (n, 2, K) of both green lattices at the low frequencies; sh: even integer window offsets (n, 2: y, x) already known
-        n = len(idx); buf = np.empty((n, H, FW), np.uint8); oy = np.zeros(n, int) if sh is None else np.clip(sh[:, 0], -y0, FH - H - y0).astype(int); ox = np.zeros(n, int) if sh is None else np.clip(sh[:, 1], -x0, FW - W - x0).astype(int)
-        def rd(j): os.preadv(fd, [memoryview(buf[j])], off + (int(idx[j])*FH + y0 + int(oy[j]))*FW)
+        n = len(idx); buf = np.empty((n, H, FW), np.uint8); oy = np.zeros(n, int) if sh is None else np.clip(sh[:, 0], -(y0//2*2), (FH - H - y0)//2*2).astype(int); ox = np.zeros(n, int) if sh is None else np.clip(sh[:, 1], -(x0//2*2), (FW - W - x0)//2*2).astype(int)
+        def rd(j): fill(fd, buf[j], off + (int(idx[j])*FH + y0 + int(oy[j]))*FW)
         with ThreadPoolExecutor(8) as ex: list(ex.map(rd, range(n), chunksize=16))
         t = torch.as_tensor(buf).pin_memory().to(dev, non_blocking=True); o = []
         for a, b in G: cols = (x0 + b + 2*torch.arange(w, device=dev))[None] + torch.as_tensor(ox, device=dev)[:, None]; q = torch.gather(t[:, a::2], 2, cols[:, None].expand(-1, h, -1)).float(); q = q - (q[:, ::4, ::4].flatten(1).median(1).values if crop is None else q.mean((1, 2)))[:, None, None]; F = torch.fft.rfft2(q if crop is None else q*wy[:, None]*wx[None]); o.append(F[:, iy, ix]*torch.exp(-2j*math.pi*(KY*a + KX*b)))

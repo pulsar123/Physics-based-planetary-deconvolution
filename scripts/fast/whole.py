@@ -4,7 +4,6 @@
 usage: whole.py NAME CAPTURE[,CAPTURE] lam=.16 gain=.25 region=y,x,h,w halves=1 adapt=1 (0: same smoothing everywhere) sweep=1 (test smoothing on the unseen half)"""
 import sys, os, json, math, time, numpy as np, torch, fullframe as ff; from scipy import ndimage as ndi; from concurrent.futures import ThreadPoolExecutor
 dev = 'cuda'; torch.set_grad_enabled(False); t0 = time.time(); say = lambda *a: print(*a, ' [%.0fs]' % (time.time() - t0), flush=True)
-WB = np.array([158/128, 1., 243/128]); PIX, D, EPS = .1052, .2, .465
 def good(n):          # next size with small factors, multiple of 16
     while True:
         m = n
@@ -43,8 +42,9 @@ def main(name, caps, lam=.45, gain=.25, region=None, halves=1, ref=None, out='da
         for sp in f.values():
             if 1/math.exp(sp['lk'][-1]) > 8: st = sp['lk'][1] - sp['lk'][0]; add = np.arange(sp['lk'][-1] + st, math.log(1/7.) + st/2, st); sp['R2'] = np.concatenate([sp['R2']] + [sp['R2'][-1:]]*len(add)); sp['lk'] = np.r_[sp['lk'], add]
     if law: fits = ff.continued(fits, gain, Eref, say=say)
+    tel = {c: json.load(open(f'data/tf_{c}.json')) for c in caps}; ld = tel[caps[0]]['lam'][1]/tel[caps[0]]['D']/math.radians(tel[caps[0]]['pix']/3600)          # telescope and camera, written by fitall.py
     Z = {c: np.load(f'data/stack_moon{c}.npz') for c in caps}; data, area = {}, {}
-    def load(c): z = Z[c]; w = z['w_plain']; m = np.array([max(np.median(w[i][700:1500:16, 400:-400:16]), 1e-6) for i in range(3)]); a = np.min(w/m[:, None, None], 0); a = ndi.uniform_filter(a, 9); a = np.minimum(a/np.median(a[700:1500:16, 400:-400:16]), 1).astype(np.float32); data[c] = np.nan_to_num(z['sharp'] - (1.1*WB)[None, :, None, None]).astype(np.float32); area[c] = ndi.uniform_filter(np.pad(a, 40), 41)[40:-40, 40:-40]
+    def load(c): z = Z[c]; w = z['w_plain']; m = np.array([max(np.median(w[i][w.shape[1]//4:-(w.shape[1]//4):16, w.shape[2]//4:-(w.shape[2]//4):16]), 1e-6) for i in range(3)]); a = np.min(w/m[:, None, None], 0); a = ndi.uniform_filter(a, 9); a = np.minimum(a/np.median(a[a.shape[0]//4:-(a.shape[0]//4):16, a.shape[1]//4:-(a.shape[1]//4):16]), 1).astype(np.float32); data[c] = np.nan_to_num(z['sharp'] + np.array(tel[c]['zero'])[None, :, None, None]).astype(np.float32); area[c] = ndi.uniform_filter(np.pad(a, 40), 41)[40:-40, 40:-40]
     with ThreadPoolExecutor(len(caps)) as ex: list(ex.map(load, caps))
     c0 = caps[0]; H, W = area[c0].shape; ff.dev = 'cpu'; TP = {(c, i): ff.Blur(384, 384, fits[c]['sharp', i]).T.numpy() for c in caps for i in range(3)}; ff.dev = dev; keys = [(c, i) for c in caps for i in range(3) if (c, i) != (c0, 1)]; say('stacks read')
     o, F = offsets(data[c0][:, 1].mean(0), TP[c0, 1], [(data[c][:, i].mean(0), TP[c, i], area[c]) for c, i in keys], area[c0])
@@ -58,11 +58,11 @@ def main(name, caps, lam=.45, gain=.25, region=None, halves=1, ref=None, out='da
             if c == c0: sc_[c, i] = (med[1]/med[i], 0.); continue
             a, b = lp(V[c, i].mean(0))[both[::8, ::8]], lp(V[c0, i].mean(0))[both[::8, ::8]]; g, q = np.polyfit(a, b, 1); sc_[c, i] = (g*med[1]/med[i], q*med[1]/med[i])
     from floor import level
-    core = ndi.binary_erosion(area[c0][::4, ::4] > .8, iterations=6).repeat(4, 0).repeat(4, 1); ok = np.zeros((H, W), bool); ok[:min(H, core.shape[0]), :min(W, core.shape[1])] = core[:H, :W]; L = level(V[c0, 1].mean(0), ok, 20); say('median R G B %.1f %.1f %.1f DN, deepest shadow %.2f of the median' % (*[med[i] for i in range(3)], L/med[1]))
+    core = ndi.binary_erosion(area[c0][::4, ::4] > .8, iterations=6).repeat(4, 0).repeat(4, 1); ok = np.zeros((H, W), bool); ok[:min(H, core.shape[0]), :min(W, core.shape[1])] = core[:H, :W]; L = level(V[c0, 1].mean(0), ok, max(8, int(round(3.8*ld)))); say('median R G B %.1f %.1f %.1f DN, deepest shadow %.2f of the median' % (*[med[i] for i in range(3)], L/med[1]))
     # blurs
     B, q = {}, {}
     for c in caps:
-        a = fits[c]['sharp', 1]['at']; m = qmap(Z[c], H, W); m = m - m[max(a[0] + 40, 0):a[0] + 280, max(a[1] + 56, 0):a[1] + 520].mean(); q[c] = pad(m[cut])
+        a = fits[c]['sharp', 1]['at']; m = qmap(Z[c], H, W); m = m - m[max(a[0] + 40, 0):max(a[0] + 280, 1), max(a[1] + 56, 0):max(a[1] + 520, 1)].mean(); q[c] = pad(m[cut])
         for i in range(3): b = ff.Blur(GH, GW, fits[c]['sharp', i], q=q[c]); B[c, i] = b; b.w = B[c, 0].w
     G_ = 1. if law else torch.exp(gain*ff.Blur(GH, GW, Eref).E)
     for b in B.values(): b.T = b.T*G_

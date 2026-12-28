@@ -11,6 +11,7 @@ One frame costs ~0.1-0.3 ms per round instead of ~7 ms, because the per-frame wa
 The pupil carries a FIXED part: central obstruction and a static aberration s (nm OPD, common to all frames), which is estimated from the frames.
 Units: px = sensor pixels, k = cycles/px, OPD in um."""
 import os, math, time, ctypes, numpy as np, torch
+import memory
 from concurrent.futures import ThreadPoolExecutor
 import rawio
 dev = 'cuda'; f32, c64 = torch.float32, torch.complex64; HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +33,8 @@ def zernike(j, rho, th):
     for s in range((n - a)//2 + 1): R = R + (-1)**s*math.factorial(n - s)/(math.factorial(s)*math.factorial((n + a)//2 - s)*math.factorial((n - a)//2 - s))*rho**(n - 2*s)
     return math.sqrt(n + 1)*R if m == 0 else math.sqrt(2*(n + 1))*R*(torch.cos(a*th) if m > 0 else torch.sin(a*th))
 
+def wavelengths(band, n=291):    # nm range over which a colour band (centre, standard deviation) is summed.  Broad visible bands sit behind an UV/IR blocking filter (400-690 nm); any other filter has its own range
+    c, s = band[:2]; return np.linspace(400, 690, n) if 420 < c < 670 and s > 10 else np.linspace(max(c - 4*s, 300), c + 4*s, n)
 class Optics:
     """telescope + colour band: pupil samples per wavelength (area-weighted edges), Zernikes j = 2..J, PSF on the even pixels of a 128-px box"""
     def __init__(self, D=0.200, eps=0.46, pix=0.1054, band=(535., 45.), lams=5, J=36, scale=1.0, M=128, ptaper=56, nt=1, nev=0, basis=None):
@@ -41,14 +44,14 @@ class Optics:
         self.rel = torch.ones(J - 1, device=dev)
         if basis and basis != 'zernike': import turb; assert nev == 0; b_, r_ = turb.modes(D, eps, J); self.B, self.rel = torch.as_tensor(b_, device=dev, dtype=f32), torch.as_tensor(r_, device=dev, dtype=f32)
         self.D, self.eps, self.pix, self.J, self.M, self.scale = D, eps, pix, J, M, scale; prad = math.radians(pix/3600)/scale     # image magnified by `scale`: each pixel subtends less sky
-        lam = np.linspace(400, 690, 291); c0, s0 = band; wl = np.exp(-0.5*((lam - c0)/s0)**2); wl /= wl.sum()
-        if np.ndim(lams): LS = np.asarray(lams, float); ed = np.r_[399, (LS[1:] + LS[:-1])/2, 691]; AL = np.array([wl[(lam >= a) & (lam < b)].sum() for a, b in zip(ed[:-1], ed[1:])]); AL /= AL.sum()
+        lam = wavelengths(band); c0, s0 = band; self.band = (float(c0), float(s0)); wl = np.exp(-0.5*((lam - c0)/s0)**2); wl /= wl.sum()
+        if np.ndim(lams): LS = np.asarray(lams, float); ed = np.r_[lam[0] - 1, (LS[1:] + LS[:-1])/2, lam[-1] + 1]; AL = np.array([wl[(lam >= a) & (lam < b)].sum() for a, b in zip(ed[:-1], ed[1:])]); AL /= AL.sum()
         else:                        # Gauss nodes for the weight wl (Golub-Welsch on the discrete measure)
             x = (lam - c0)/s0; a, b, p0, p1, h0 = [], [], np.zeros_like(x), np.ones_like(x), 1.0
             for i in range(lams): h1 = (wl*p1*p1).sum(); a.append((wl*x*p1*p1).sum()/h1); b.append(h1/h0); p0, p1, h0 = p1, (x - a[-1])*p1 - (b[-1] if i else 0)*p0, h1
             ev, V = np.linalg.eigh(np.diag(a) + np.diag(np.sqrt(b[1:]), 1) + np.diag(np.sqrt(b[1:]), -1)); LS = c0 + s0*ev; AL = V[0]**2
         tn, tw = np.polynomial.legendre.leggauss(nt); self.nt, self.nev = nt, nev; self.LS0, self.tn = LS, tn; Lw = len(LS); LS = np.tile(LS, nt); AL = (tw[:, None]/2*AL[None]).ravel(); T = np.repeat(tn, Lw); self.lams = LS       # samples: time x wavelength
-        du = LS*1e-9/(M*prad); n0 = int(np.ceil(D/du.min()/2 + 0.5))*2; self.n0 = n0; ss = 8; A, Z = [], []
+        du = LS*1e-9/(M*prad); n0 = int(np.ceil(D/du.min()/2 + 0.5))*2; self.n0 = n0; assert n0 <= M//2, f'pixels too coarse for the working grid: {n0} pupil samples ({D} m, {pix} arcsec per px, {LS.min():.0f} nm); the grid must be finer (ZOOM)'; ss = 8; A, Z = [], []
         for d in du[:Lw]:
             u = (torch.arange(n0, device=dev, dtype=torch.float64) - n0/2)*d; f = (torch.arange(ss, device=dev, dtype=torch.float64) + 0.5)/ss - 0.5; uf = (u[:, None] + f[None]*d).reshape(-1)
             rf = torch.sqrt(uf[:, None]**2 + uf[None]**2)/(D/2); a = ((rf <= 1) & (rf >= eps)).double().view(n0, ss, n0, ss).mean((1, 3))
@@ -75,11 +78,13 @@ class Optics:
         patterns.  The first one is the pupil with a weaker rim, for every wavelength; the others carry little light and are taken at the central wavelength only.  What the patterns miss (wide halo)
         is left to the static transfer (turb.py).  The changing modes are taken without the image shift that they cause (coma moves the image): the motion within the exposure is measured as a
         whole and applied on its own.  Compared with the exact average (r0 5 cm): 20 ms 0.4 %, 200 ms 3 % per frame, 1 % in the mean; a factor in the frequency plane instead: 3 % and 23 %"""
-        import copy; assert self.nm == 1; var = float((sd.double()**2).sum())*(2*math.pi/0.535)**2
+        import copy; assert self.nm == 1; sd = sd if sd.dim() == 3 else torch.diag(sd)[None]; var = float((sd.double()**2).sum((1, 2)).mean())*(2*math.pi/(float((self.al.cpu()*torch.as_tensor(self._LS)[:len(self.al)]).sum()/self.al.sum())/1000))**2          # sd (moments, modes, modes): roots of the covariance of the change; the wavefront is near its mean in the middle of the exposure and far from it at the ends, the coherence is averaged over the moments
         if var < 1e-4: return self
-        nm = nm or (1 if var < 0.02 else 4 if var < 0.3 else 8); q = copy.copy(self); L = len(self.al); s_ = sd.double()[:self.J1]; lc = int(self.al.argmax()); A, nr, pm = [], [], []; cap = 0.0; at = float(self.al.sum())
+        nm = nm or (1 if var < 0.02 else 4 if var < 0.3 else 8); q = copy.copy(self); L = len(self.al); s_ = sd.double()[:, :self.J1, :self.J1]; lc = int(self.al.argmax()); A, nr, pm = [], [], []; cap = 0.0; at = float(self.al.sum())
         for l in range(L):
-            a = self.A[l].reshape(-1).double(); m = a > 0; Q = self.Z[l, :self.J1].reshape(self.J1, -1)[:, m].double(); Q = (Q - self.cg.double() @ Q[:2])*s_[:, None]*float(self.kl[l]); d = (Q**2).sum(0); G = a[m][:, None]*torch.exp(-0.5*(d[:, None] + d[None] - 2*Q.T @ Q))*a[m][None]; w, V = torch.linalg.eigh(G); w, V = w.flip(0)[:nm].clamp(min=0), V.flip(1)[:, :nm]
+            a = self.A[l].reshape(-1).double(); m = a > 0; Q = self.Z[l, :self.J1].reshape(self.J1, -1)[:, m].double(); Q = (Q - self.cg.double() @ Q[:2])*float(self.kl[l]); G = 0
+            for st in s_: q_ = st.T @ Q; d = (q_**2).sum(0); G = G + torch.exp(-0.5*(d[:, None] + d[None] - 2*q_.T @ q_))/len(s_)
+            G = a[m][:, None]*G*a[m][None]; w, V = torch.linalg.eigh(G); w, V = w.flip(0)[:nm].clamp(min=0), V.flip(1)[:, :nm]
             f = torch.zeros(nm, len(a), device=dev, dtype=torch.float64); f[:, m] = (V*w.sqrt()[None]).T; k = nm if l == lc else 1; wt = torch.ones(k, device=dev, dtype=torch.float64); wt[1:] = at/float(self.al[l]); A.append(f[:k].view(k, self.n0, self.n0)); nr.append(self.nrm[l].double()*wt); pm += [l]*k; cap += float(self.al[l])*float((w[:k]*wt).sum()/(a**2).sum())
         q.A = torch.cat(A).float().contiguous(); q.nrm = (torch.cat(nr)*at/cap).float().contiguous(); q.pm = torch.tensor(pm, device=dev); q.kl = self.kl[q.pm].contiguous(); q.al = self.al[q.pm]; q.Z = self.Z[q.pm]; q.nm = nm; q.var = var; q.K2_ = None; q.pmi = q._pmi(); return q
     def _pmi(self):                  # for the kernels: map index of every pattern, + 256 where a map appears for the first time
@@ -155,33 +160,58 @@ def motion_tr(ky, kx, L):
     (y, x px) times a Gaussian of variance L[:, 2:4] (y, x px^2): vibration around that line, different in every frame"""
     q = [L[:, i].view([-1] + [1]*(ky.dim() - 1)) for i in range(L.shape[1])]; t = torch.sinc(ky*q[0] + kx*q[1]); return t if len(q) == 2 else t*torch.exp(-2*math.pi**2*(ky**2*q[2] + kx**2*q[3]))
 BAYER = 'GRBG'      # colour of the sites (0,0) (0,1) (1,0) (1,1) of the sensor; set by solve.py from the capture
-def lattices(ch): return [(i//2, i % 2) for i, c in enumerate(BAYER) if c == 'RGB'[ch]]
+PATTERN = {}          # pattern of single captures by path (different cameras in one solution)
+def lattices(ch, path=None): return [(i//2, i % 2) for i, c in enumerate(PATTERN.get(path, BAYER)) if c == 'RGB'[ch] or c == 'M']          # MMMM: a camera without colour filters, every pixel sees the same light
+UNIT = 1.0          # lambda/D of this solution in units of 5.24 px (the project's own telescope, where all lengths given in px were found).  Lengths in derotate, satellites, edgering, aberr, fade, render count in this unit
+def unit(D, pix, lam=535e-9):          # sets UNIT; pix: arcsec per px of the working grid
+    global UNIT; q = lam/D/math.radians(pix/3600)/5.24; UNIT = 1. if abs(q - 1) < .02 else q; return UNIT
+ZOOM = 1.0          # px of the working grid per sensor px.  Set by solve.py so that the telescope's limit (lambda/D) is always about 5 px of the grid: every length and frequency in this program is then right for any telescope, camera and filter
+class Sites:
+    """where the pixels of one colour lie on the working grid when a sensor px is not a grid px (sites.cu): P: px between neighbours of a lattice, sub: place (y, x) of the first pixel of every lattice"""
+    def __init__(self, P, sub, Hs, Ws): self.P, self.sub, self.Hs, self.Ws = float(P), sub, Hs, Ws; self.o = (ctypes.c_float*8)(*[float(v) for q in sub for v in q])
+    def args(self): return ctypes.c_float(self.P), len(self.sub), self.Hs, self.Ws, self.o
+def scale(D, pix, bands, best=.19, lo=.12, hi=.2252):
+    """grid px per sensor px.  bands: (centre, sd in nm) of the colours that are solved, the first one leads.  Cutoff of the leading band, D/lambda in cycles per sensor px; the engine's grid holds .225 at the bluest wavelength that
+    counts.  Pixels that are not far from the ideal are used as they are (1.0), others get a grid of their own, in steps of 1/8 (windows of a multiple of 16 px stay whole)"""
+    r = math.radians(pix/3600); c, s = bands[0][:2]; kb = D*r/((c - min(1.7*s, 75))*1e-9); kc = D*r/(c*1e-9)
+    if kb <= hi and kc >= lo: return 1.0
+    z = kb/min(hi, best*c/(c - min(1.7*s, 75))); return max(math.ceil(8*z - .02), 1)/8
+def raster(n, P): return torch.fft.fftfreq(n, device=dev)/P
+def rrast(n, P): return torch.fft.rfftfreq(n, device=dev)/P
 class Frames:
-    """raw sites of one capture on the GPU: uint8 (n, nsub, H/2, W/2) of one Bayer channel, registered by even integer shifts; r = residual offsets"""
-    def __init__(self, path, reg, idx, crop, ch=1, ref=None, threads=8, chunk=2000):
-        A = rawio.open_raw(path); N, FH, FW = A.shape; off = A.offset; y0, x0, H, W = crop; chunk = max(32, min(chunk, int(5e8/(H*FW)))); sh = reg; ref = sh.mean(0) if ref is None else ref; s = sh[idx] - ref
+    """raw sites of one capture on the GPU: uint8 (n, nsub, H/2, W/2) of one Bayer channel, registered by even integer shifts; r = residual offsets.
+    crop, reg, ref: sensor px.  r, H, W, sub (places of the lattices), P (distance of neighbours): px of the working grid.  dens: pixels per 2 x 2 px of the grid; Hs, Ws: pixels of one lattice"""
+    def __init__(self, path, reg, idx, crop, ch=1, ref=None, threads=8, chunk=2000):          # chunk: at most memory.BLOCK
+        A = rawio.open_raw(path); N, FH, FW = A.shape; off = A.offset; y0, x0, H, W = crop; chunk = max(32, min(chunk, int(min(5e8, .1*memory.room())/(H*FW)))); sh = reg; ref = sh.mean(0) if ref is None else ref; s = sh[idx] - ref
         ey = 2*np.round(s[:, 1]/2).astype(int); ex = 2*np.round(s[:, 0]/2).astype(int); ok = (y0 + ey >= 0) & (x0 + ex >= 0) & (y0 + ey + H <= FH) & (x0 + ex + W <= FW); idx, ey, ex, s = np.asarray(idx)[ok], ey[ok], ex[ok], s[ok]
-        self.idx, self.n, self.H, self.W, self.ref, self.ch = idx, len(idx), H, W, ref, ch; self.r = torch.as_tensor(np.stack([s[:, 1] - ey, s[:, 0] - ex], 1), device=dev, dtype=f32)
-        lat = lattices(ch); self.sub = [((a - y0) % 2, (b - x0) % 2) for a, b in lat]; self.nsub = len(lat)   # GRBG mosaic
-        self.D = torch.empty(self.n, self.nsub, H//2, W//2, dtype=torch.uint8, device=dev); fd = os.open(path, os.O_RDONLY); buf = [torch.empty(chunk, H, FW, dtype=torch.uint8, pin_memory=True) for _ in range(2)]; nb = [b.numpy() for b in buf]
+        assert len(idx), f'{path}: the window {tuple(crop)} leaves the sensor ({FH} x {FW}) in every frame'; z = ZOOM; self.P, self.Hs, self.Ws = 2*z if z != 1 else 2, H//2, W//2; self.idx, self.n, self.H, self.W, self.ref, self.ch = idx, len(idx), int(round(H*z)), int(round(W*z)), ref, ch; self.r = torch.as_tensor(np.stack([s[:, 1] - ey, s[:, 0] - ex], 1)*z, device=dev, dtype=f32)
+        lat = lattices(ch, path); self.sub = [((a - y0) % 2, (b - x0) % 2) for a, b in lat]; self.nsub = len(lat); self.dens = self.nsub if z == 1 else self.nsub/z**2
+        self.D = memory.frames(self.n, self.nsub, H//2, W//2); fd = os.open(path, os.O_RDONLY); buf = [torch.empty(chunk, H, FW, dtype=torch.uint8, pin_memory=True) for _ in range(2)]; nb = [b.numpy() for b in buf]
         def rd(b, a, j0, j1):
-            for j in range(j0, j1): os.preadv(fd, [memoryview(nb[b][j])], off + ((int(idx[a + j])*FH) + y0 + int(ey[a + j]))*FW)
+            for j in range(j0, j1): rawio.fill(fd, nb[b][j], off + ((int(idx[a + j])*FH) + y0 + int(ey[a + j]))*FW)
         with ThreadPoolExecutor(threads) as ex_:
             def fill(b, a): m = min(chunk, self.n - a); return [ex_.submit(rd, b, a, k*m//threads, (k + 1)*m//threads) for k in range(threads)]
             fut = fill(0, 0); st = torch.cuda.Stream()
             for i, a in enumerate(range(0, self.n, chunk)):
                 for q in fut: q.result()
                 if a + chunk < self.n: fut = fill((i + 1) % 2, a + chunk)
-                m = min(chunk, self.n - a); G = buf[i % 2][:m].to(dev, non_blocking=True); ext = torch.as_tensor(ex[a:a + m], device=dev)
+                m = min(chunk, self.n - a); G = buf[i % 2][:m].to(dev, non_blocking=True); ext = torch.as_tensor(ex[a:a + m], device=dev); store = isinstance(self.D, memory.Store); D = torch.empty(m, self.nsub, H//2, W//2, dtype=torch.uint8, device=dev) if store else self.D[a:a + m]
                 for k, (sy, sx) in enumerate(self.sub):
-                    cols = (x0 + sx + 2*torch.arange(W//2, device=dev))[None] + ext[:, None]; self.D[a:a + m, k] = torch.gather(G[:, sy::2], 2, cols[:, None].expand(-1, H//2, -1))
+                    cols = (x0 + sx + 2*torch.arange(W//2, device=dev))[None] + ext[:, None]; D[:, k] = torch.gather(G[:, sy::2], 2, cols[:, None].expand(-1, H//2, -1))
+                if store: self.D.put(a, D)
                 torch.cuda.synchronize()
         os.close(fd); self.sbits = sum(((sy << 1) | sx) << (2*k) for k, (sy, sx) in enumerate(self.sub))
+        if z != 1: self.sub = [(sy*z, sx*z) for sy, sx in self.sub]; self.sbits = Sites(self.P, self.sub, self.Hs, self.Ws)
+    def at(self, v):                 # a picture (H, W) of the working grid at the pixels: (nsub, Hs, Ws)
+        if self.P == 2: return torch.stack([v[sy::2, sx::2] for sy, sx in self.sub])
+        o = []
+        for sy, sx in self.sub: y, x = [(a + self.P*torch.arange(n, device=dev))/(m - 1)*2 - 1 for a, n, m in ((sy, self.Hs, self.H), (sx, self.Ws, self.W))]; o.append(torch.nn.functional.grid_sample(v[None, None].float(), torch.stack(torch.meshgrid(y, x, indexing='ij')[::-1], -1)[None], align_corners=True, padding_mode='border')[0, 0])
+        return torch.stack(o)
 
 class Grid:
     """working grid: full resolution Hf x Wf (window at py, px) and its 2-px companion Hh x Wh holding everything below 0.25 cycles/px"""
-    def __init__(self, H, W, Hf=None, Wf=None, margin=8):
-        """margin: px on every side of the window.  8 is enough for a target in a dark sky; an object that continues outside the window (Moon) needs room for the light it sends in"""
+    def __init__(self, H, W, Hf=None, Wf=None, margin=8, open=None):
+        """margin: px on every side of the window.  8 is enough for a target in a dark sky; an object that continues outside the window (Moon) needs room for the light it sends in.  open: the target fills the window"""
         def good(n):
             while True:
                 m = n
@@ -189,9 +219,9 @@ class Grid:
                     while m % p == 0: m //= p
                 if m == 1 and n % 16 == 0: return n
                 n += 1
-        self.H, self.W = H, W; self.Hf, self.Wf = Hf or good(H + 2*margin), Wf or good(W + 2*margin); self.open = margin > 8; self.py, self.px = 2*((self.Hf - H)//4), 2*((self.Wf - W)//4); self.Hh, self.Wh = self.Hf//2, self.Wf//2; self.qc = self.Wh//2 + 1
+        self.H, self.W = H, W; self.Hf, self.Wf = Hf or max(good(H + 2*margin), 128), Wf or max(good(W + 2*margin), 128); self.open = margin > 8 if open is None else bool(open); self.py, self.px = 2*((self.Hf - H)//4), 2*((self.Wf - W)//4); self.Hh, self.Wh = self.Hf//2, self.Wf//2; self.qc = self.Wh//2 + 1
         self.ky = torch.fft.fftfreq(self.Hh, device=dev)[:, None]/2; self.kx = torch.fft.rfftfreq(self.Wh, device=dev)[None]/2; self.kr = torch.sqrt(self.ky**2 + self.kx**2); self.band = (self.kr < KMAX).float()
-        self.rows = torch.cat([torch.arange(0, self.Hh//2), torch.arange(self.Hf - self.Hh//2, self.Hf)]).to(dev); self.box = torch.sinc(self.ky)*torch.sinc(self.kx); self.dap = self.band/(kb_ft(self.ky.abs())*kb_ft(self.kx)); self.dap2 = self.band/(kb_ft2(self.ky.abs())*kb_ft2(self.kx))
+        self.rows = torch.cat([torch.arange(0, self.Hh//2), torch.arange(self.Hf - self.Hh//2, self.Hf)]).to(dev); self.box = torch.sinc(self.ky*ZOOM)*torch.sinc(self.kx*ZOOM); self.dap = self.band/(kb_ft(self.ky.abs())*kb_ft(self.kx)); self.dap2 = self.band/(kb_ft2(self.ky.abs())*kb_ft2(self.kx))
         self.inside = torch.zeros(self.Hh, self.Wh, device=dev); self.inside[self.py//2:(self.py + H)//2, self.px//2:(self.px + W)//2] = 1
     def extend(self, a):             # image known in the window only -> continued outside: nearest edge value, fading into a periodic image
         q = torch.nn.functional.pad(a[self.py:self.py + self.H, self.px:self.px + self.W][None, None], (self.px, self.Wf - self.W - self.px, self.py, self.Hf - self.H - self.py), mode='replicate')[0, 0]; y = torch.arange(self.Hf, device=dev).float(); x = torch.arange(self.Wf, device=dev).float()
@@ -205,12 +235,21 @@ class Grid:
 
 def warp(m, U, D, isd, g, nsub, sbits, det, adj=True):
     """raw-site likelihood of the warped model: returns (S (n, W, 6): per-column shift normal equations + nll, e (n, Hf, Wf): innovation in the undistorted frame)"""
+    if isinstance(sbits, Sites): raise NotImplementedError('one displacement per column: only for sensor px = grid px')
     m, U, D, isd = m.contiguous(), U.contiguous(), D.contiguous(), isd.contiguous()      # the kernel reads raw pointers: strides must be the natural ones
     assert m.dtype == U.dtype == isd.dtype == f32 and D.dtype == torch.uint8 and U.shape == (m.shape[0], g.W, 2) and m.shape[1:] == (g.Hf, g.Wf) and D.shape == (m.shape[0], nsub, g.H//2, g.W//2)
     n = m.shape[0]; S = torch.empty(n, g.W, 6, device=dev); q = torch.empty(n, g.Hf, g.W, device=dev) if adj else None; e = torch.empty(n, g.Hf, g.Wf, device=dev) if adj else None
     r = _lib.fk_warp(_p(m), _p(U), _p(D), _p(isd), n, g.Hf, g.Wf, g.H, g.W, g.py, g.px, nsub, sbits, *det.cargs(), ctypes.c_float(BETA), _p(q) if adj else None, _p(S), _p(e) if adj else None, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
     assert r == 0, f'CUDA kernel error {r}'; return S, e
 
+def chol(A):          # Cholesky factor; where 32 bits are not enough (very bright, large targets) in 64 bits, with the smallest addition to the diagonal that makes the matrix positive
+    L, e = torch.linalg.cholesky_ex(A)
+    if not bool((e > 0).any()): return L
+    N = (.5*(A + A.transpose(-1, -2))).double(); assert bool(torch.isfinite(N).all()), 'numbers that are not finite in the wavefront step'; d = N.diagonal(dim1=-2, dim2=-1).clamp(min=1e-30).sqrt(); N = N/d[..., None]/d[..., None, :]; one = torch.eye(N.shape[-1], device=dev, dtype=torch.float64)
+    for j in (0., 1e-6, 1e-5, 1e-4, 1e-3, 1e-2):
+        L, e = torch.linalg.cholesky_ex(N + j*one)
+        if not bool((e > 0).any()): break
+    assert not bool((e > 0).any()), 'the wavefront step has no stable solution'; return (d[..., None]*L).to(A.dtype)
 TILT2 = 1.5e-3      # prior variance (um^2) of the pupil tilts inside one draw: 1.5 px
 NT2 = 4; BETA2 = math.pi*math.sqrt((NT2/_s)**2*(_s - 0.5)**2 - 0.8); CELL = 16
 def kb_ft2(k): a = BETA2**2 - (math.pi*NT2*k)**2; r = torch.sqrt(torch.clamp(a, min=1e-12)); return NT2*torch.sinh(r)/r/_lib.fk_i0(BETA2)
@@ -236,13 +275,16 @@ def affine(U):
     Cy, Cx = U.shape[:2]; y, x = torch.meshgrid(torch.arange(Cy, device=dev, dtype=f32) - (Cy - 1)/2, torch.arange(Cx, device=dev, dtype=f32) - (Cx - 1)/2, indexing='ij'); A = torch.stack([torch.ones_like(y), y, x], -1).reshape(-1, 3); w = torch.exp(-0.5*((y/(0.2*Cy))**2 + (x/(0.33*Cx))**2)).reshape(-1, 1); c = torch.linalg.solve((A*w).T @ A, (A*w).T @ U.reshape(-1, 2)); return (A @ c).view_as(U)
 def warp2(m, Uc, D, isd, g, nsub, sbits, det, adj=True):
     """as warp(), for a 2-D displacement lattice Uc (n, Cy, Cx, 2): S (n, Cy-1, Cx-1, 6) per cell, innovation e on the full grid"""
-    m, Uc, D, isd = m.contiguous(), Uc.contiguous(), D.contiguous(), isd.contiguous(); n, Cy, Cx, _ = Uc.shape; assert m.dtype == Uc.dtype == isd.dtype == f32 and D.dtype == torch.uint8 and m.shape == (n, g.Hf, g.Wf) and D.shape == (n, nsub, g.H//2, g.W//2)
+    m, Uc, D, isd = m.contiguous(), Uc.contiguous(), D.contiguous(), isd.contiguous(); n, Cy, Cx, _ = Uc.shape; assert m.dtype == Uc.dtype == isd.dtype == f32 and D.dtype == torch.uint8 and m.shape == (n, g.Hf, g.Wf) and D.shape == ((n, nsub, sbits.Hs, sbits.Ws) if isinstance(sbits, Sites) else (n, nsub, g.H//2, g.W//2))
     S = torch.zeros(n, Cy - 1, Cx - 1, 6, device=dev); e = torch.zeros(n, g.Hf, g.Wf, device=dev) if adj else None
+    if isinstance(sbits, Sites): r = _lib.fk_sites(_p(m), _p(Uc), _p(D), _p(isd), n, g.Hf, g.Wf, g.H, g.W, g.py, g.px, Cy, Cx, *sbits.args(), *det.cargs(), ctypes.c_float(BETA2), _p(S), _p(e) if adj else None, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)); assert r == 0, f'CUDA kernel error {r}'; return S, e
     r = _lib.fk_warp2(_p(m), _p(Uc), _p(D), _p(isd), n, g.Hf, g.Wf, g.H, g.W, g.py, g.px, Cy, Cx, nsub, sbits, *det.cargs(), ctypes.c_float(BETA2), _p(S), _p(e) if adj else None, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)); assert r == 0, f'CUDA kernel error {r}'; return S, e
 
 def model2(m, Uc, g, nsub, sbits):
     """light expected at the raw sites (n, nsub, H/2, W/2): the model image seen through the displacement field, before noise"""
-    m, Uc = m.contiguous(), Uc.contiguous(); n, Cy, Cx, _ = Uc.shape; out = torch.empty(n, nsub, g.H//2, g.W//2, device=dev)
+    m, Uc = m.contiguous(), Uc.contiguous(); n, Cy, Cx, _ = Uc.shape
+    if isinstance(sbits, Sites): out = torch.empty(n, nsub, sbits.Hs, sbits.Ws, device=dev); r = _lib.fk_light(_p(m), _p(Uc), n, g.Hf, g.Wf, g.H, g.W, g.py, g.px, Cy, Cx, *sbits.args(), ctypes.c_float(BETA2), _p(out), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)); assert r == 0, f'CUDA kernel error {r}'; return out
+    out = torch.empty(n, nsub, g.H//2, g.W//2, device=dev)
     r = _lib.fk_model2(_p(m), _p(Uc), n, g.Hf, g.Wf, g.H, g.W, g.py, g.px, Cy, Cx, nsub, sbits, ctypes.c_float(BETA2), _p(out), ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)); assert r == 0, f'CUDA kernel error {r}'; return out
 
 def pixels(D, mu, det):
@@ -291,19 +333,21 @@ class Smear:
     def __getitem__(self, b): L = self.s.L[b]; return self.s.o.smear(L) if L.dim() == 2 else self.s.o.smear(L.reshape(-1, L.shape[-1])).view(*L.shape[:-1], -1)
 class Session:
     """one capture: frames of one channel + per-frame parameters (wavefront c, log flux lf, node shifts d, smear L)"""
+    sure = 1.0                       # weight of the displacement fit: share of its information that the change of the air within an exposure leaves (solve.changing)
     def __init__(self, tag, idx, crop, noise, optics, grid, reg, path, nodes, wsd=1.5, wbasis='spline', ref=None, smear=True, stats=None):
         from detector import Detector
         self.det = noise if isinstance(noise, Detector) else Detector(noise[0], noise[1]/noise[0], noise[2])      # (gain, read noise in DN, offset): a plain camera without hot-pixel rule
         self.tag, self.o, self.g = tag, optics, grid; self.fr = fr = Frames(path, reg, idx, crop, optics.ch if hasattr(optics, 'ch') else 1, ref); n = fr.n; self.n = n; J1 = optics.np_
         vel = np.zeros_like(reg); vel[1:-1] = (reg[2:] - reg[:-2])/2; self.L = torch.as_tensor(np.stack([vel[fr.idx, 1], vel[fr.idx, 0]], 1)*(1.0 if smear else 0.0), device=dev, dtype=f32)
         self.c = torch.zeros(n, J1, device=dev); self.lf = torch.zeros(n, device=dev); self.set_nodes(nodes, wsd, wbasis); self.w = 1.0; self.half = torch.as_tensor(fr.idx % 2, device=dev)
-        self.L0 = None; self.stack() if stats is None else self.set_maps(stats); self.sm = Smear(self); self.gp = None; self.U0 = 0.0; self.umean = 0.0; self.ownmap = False
+        self.cols = []; self.fit = True; self.ratio = self.phase = 1.0; self.L0 = None; self.stack() if stats is None else self.set_maps(stats); self.sm = Smear(self); self.gp = None; self.U0 = 0.0; self.umean = 0.0; self.ownmap = False
     def set_smear(self, L0, var, vib=None):      # motion of every frame: prediction of the straight line (y, x) and its prior sd; vib: median and spread of ln(variance) of the vibration (y, x)
         t = lambda v: torch.as_tensor(v, device=dev, dtype=f32); self.L0 = t(L0[self.fr.idx]); self.Lsd = t(np.sqrt(var)); self.L = self.L0.clone(); self.vib = None if vib is None else (t(vib[0]), t(vib[1]))
         if vib is not None: self.L = torch.cat([self.L, torch.exp(self.vib[0])[None].expand(self.n, 2)], 1)
     def maps(self): return dict(isd=self.isd, W=self.W, Wa=self.Wa, vw=self.vw, sig2=self.sig2, peak=self.peak, mean_full=self.mean_full, stack_q=self.stack_q)
     def set_maps(self, m): [setattr(self, k, v) for k, v in m.items()]
-    def field(self, a, b): return self.gp.field(a, self.fr.r[b]) + self.U0
+    wander = None                    # (slots, 2) px: slow motion of this colour against green within the capture (see Solver.follow)
+    def field(self, a, b): U = self.gp.field(a, self.fr.r[b]) + self.U0; return U if self.wander is None else U + self.wander[self.slot[b]][:, None, None, :]
     def set_gp(self, gp, av=None): self.gp = gp; self.a = torch.zeros(self.n, gp.K, device=dev); self.wld = torch.zeros(self.n, device=dev); self.av = torch.ones(gp.K, device=dev) if av is None else av.clone()      # a: field coefficients, av: their variances (learned)
     def set_nodes(self, nodes, wsd=1.5, basis='spline'):
         x = np.arange(self.g.W, dtype=float); nodes = np.asarray(nodes, float); self.nodes = nodes; self.wsd = wsd; nn = len(nodes)
@@ -319,14 +363,14 @@ class Session:
         """registered mean image on the full grid (own shifts only) and the noise maps: 1/sd at the raw sites, weights W on the even pixels.  First pass: plain mean with the
         camera's darkening undone level by level; then EM passes with the mean image as the model (censored pixels are filled in)."""
         from detector import Plain
-        g, fr, det = self.g, self.fr, self.det; n = min(self.n, 4096); ix = torch.linspace(0, self.n - 1, n).long().to(dev); one = torch.ones(fr.nsub, g.H//2, g.W//2, device=dev)
+        g, fr, det = self.g, self.fr, self.det; n = min(self.n, 4096); ix = torch.linspace(0, self.n - 1, n).long().to(dev); one = torch.ones(fr.nsub, fr.Hs, fr.Ws, device=dev); same = fr.P == 2; dap = g.dap if same else g.dap2; Cy, Cx = g.H//CELL + 1 + (g.H % CELL > 0), g.W//CELL + 1 + (g.W % CELL > 0)          # grid px that are not sensor px: the kernel for 2-D fields, with the same shift everywhere
         r = torch.arange(-5, 6, device=dev).float(); k1 = torch.exp(-0.5*(r/1.5)**2); k1 /= k1.sum(); sm = lambda a: torch.nn.functional.conv2d(torch.nn.functional.conv2d(a[None, None], k1.view(1, 1, 1, -1), padding=(0, 5)), k1.view(1, 1, -1, 1), padding=(5, 0))[0, 0]
-        def maps(a): v = det.var(a); self.vw = v[g.py:g.py + g.H, g.px:g.px + g.W]; self.isd = 1/torch.sqrt(torch.stack([self.vw[sy::2, sx::2] for sy, sx in fr.sub])); self.W = fr.nsub/v[::2, ::2]; self.Wa = fr.nsub*det.info(a)[::2, ::2]; (setattr(self, 'W', self.W*g.inside), setattr(self, 'Wa', self.Wa*g.inside)) if g.open else None
+        def maps(a): v = det.var(a); self.vw = v[g.py:g.py + g.H, g.px:g.px + g.W]; self.isd = 1/torch.sqrt(fr.at(self.vw)); self.W = fr.dens/v[::2, ::2]; self.Wa = fr.dens*det.info(a)[::2, ::2]; (setattr(self, 'W', self.W*g.inside), setattr(self, 'Wa', self.Wa*g.inside)) if g.open else None
         M = None
         for it in range(its + 1):
-            acc = torch.zeros(g.Hf, g.Wf, device=dev, dtype=torch.float64); m = torch.zeros(g.Hf, g.Wf, device=dev) if M is None else torch.fft.irfft2(g.fromq(4*M*g.dap), s=(g.Hf, g.Wf))
-            for k in range(0, n, bs): b = ix[k:k + bs]; _, e = warp(m[None].expand(len(b), -1, -1), self.disp(b), fr.D[b], one if M is None else self.isd, g, fr.nsub, fr.sbits, Plain() if M is None else det); acc += e.sum(0).double()
-            dM = (g.toq(torch.fft.rfft2(acc/n*(4/fr.nsub)))/4*g.dap).to(c64); M = dM if M is None else M + dM; img = torch.fft.irfft2(g.fromq(4*M).to(torch.complex128), s=(g.Hf, g.Wf)).float()
+            acc = torch.zeros(g.Hf, g.Wf, device=dev, dtype=torch.float64); m = torch.zeros(g.Hf, g.Wf, device=dev) if M is None else torch.fft.irfft2(g.fromq(4*M*dap), s=(g.Hf, g.Wf))
+            for k in range(0, n, bs): b = ix[k:k + bs]; _, e = (warp if same else warp2)(m[None].expand(len(b), -1, -1), self.disp(b) if same else fr.r[b][:, None, None].expand(-1, Cy, Cx, -1), fr.D[b], one if M is None else self.isd, g, fr.nsub, fr.sbits, Plain(det) if M is None else det); acc += e.sum(0).double()
+            dM = (g.toq(torch.fft.rfft2(acc/n*(4/fr.dens)))/4*dap).to(c64); M = dM if M is None else M + dM; img = torch.fft.irfft2(g.fromq(4*M).to(torch.complex128), s=(g.Hf, g.Wf)).float()
             if it == 0: w = torch.zeros_like(img); w[g.py:g.py + g.H, g.px:g.px + g.W] = 1; img = torch.where(w > 0, det.light((img - 0.5).clamp(min=0)), img); M = g.toq(torch.fft.rfft2(img))/4*g.band
             if g.open: img = g.extend(img); M = g.toq(torch.fft.rfft2(img))/4*g.band
             self.mean_full = img.clamp(min=0); a = sm(self.mean_full); maps(a)
@@ -344,31 +388,67 @@ class Solver:
     def tick(self, k, t0):
         if not self.timing: return t0
         torch.cuda.synchronize(); t = time.time(); self.tm[k] = self.tm.get(k, 0) + t - t0; return t
+    # ---- a target that moves (derotate.py): self.move turns the picture into what was seen in every slot of time, s.slot: slot of every frame (counted within the capture), s.slots: the capture's slots.
+    #      The spectrum Xq then has one plane per slot, and so have the statistics, until move.gather brings them to the picture's moment
+    move = None
+    def planes(self, s, x): g = self.g; return g.toq(torch.fft.rfft2(x))/4*s.tr if self.move is None or getattr(s, 'slot', None) is None else (self.move.spectra(x, s.slots)/4*s.tr).to(torch.complex64)
+    def empty(self, Xq): g = self.g; n = Xq.shape[:-2]; return torch.zeros(*n, g.Hh, g.qc, dtype=torch.complex128, device=dev), torch.zeros(*n, g.Hh, g.qc, dtype=torch.float64, device=dev)
+    @staticmethod
+    def put(s, b, A, B, a, q): (A.index_add_(0, s.slot[b], (4*a).to(A.dtype)), B.index_add_(0, s.slot[b], q.double())) if A.dim() == 3 else (A.add_(a.sum(0)*4), B.add_(q.sum(0)))
+    @staticmethod
+    def at(s, Xq, b): return Xq if Xq.dim() == 2 else Xq[s.slot[b]]
     def prepare(self, s, x):         # object in the session's frame -> spectrum incl. pixel box and static halo; compressed normal matrix R and preconditioner
         g, o = self.g, s.o; Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; nv = o.nv; N = o.N; sW = torch.sqrt(s.Wa); I = torch.eye(nv, device=dev); K = torch.empty(nv, g.Hh*g.Wh, device=dev); Xe = Xq if getattr(s, 'ge', None) is None else Xq*s.ge
         for k in range(0, nv, 256): K[k:k + 256] = (torch.fft.irfft2(Xe*g.otf(o.fromvec(I[k:k + 256])), s=(g.Hh, g.Wh))*sW).view(-1, g.Hh*g.Wh)
-        R = K @ K.T; return Xq, 0.5*(R + R.T)
+        R = K @ K.T; return self.planes(s, x) if self.move is not None else Xq, 0.5*(R + R.T)
     def keep(self, s, x, sub):        # prepare() and the mean Hessian, reused while object and static transfer stay the same tensors
-        k = getattr(s, 'kept', None); ge = getattr(s, 'ge', None)
-        if k is None or k[0] is not x or k[1] is not s.tr or getattr(s, 'kept_ge', None) is not ge: Xq, R = self.prepare(s, x); Hd = getattr(s, 'Hd_', None); Hd = self.data_hess(s, R, sub) if Hd is None else Hd; s.kept = k = (x, s.tr, Xq, R, Hd); s.kept_ge = ge          # Hd_: Hessian kept by the caller (it only shapes the steps of the sampler)
+        k = getattr(s, 'kept', None); ge = getattr(s, 'ge', None); self.colkeep(s, x)
+        if k is None or k[0] is not x or k[1] is not s.tr or getattr(s, 'kept_ge', None) is not ge: Xq, R = self.prepare(s, x); Hd = getattr(s, 'Hd_', None); Hd = self.data_hess(s, R, sub) + sum(self.data_hess(q, q.keptc[4], sub) for q in s.cols if q.fit) if Hd is None else Hd; s.kept = k = (x, s.tr, Xq, R, Hd); s.kept_ge = ge          # Hd_: Hessian kept by the caller (it only shapes the steps of the sampler)
         return k[2:]
+    # ---- other colours of the same exposures (s.cols: sessions of the red and blue sites).  The wavefront (OPD), flux, displacement and motion of an exposure are the same for all colours; a colour has its own wavelength,
+    #      camera noise, brightness (in its transfer q.tr) and constant shift (refraction, q.U0).  They take part in the wavefront fit and, for a target whose fine detail has no colour, in the picture
+    def together(self, s): [setattr(q, n, getattr(s, n)) for q in s.cols for n in ('c', 'lf', 'L', 'a', 'av')]          # the same tensors, not copies
+    def colkeep(self, s, x):         # prepare() for every colour, reused like keep()
+        self.together(s)
+        for q in s.cols:
+            k = getattr(q, 'keptc', None); ge = getattr(q, 'ge', None)
+            if k is None or k[0] is not x or k[1] is not q.tr or k[2] is not ge: q.keptc = (x, q.tr, ge, *self.prepare(q, x))
+    def displaced(self, q, Xq, ix, its=3):            # constant shift between the frames of a session and the picture that is still left, with the wavefronts as they are (px; y, x)
+        g = self.g; keep = q.U0; U = torch.zeros(2, device=dev)
+        for _ in range(its):
+            N = 0; q.U0 = keep + U
+            for b in ix.split(64): H = self.model_H(q, b); M = self.at(q, Xq, b)*H; S_ = warp2(torch.fft.irfft2(g.fromq(4*M*g.dap2), s=(g.Hf, g.Wf)), q.field(q.a[b], b), q.fr.D[b], q.isd, g, q.fr.nsub, q.fr.sbits, q.det, adj=False)[0]; N = N + S_.double().sum((0, 1, 2))
+            U = U - torch.linalg.solve(torch.stack([torch.stack([N[0], N[1]]), torch.stack([N[1], N[2]])]), N[3:5]).clamp(-2, 2).float()
+        q.U0 = keep; return U
+    def calibrate(self, s, x, n=192, its=3):          # brightness and shift of the other colours, with the wavefronts as they are
+        g = self.g; self.together(s); Xo = g.toq(torch.fft.rfft2(x))/4; ix = torch.linspace(0, s.n - 1, min(n, s.n)).long().to(dev)
+        cut = (slice(g.py, g.py + g.H), slice(g.px, g.px + g.W)); m = lambda v: float(v.mean_full[cut].double().mean()); s.off = self.displaced(s, Xo*s.tr, ix, its)          # the frames of the first colour may not lie on the picture yet: what counts is the shift against them
+        for q in s.cols:
+            f = m(q)/m(s)/q.ratio; (setattr(q, 'tr', q.tr*f), setattr(q, 'ratio', q.ratio*f)) if abs(f - 1) > 1e-6 else None          # brightness: mean frames of both colours in this window
+            q.U0 = q.U0 + self.displaced(q, Xo*q.tr, ix, its) - s.off
+    def colstats(self, s, b, T):     # statistics of the object step of the other colours, weighted with their noise relative to the first colour's; T: list that they are added to
+        for i, q in enumerate(s.cols): Y = self.estep(q, q.keptc[3], b, 0)[0]; H = self.model_H(q, b)*q.tr; w = s.sig2/s.fr.nsub/(q.sig2/q.fr.nsub); T[i][0].add_((torch.conj(H)*Y).sum(0)*4*w); T[i][1].add_((H.real**2 + H.imag**2).sum(0)*w)
+    LOCAL = bool(int(os.environ.get('LOCAL', 1)))          # 0: as before 2026-12-27
+    def surprise(self, s, b, mu):    # light in the raw values of the frames b that the expected light mu does not explain, judged by the camera's own statistics (zero level, clipping, hot-pixel rule).  Raw value minus light would
+        d = s.det; q = torch.stack([pixels(s.fr.D[b][:, i], mu[:, i], d) for i in range(s.fr.nsub)], 1)[..., 0]; v = d.var(mu); return q*v/(d.info(mu)*v).clamp(min=0.5)          # take the zero level (2.6 electrons below black) for a misfit of the whole disk
     def model_error(self, s, x, n=192, relax=0.5, among=None):
         """what one wavefront per frame cannot describe (the air moves during the exposure, orders above the last mode, differences across the window) is the same kind of disturbance as noise, but strong at
         coarse scales, where the camera noise is negligible.  Left out, the wavefronts are bent to fit it, and the target loses fine contrast.  Its power is measured: residuals of the two green lattices of the
         same frame (independent camera noise) multiplied with each other.  -> s.ge, root of the weight of every spatial frequency (1: camera noise only).  among: frames whose wavefronts are solved already"""
         g = self.g; fr = s.fr
         if fr.nsub < 2 or s.gp is None: return
-        Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; ix = torch.arange(s.n, device=dev) if among is None else among; ix = ix[torch.linspace(0, len(ix) - 1, min(n, len(ix))).long().to(dev)]; h, w = g.H//2, g.W//2; win = torch.hann_window(h, device=dev)[:, None]*torch.hann_window(w, device=dev)[None]; ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2; C = 0; (y0, x0), (y1, x1) = fr.sub[:2]; ph = torch.exp(-2j*math.pi*(ky*(y1 - y0) + kx*(x1 - x0)))
-        for b in ix.split(64): r = fr.D[b].float() - self.predict(s, Xq, b); r = (r - (r*win).sum((-1, -2), keepdim=True)/win.sum())*win; f = torch.fft.rfft2(r); C = C + (f[:, 0]*(f[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64)
+        Xq = self.planes(s, x); ix = torch.arange(s.n, device=dev) if among is None else among; ix = ix[torch.linspace(0, len(ix) - 1, min(n, len(ix))).long().to(dev)]; h, w = fr.Hs, fr.Ws; win = torch.hann_window(h, device=dev)[:, None]*torch.hann_window(w, device=dev)[None]; ky = raster(h, fr.P)[:, None]; kx = rrast(w, fr.P)[None]; C = 0; (y0, x0), (y1, x1) = fr.sub[:2]; ph = torch.exp(-2j*math.pi*(ky*(y1 - y0) + kx*(x1 - x0)))
+        for b in ix.split(64): r = self.surprise(s, b, self.predict(s, Xq, b))*s.isd if self.LOCAL else s.det.lin(fr.D[b]) - self.predict(s, Xq, b); r = (r - (r*win).sum((-1, -2), keepdim=True)/win.sum())*win; f = torch.fft.rfft2(r); C = C + (f[:, 0]*(f[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64)
         C = C/len(ix)/float((win**2).sum()); k = torch.hypot(ky, kx); lo, hi, nb = math.log(1/80), math.log(.2), 24; u = ((torch.log(k.clamp(min=1e-4)) - lo)/(hi - lo)*(nb - 1)).clamp(0, nb - 1); wt = torch.exp(-0.5*((u[None] - torch.arange(nb, device=dev)[:, None, None])/.7)**2)*(k > 1/160)[None]*(k < .22)[None]; P = ((wt*C[None]).sum((1, 2))/wt.sum((1, 2))).clamp(min=0)      # smooth function of the scale
-        s2 = float(self.S[0].sig2 if s.vw is None else s.vw.median())/fr.nsub; q = P/s2; old = getattr(s, 'errp', None); q = q if old is None else torch.exp(torch.log1p(old)*(1 - relax) + torch.log1p(q)*relax) - 1; s.errp = q; v = ((torch.log(g.kr.clamp(min=1e-4)) - lo)/(hi - lo)*(nb - 1)).clamp(0, nb - 1.001); i = v.floor().long(); f = v - i; s.ge = (1/torch.sqrt(1 + q[i]*(1 - f) + q[i + 1]*f)).to(f32)
+        s2 = float(self.S[0].sig2 if s.vw is None else s.vw.median())/fr.nsub; q = P*fr.nsub if self.LOCAL else P/s2; old = getattr(s, 'errp', None); q = q if old is None else torch.exp(torch.log1p(old)*(1 - relax) + torch.log1p(q)*relax) - 1; s.errp = q; v = ((torch.log(g.kr.clamp(min=1e-4)) - lo)/(hi - lo)*(nb - 1)).clamp(0, nb - 1.001); i = v.floor().long(); f = v - i; s.ge = (1/torch.sqrt(1 + q[i]*(1 - f) + q[i + 1]*f)).to(f32)
         s.errk = torch.exp(lo + (hi - lo)*torch.arange(nb, device=dev)/(nb - 1))
+        for c in s.cols: q = s.errp*s2*(c.ratio*c.phase)**2/(float(c.sig2 if c.vw is None else c.vw.median())/c.fr.nsub); c.ge = (1/torch.sqrt(1 + q[i]*(1 - f) + q[i + 1]*f)).to(f32)          # phase: a wavefront error counts more at a shorter wavelength
     def agreement(self, s, x, n=384, periods=(40, 28, 19.2, 15, 12.9, 11, 9.9, 8.8, 7.9, 7.2, 6.6, 6.2)):
         """what the frames show against what the model says they show, by scale, free of noise (products of the two green lattices).  -> dict: share = power of the model / power of the frames;
         slope = <frame conj(model)>/<|model|^2>: above 1 the picture's contrast is too low although the wavefronts are right; rest = power of the residual / power of the frames: light the model cannot describe"""
-        g = self.g; fr = s.fr; Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; ix = torch.linspace(0, s.n - 1, min(n, s.n)).long().to(dev); h, w = g.H//2, g.W//2; win = torch.hann_window(h, device=dev)[:, None]*torch.hann_window(w, device=dev)[None]; ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2
+        g = self.g; fr = s.fr; Xq = self.planes(s, x); ix = torch.linspace(0, s.n - 1, min(n, s.n)).long().to(dev); h, w = fr.Hs, fr.Ws; win = torch.hann_window(h, device=dev)[:, None]*torch.hann_window(w, device=dev)[None]; ky = raster(h, fr.P)[:, None]; kx = rrast(w, fr.P)[None]
         (y0, x0), (y1, x1) = fr.sub[:2]; ph = torch.exp(-2j*math.pi*(ky*(y1 - y0) + kx*(x1 - x0))); S = torch.zeros(3, h, w//2 + 1, device=dev, dtype=torch.float64); F = lambda v: torch.fft.rfft2((v - (v*win).sum((-1, -2), keepdim=True)/win.sum())*win)
-        for b in ix.split(64): m = self.predict(s, Xq, b); d = F(fr.D[b].float()); m = F(m); S[0] += (d[:, 0]*(d[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64); S[1] += (m[:, 0]*(m[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64); S[2] += ((d[:, 0]*(m[:, 1]*ph).conj()).real + (m[:, 0]*(d[:, 1]*ph).conj()).real).sum(0, dtype=torch.float64)/2
+        for b in ix.split(64): m = self.predict(s, Xq, b); d = F(s.det.lin(fr.D[b])); m = F(m); S[0] += (d[:, 0]*(d[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64); S[1] += (m[:, 0]*(m[:, 1]*ph).conj()).real.sum(0, dtype=torch.float64); S[2] += ((d[:, 0]*(m[:, 1]*ph).conj()).real + (m[:, 0]*(d[:, 1]*ph).conj()).real).sum(0, dtype=torch.float64)/2
         k = torch.hypot(ky, kx); q = np.array([[float(v[(k > .94/p) & (k < 1.06/p)].sum()) for p in periods] for v in S]); nrm = len(ix)*float((win**2).sum()); q = np.where(q == 0, np.nan, q); return dict(period=np.array(periods), share=q[1]/q[0], slope=q[2]/q[1], rest=(q[0] + q[1] - 2*q[2])/q[0], frames=q[0]/nrm, model=q[1]/nrm)
     def centre(self, q):             # q: [(session, frames)].  Geometry of the picture: the displacement fields are known only relative to it.  A picture bent by m(r) together with fields that all contain
         """-m explains the frames equally well, and nothing in the rounds undoes it (Saturn: bent by 1 to 3 px, outer ring edge 2 px too far out).  But over captures much longer than the
@@ -379,7 +459,7 @@ class Solver:
         for s, f in q: s.a[f] -= self.bent
     def precond(self, s, R, b):
         o = s.o; c = s.c[b]; f = torch.exp(s.lf[b])[:, None, None]; J_ = torch.cat([o.jac(c, s.sm[b]), o.vec(c, s.sm[b])[:, :, None]], 2)*f; H = torch.einsum('nvj,nvk->jk', J_, torch.einsum('vw,nwk->nvk', R, J_)).double()/len(c)
-        H = H + torch.diag(torch.cat([1/self.sd.double()**2, torch.tensor([1e-6], device=dev, dtype=torch.float64)])); return torch.linalg.cholesky(torch.linalg.inv(H)).float()
+        H = H + torch.diag(torch.cat([1/self.sd.double()**2, torch.tensor([1e-6], device=dev, dtype=torch.float64)])); return chol(torch.linalg.inv(H)).float()
     def model_H(self, s, b, c=None):
         g, o = self.g, s.o; return g.otf(o.psf(s.c[b] if c is None else c))*motion_tr(g.ky[None], g.kx[None], s.L[b])*torch.exp(s.lf[b])[:, None, None]
     def shifts(self, s, b, m, its):  # Gauss-Newton for the node shifts (differential seeing tilt), Gaussian prior wsd
@@ -391,21 +471,21 @@ class Solver:
         return d
     def estep(self, s, Xq, b, wits=1, gen=None):
         """frames b: shift update, censored innovation, compression.  Returns Y (completed spectra), z, nll per frame (at the current parameters)"""
-        g = self.g; fr = s.fr; M = Xq*self.model_H(s, b)
+        g = self.g; fr = s.fr; Xq = self.at(s, Xq, b); M = Xq*self.model_H(s, b)
         if s.gp is None:
             m = torch.fft.irfft2(g.fromq(4*M*g.dap), s=(g.Hf, g.Wf))
             if wits: s.d[b] = self.shifts(s, b, m, wits)
-            Sn, e = warp(m, s.disp(b), fr.D[b], s.isd, g, fr.nsub, fr.sbits, s.det); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap/fr.nsub)*g.band; nl = Sn[..., 5].double().sum(1)
+            Sn, e = warp(m, s.disp(b), fr.D[b], s.isd, g, fr.nsub, fr.sbits, s.det); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap/fr.dens)*g.band; nl = Sn[..., 5].double().sum(1)
         else:                        # 2-D displacement field (Gaussian process)
             m = torch.fft.irfft2(g.fromq(4*M*g.dap2), s=(g.Hf, g.Wf)); a = s.a[b]; D = fr.D[b]
-            for _ in range(wits): S_, _e = warp2(m, s.field(a, b), D, s.isd, g, fr.nsub, fr.sbits, s.det, adj=False); a, L = s.gp.step(S_, a, 1/s.av); s.wld[b] = torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1)
+            for _ in range(wits): S_, _e = warp2(m, s.field(a, b), D, s.isd, g, fr.nsub, fr.sbits, s.det, adj=False); a, L = s.gp.step(S_*s.sure, a, 1/s.av); s.wld[b] = torch.log(torch.diagonal(L, dim1=1, dim2=2)).sum(1)
             if gen is not None and wits: a = a + torch.linalg.solve_triangular(L.transpose(1, 2), torch.randn(a.shape, device=dev, generator=gen)[..., None], upper=True)[..., 0]      # a draw instead of the best value
-            s.a[b] = a; Sn, e = warp2(m, s.field(a, b), D, s.isd, g, fr.nsub, fr.sbits, s.det); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap2/fr.nsub)*g.band; nl = Sn[..., 5].double().sum((1, 2))
+            s.a[b] = a; Sn, e = warp2(m, s.field(a, b), D, s.isd, g, fr.nsub, fr.sbits, s.det); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap2/fr.dens)*g.band; nl = Sn[..., 5].double().sum((1, 2))
         if getattr(s, 'ge', None) is not None:          # noise with a spectrum: model and residual are whitened alike
             m_ = torch.fft.irfft2(M*g.band*s.ge, s=(g.Hh, g.Wh)); r_ = torch.fft.irfft2((Y - M*g.band)*s.ge, s=(g.Hh, g.Wh)); C = torch.fft.irfft2(torch.conj(Xq*s.ge)*torch.fft.rfft2(m_*s.Wa + r_*s.W), s=(g.Hh, g.Wh)); return Y, s.o.tovec(torch.fft.rfft2(g.crop(C, s.o.N))), nl
         m_ = torch.fft.irfft2(M*g.band, s=(g.Hh, g.Wh)); C = torch.fft.irfft2(torch.conj(Xq)*torch.fft.rfft2(m_*s.Wa + (torch.fft.irfft2(Y, s=(g.Hh, g.Wh)) - m_)*s.W), s=(g.Hh, g.Wh)); return Y, s.o.tovec(torch.fft.rfft2(g.crop(C, s.o.N))), nl
     def predict(self, s, Xq, b):     # light expected at the raw sites of the frames b
-        return model2(torch.fft.irfft2(self.g.fromq(4*Xq*self.model_H(s, b)*self.g.dap2), s=(self.g.Hf, self.g.Wf)), s.field(s.a[b], b), self.g, s.fr.nsub, s.fr.sbits)
+        return model2(torch.fft.irfft2(self.g.fromq(4*self.at(s, Xq, b)*self.model_H(s, b)*self.g.dap2), s=(self.g.Hf, self.g.Wf)), s.field(s.a[b], b), self.g, s.fr.nsub, s.fr.sbits)
     def quad(self, s, bb, z, R):     # compressed objective (data part) at the current parameters, per frame
         v = s.o.vec(s.c[bb], s.sm[bb]); f = torch.exp(s.lf[bb]).double(); return 0.5*f*f*(v*(v @ R)).sum(1, dtype=torch.float64) - f*(v*z).sum(1, dtype=torch.float64)
     def data_hess(self, s, R, b):    # mean data Hessian in (c, log f) over the frames b (Gauss-Newton)
@@ -416,7 +496,7 @@ class Solver:
         o = s.o; G_, T = bb.shape; J1 = o.J1; nt = o.nt if o.nev == 'nodal' else 1; fl = bb.reshape(-1); sm = s.sm[fl]; k = torch.arange(T, device=dev, dtype=torch.float64)
         def dct(t): U = torch.cos(math.pi*(t[:, None] + 0.5)*k[None]/T)*math.sqrt(2/T); U[:, 0] *= math.sqrt(0.5); return U.float()
         U = dct(k); dl = torch.as_tensor(o.tn*tex/2 if nt > 1 else np.zeros(1), device=dev); Us = dct((k[:, None] + dl[None]).reshape(-1)) if nt > 1 else U          # (T, T), (T nt, T)
-        D = torch.sqrt(torch.cat([lamt, torch.full((T, 1), sdf**2, device=dev)], 1)); I = torch.eye(J1 + 1, device=dev, dtype=torch.float64); Hk = I[None] + D[:, :, None].double()*Hd[None].double()*D[:, None, :].double(); P = torch.linalg.cholesky(torch.linalg.inv(Hk)).float()      # (T, J1+1, J1+1)
+        D = torch.sqrt(torch.cat([lamt, torch.full((T, 1), sdf**2, device=dev)], 1)); I = torch.eye(J1 + 1, device=dev, dtype=torch.float64); Hk = I[None] + D[:, :, None].double()*Hd[None].double()*D[:, None, :].double(); P = chol(torch.linalg.inv(Hk)).float()      # (T, J1+1, J1+1)
         lf0 = s.lf[fl].clone(); mlf = lf0.view(G_, T).mean(1, keepdim=True).expand(-1, T).reshape(-1); st = s.stat[:J1]
         if th is None: c0 = s.c[fl].view(-1, nt, J1); c0 = c0[:, nt//2] if nt % 2 else c0.mean(1); th = torch.einsum('tk,gtj->gkj', U, (c0 - st).view(G_, T, J1))
         xi0 = torch.cat([th, torch.einsum('tk,gt->gk', U, (lf0 - mlf).view(G_, T))[:, :, None]], 2)/D[None]; u0 = torch.linalg.solve_triangular(P[None], xi0[..., None], upper=False)[..., 0].reshape(G_, -1); mk = None if mask is None else mask.reshape(-1).float()
@@ -432,7 +512,7 @@ class Solver:
         def fun(u):
             th = u @ P.T; q, l = th[:, :-1], th[:, -1]; v, gc, gl = o.fg(mu + q, lfm + l, z, R, sm); return v + 0.5*((q*q) @ iv + l*l/sdf**2).double(), torch.cat([gc + q*iv, (gl + l/sdf**2)[:, None]], 1) @ P
         u, f = lbfgs(fun, u0, its); th = u @ P.T; return mu + th[:, :-1], lfm + th[:, -1], f
-    def cond_P(self, Hd, iv, sdf=0.1): return torch.linalg.cholesky(torch.linalg.inv(Hd.double() + torch.diag(torch.cat([iv.double(), torch.tensor([1/sdf**2], device=dev, dtype=torch.float64)])))).float()
+    def cond_P(self, Hd, iv, sdf=0.1): return chol(torch.linalg.inv(Hd.double() + torch.diag(torch.cat([iv.double(), torch.tensor([1/sdf**2], device=dev, dtype=torch.float64)])))).float()
     def track(self, s, seg, z, R, Hd, sd, rho, B=4, K0=16, its0=30, its=12, reverse=False, lfm=None, gen=None):
         """multiple-hypothesis tracking of the wavefront through consecutive frames: every hypothesis is predicted from the previous frame (AR(1), rho per mode),
         refined on the next frame's data, and accumulates its cost.  Returns candidates c (B, G, T, np), log flux, for `viterbi`."""
@@ -461,7 +541,7 @@ class Solver:
         sd = self.sd if sd is None else sd; k = torch.arange(T, device=dev, dtype=torch.float64); U = torch.cos(math.pi*(k[:, None] + 0.5)*k[None]/T)*math.sqrt(2/T); U[:, 0] *= math.sqrt(0.5); K_ = torch.exp(-(k[:, None] - k[None]).abs()*dt/tau); s.T, s.dt, s.U = T, dt, U
         s.lamt = (torch.diagonal(U.T @ K_ @ U)[:, None]*sd[None].double()**2).float(); s.lamt[:, :2] = sd[:2]**2; self.upd_rho(s)
     def upd_rho(self, s):            # marginal sd and lag-1 correlation of every mode implied by lamt
-        if hasattr(s.gp, 'sg'): s.lamt[:, :2] = TILT2
+        if hasattr(s.gp, 'sg'): s.lamt[:, :2] = TILT2*(s.o.band[0]/535)**2
         U, l = s.U, s.lamt.double(); K0_ = torch.einsum('tk,kj,tk->j', U, l, U)/s.T; K1 = torch.einsum('tk,kj,tk->j', U[1:], l, U[:-1])/max(s.T - 1, 1); s.sdm = K0_.sqrt().float(); s.rho = (K1/K0_).clamp(0.0, 0.98).float(); s.rho[:2] = 0
     def learn_motion(self, s, fr, npr=50.0):   # statistics of the motion within the exposure from the drawn values: median and spread of the vibration, error of the predicted line.  What the
         if s.L0 is None or s.vib is None or getattr(s, 'known', False): return      # fast capture (perhaps of another target, in another wind) said at the start counts like npr frames
@@ -477,7 +557,7 @@ class Solver:
                 for _ in range(20): e_ = N*m*math.exp(-x); x -= (e_ - N - x/0.25)/(-e_ - 1/0.25)
                 v = v*(math.exp(x)/m)
             s.lamt[:, js] = (v[:, None]*rel).float()
-        s.lamt[:, :2] = TILT2 if hasattr(s.gp, 'sg') else 1e-4; self.upd_rho(s)          # tilts: 10 nm = 0.4 px; image motion belongs to the warp field
+        s.lamt[:, :2] = TILT2*(s.o.band[0]/535)**2 if hasattr(s.gp, 'sg') else 1e-4; self.upd_rho(s)          # tilts: 10 nm = 0.4 px; image motion belongs to the warp field
     @property
     def ord(self): return [noll_nm(j)[0] for j in range(2, self.S[0].o.J + 1)]
     def round_seg(self, x, segs, search=0, its=30, gsb=64, wits=1, accum=True, learn=True, B=4, K0=16, gen=None, probe=None, stats=True):
@@ -500,10 +580,11 @@ class Solver:
                 Hk = torch.eye(J1 + 1, device=dev, dtype=torch.float64)[None] + D2.sqrt()[:, :, None]*Hd[None]*D2.sqrt()[:, None, :]; pv = torch.diagonal(torch.linalg.inv(Hk), dim1=1, dim2=2)*D2; m2 = m2 + (self.th.double()**2).sum(0) + len(seg)*pv[:, :J1]; ns += len(seg); t0 = self.tick('fit', t0)
             if s.gp is not None: self.centre([(s, fr_)])
             elif s.d.shape[1] > 1: s.d[fr_] -= s.d[fr_].mean(0, keepdim=True)
-            nl0 = self.nll
-            for j in range(0, len(fr_) if stats else 0, 256):          # statistics of the object step at the updated parameters
-                b = fr_[j:j + 256]; Y, _, q = self.estep(s, Xq, b, 0); self.nll += float(q.sum())
-                if accum: H = self.model_H(s, b)*s.tr; A += (torch.conj(H)*Y).sum(0)*4; B_ += (H.real**2 + H.imag**2).sum(0)
+            nl0 = self.nll; mv = Xq.dim() == 3; A, B_ = self.empty(Xq)
+            bl = self.lot()
+            for j in range(0, len(fr_) if stats else 0, bl):          # statistics of the object step at the updated parameters
+                b = fr_[j:j + bl]; Y, _, q = self.estep(s, Xq, b, 0); self.nll += float(q.sum())
+                if accum: H = self.model_H(s, b)*s.tr; self.put(s, b, A, B_, torch.conj(H)*Y, H.real**2 + H.imag**2)
                 if probe is not None:           # statistics with all wavefronts displaced by +-h along shared directions (for the Newton step of the static aberration)
                     for ip, dv in enumerate(probe):
                         for sg in (0, 1): H = self.model_H(s, b, s.c[b] + (dv if sg == 0 else -dv))*s.tr; self.pA[ip, sg] += s.w*(torch.conj(H)*Y).sum(0)*4; self.pB[ip, sg] += s.w*(H.real**2 + H.imag**2).sum(0)
@@ -511,23 +592,29 @@ class Solver:
             if learn: self.learn_turb(s, m2/ns)
             if s.gp is not None: self.prior += float(0.5*(s.a[fr_]**2).sum(dtype=torch.float64)); self.logd += float(s.wld[fr_].sum(dtype=torch.float64))
             elif s.d.shape[1] > 1: self.prior += float(0.5*(s.d[fr_]**2).sum(dtype=torch.float64))/s.wsd**2
+            if mv: s.ABs = (A, B_); A, B_ = self.move.gather(self.to_session(x, ks), A, B_, s.slots) if accum and stats else (A.sum(0), B_.sum(0))
             Ar, Br = self.to_ref(g.fromq(A), g.fromq(B_), ks); Atot = Atot + s.w*Ar; Btot = Btot + s.w*Br
         self.nll /= max(nfr, 1); self.prior /= max(nfr, 1); self.logd /= max(nfr, 1); return Atot, Btot
     # ---- posterior rounds: stochastic EM.  Instead of one best wavefront per frame (whose object is biased: soft), every round draws the wavefronts, fluxes and warps
     #      from their joint probability given the frames (Hamiltonian Monte Carlo on the compressed data), and the object step uses these draws.  The fixed point
     #      maximises the likelihood of the object with all per-frame unknowns averaged out, which has no such bias.
-    def hmc(self, s, bb, z, R, Hd, lamt, nprop=2, L=6, eps=0.3, sdf=0.1, gen=None):
+    def hmc(self, s, bb, z, R, Hd, lamt, nprop=2, L=6, eps=0.3, sdf=0.1, gen=None, more=()):
         """HMC update of the wavefronts, log fluxes and motion smears of consecutive frames bb (G, T), one chain per segment.  Returns the acceptance rate"""
         o = s.o; G_, T = bb.shape; J1 = o.J1; fl = bb.reshape(-1); sm = s.sm[fl]; U = s.U.float(); mot = s.L0 is not None; vib = mot and s.vib is not None; nx = 4 if vib else 2; D = torch.sqrt(torch.cat([lamt, torch.full((T, 1), sdf**2, device=dev)], 1)); st = s.stat[:J1] if getattr(s, 'mu', None) is None else s.stat[:J1] + s.mu[fl]          # mu: expected wavefront of every frame (known from a larger window around this one)
-        Hk = torch.eye(J1 + 1, device=dev, dtype=torch.float64)[None] + D[:, :, None].double()*Hd[None].double()*D[:, None, :].double(); P = torch.linalg.cholesky(torch.linalg.inv(Hk)).float()
+        Hk = torch.eye(J1 + 1, device=dev, dtype=torch.float64)[None] + D[:, :, None].double()*Hd[None].double()*D[:, None, :].double(); P = chol(torch.linalg.inv(Hk)).float()
         q0 = torch.cat([s.c[fl] - st, (s.lf[fl] - s.lfm)[:, None]], 1).view(G_, T, -1); u = torch.linalg.solve_triangular(P[None], (torch.einsum('tk,gtj->gkj', U, q0)/D[None])[..., None], upper=False)[..., 0]
         if mot: L0 = s.L0[fl]; y = (s.L[fl, :2] - L0)/s.Lsd; y = torch.cat([y, (torch.log(s.L[fl, 2:]) - s.vib[0])/s.vib[1]], 1) if vib else y; u = torch.cat([u, y.view(G_, T, nx)], 2)
         def mo(u): y = u[:, :, J1 + 1:].reshape(-1, nx); M = L0 + y[:, :2]*s.Lsd; return torch.cat([M, torch.exp((s.vib[0] + y[:, 2:]*s.vib[1]).clamp(max=6.0))], 1) if vib else M
         def pars(u): xi = torch.einsum('kij,gkj->gki', P, u[:, :, :J1 + 1]); a = torch.einsum('tk,gkj->gtj', U, xi*D[None]).reshape(G_*T, -1); return xi, st + a[:, :J1], s.lfm + a[:, J1]
         def fun(u):
             xi, c, lf = pars(u)
-            if mot: M = mo(u); v, gc, gl, gL = o.fgL(c, lf, M, z, R); gL = torch.cat([gL[:, :2]*s.Lsd, gL[:, 2:]*M[:, 2:]*s.vib[1]], 1) if vib else gL*s.Lsd
-            else: v, gc, gl = o.fg(c, lf, z, R, sm)
+            if mot:
+                M = mo(u); v, gc, gl, gL = o.fgL(c, lf, M, z, R)
+                for o_, z_, R_ in more: q_ = o_.fgL(c, lf, M, z_, R_); v, gc, gl, gL = v + q_[0], gc + q_[1], gl + q_[2], gL + q_[3]
+                gL = torch.cat([gL[:, :2]*s.Lsd, gL[:, 2:]*M[:, 2:]*s.vib[1]], 1) if vib else gL*s.Lsd
+            else:
+                v, gc, gl = o.fg(c, lf, z, R, sm)
+                for o_, z_, R_ in more: q_ = o_.fg(c, lf, z_, R_, o_.smear(s.L[fl])); v, gc, gl = v + q_[0], gc + q_[1], gl + q_[2]
             gx = torch.einsum('tk,gtj->gkj', U, torch.cat([gc, gl[:, None]], 1).view(G_, T, -1))*D[None] + xi; E = v.view(G_, T).sum(1) + 0.5*(xi**2).sum((1, 2), dtype=torch.float64); gu = torch.einsum('kij,gki->gkj', P, gx)
             if mot: y = u[:, :, J1 + 1:]; E = E + 0.5*(y**2).sum((1, 2), dtype=torch.float64); gu = torch.cat([gu, gL.view(G_, T, nx) + y], 2)
             return E, gu
@@ -548,30 +635,33 @@ class Solver:
             xs = self.to_session(x, ks); t0 = time.time(); fr_ = segall.reshape(-1); sub = fr_[torch.linspace(0, len(fr_) - 1, min(96, len(fr_))).long().to(dev)]; Xq, R, Hd = self.keep(s, xs, sub); t0 = self.tick('R+hess', t0); s.eps = getattr(s, "eps", 0.3); s.lfm = getattr(s, 'lfm', float(s.lf[fr_].mean()))
             A = torch.zeros(g.Hh, g.qc, dtype=torch.complex128, device=dev); B_ = torch.zeros(g.Hh, g.qc, dtype=torch.float64, device=dev); m2 = 0; ns = 0; ac = 0; nl1 = 0.0
             for a in range(0, len(segall), gsb):
-                seg = segall[a:a + gsb]; fl = seg.reshape(-1); _, z, q = zip(*[(None, *self.estep(s, Xq, fl[j:j + 256], wits if warps else 0, gen=gen if warps else None)[1:]) for j in range(0, len(fl), 256)]); z = torch.cat(z); nl1 += float(torch.cat(q).sum()); t0 = self.tick('E-step', t0)
-                q = self.hmc(s, seg, z if beta == 1.0 else beta*z, R if beta == 1.0 else beta*R, beta*Hd, s.lamt, nprop, L, s.eps, gen=gen); ac += q*len(seg); m2 = m2 + (self.th.double()**2).sum(0); ns += len(seg); self.prior += float(0.5*(self.th.double()**2/s.lamt.double()).sum()); t0 = self.tick('sample', t0)
+                seg = segall[a:a + gsb]; fl = seg.reshape(-1); _, z, q = zip(*[(None, *self.estep(s, Xq, fl[j:j + 256], wits if warps else 0, gen=gen if warps else None)[1:]) for j in range(0, len(fl), 256)]); z = torch.cat(z); nl1 += float(torch.cat(q).sum()); more = [(q.o, beta*torch.cat([self.estep(q, q.keptc[3], fl[j:j + 256], 0)[1] for j in range(0, len(fl), 256)]), beta*q.keptc[4]) for q in s.cols if q.fit]; t0 = self.tick('E-step', t0)
+                q = self.hmc(s, seg, z if beta == 1.0 else beta*z, R if beta == 1.0 else beta*R, beta*Hd, s.lamt, nprop, L, s.eps, gen=gen, more=more); ac += q*len(seg); m2 = m2 + (self.th.double()**2).sum(0); ns += len(seg); self.prior += float(0.5*(self.th.double()**2/s.lamt.double()).sum()); t0 = self.tick('sample', t0)
             ac /= ns; self.acc[s.tag] = ac; s.eps = float(np.clip(s.eps*math.exp(0.7*(ac - 0.7)), 0.02, 0.8))
             if learn: self.learn_turb(s, m2/ns); self.learn_motion(s, fr_)
             if s.gp is not None: self.prior += float(0.5*(s.a[fr_]**2/s.av).sum(dtype=torch.float64))
             am = s.a[fr_].mean(0); s.aq = [float(((q**2)/s.av)[..., 2:].mean()) for q in (s.a[fr_] - am, am)] if s.gp is not None else None
             if s.gp is not None and warps and lwarp and hasattr(s.gp, 'strength'):
                 b = fr_[torch.linspace(0, len(fr_) - 1, min(256, len(fr_))).long().to(dev)]; Hn = []; q_ = []
-                for j in range(0, len(b), 128): bb = b[j:j + 128]; Hn.append(warp2(torch.fft.irfft2(g.fromq(4*Xq*self.model_H(s, bb)*g.dap2), s=(g.Hf, g.Wf)), s.field(s.a[bb], bb), s.fr.D[bb], s.isd, g, s.fr.nsub, s.fr.sbits, s.det, adj=False)[0])
-                s.av = s.av if getattr(s, 'holdl', False) else s.gp.strength(torch.cat(Hn), s.a[b], am, s.av, start=getattr(s, 'r0l', None), nf=s.n)
+                for j in range(0, len(b), 128): bb = b[j:j + 128]; Hn.append(warp2(torch.fft.irfft2(g.fromq(4*self.at(s, Xq, bb)*self.model_H(s, bb)*g.dap2), s=(g.Hf, g.Wf)), s.field(s.a[bb], bb), s.fr.D[bb], s.isd, g, s.fr.nsub, s.fr.sbits, s.det, adj=False)[0])
+                s.av = s.av if getattr(s, 'holdl', False) else s.gp.strength(torch.cat(Hn)*s.sure, s.a[b], am, s.av, start=getattr(s, 'r0l', None), nf=s.n)
             elif s.gp is not None and warps and lwarp: s.av = s.gp.learn(s.a[fr_] - am, s.av)          # EM step of the warp statistics; the mean field belongs to the geometry of the object (nothing in the data tells the two apart)
             if acc is not None: acc.information(s, segall, R, s.lamt); t0 = self.tick('information', t0)
             done.append((s, fr_, Xq, R)); s.nl1 = nl1/len(fr_)
         if acc is not None: acc.ready()
         if warps and accum: self.centre([q[:2] for q in done])
         for ks, (s, fr_, Xq, R) in enumerate(done):
-            t0 = time.time(); A = torch.zeros(g.Hh, g.qc, dtype=torch.complex128, device=dev); B_ = torch.zeros(g.Hh, g.qc, dtype=torch.float64, device=dev); nl0 = self.nll
-            for j in range(0, len(fr_) if accum or stats else 0, 256):
-                b = fr_[j:j + 256]; Y, zz, q = self.estep(s, Xq, b, 0); self.nll += float(q.sum())
-                if accum: H = self.model_H(s, b)*s.tr; A += (torch.conj(H)*Y).sum(0)*4; B_ += (H.real**2 + H.imag**2).sum(0)
+            t0 = time.time(); mv = Xq.dim() == 3; A, B_ = self.empty(Xq); nl0 = self.nll
+            s.ABc = [(torch.zeros_like(A), torch.zeros_like(B_)) for _ in s.cols]
+            bl = self.lot()
+            for j in range(0, len(fr_) if accum or stats else 0, bl):
+                b = fr_[j:j + bl]; Y, zz, q = self.estep(s, Xq, b, 0); self.nll += float(q.sum()); self.colstats(s, b, s.ABc) if accum and s.cols else None
+                if accum: H = self.model_H(s, b)*s.tr; self.put(s, b, A, B_, torch.conj(H)*Y, H.real**2 + H.imag**2)
                 if ex is not None: [ex.add(s, b[i:i + 64], zz[i:i + 64], R) for i in range(0, len(b), 64)]
             nfr += len(fr_); s.nl_ = (self.nll - nl0)/len(fr_); t0 = self.tick('stats', t0)
             if warps and accum: self.nll += (s.nl1 - s.nl_)*len(fr_); s.nl_ = s.nl1          # misfit before the mean field was taken out: the one to compare with other models
             if ex is not None: ex.finish(s, s.lamt); t0 = self.tick('exchange', t0)
+            if mv: s.ABs = (A, B_); A, B_ = self.move.gather(self.to_session(x, ks), A, B_, s.slots) if accum else (A.sum(0), B_.sum(0))
             s.AB = (A, B_); Ar, Br = self.to_ref(g.fromq(A), g.fromq(B_), ks); s.ABr = (s.w*Ar, s.w*Br); Atot = Atot + s.w*Ar; Btot = Btot + s.w*Br
         self.nll /= max(nfr, 1); self.prior /= max(nfr, 1); return Atot, Btot
     def mean_H(self, s, b):
@@ -582,18 +672,37 @@ class Solver:
         for d in s.draws:
             c = d['c'][b].clone(); t = (d['a'][b, :2] - s.a[b, :2])*sg; c[:, 0] += t[:, 1]; c[:, 1] += t[:, 0]; H = g.otf(o.psf(c))*motion_tr(g.ky[None], g.kx[None], d['L'][b])*torch.exp(d['lf'][b] + s.dlf)[:, None, None]; Hs = Hs + H; P2 = P2 + (H.real**2 + H.imag**2)
         return Hs/n, ((Hs.real**2 + Hs.imag**2) - P2)/(n*(n - 1))
-    def stats_only(self, s, x, first=False, shift=True, bs=256, idx=None):
+    FIELDS = 14                      # single-precision pictures of the working grid that a frame needs while its statistics are made: a first, careful guess; stats_only measures it
+    def lot(self, most=256): return memory.portion(most, 4*self.FIELDS*self.g.Hf*self.g.Wf, .55, 8)          # frames at once: what fits into the memory that is left (256 of a large planet did not fit any more; the result does not depend on it)
+    def stats_only(self, s, x, first=False, shift=True, bs=None, idx=None):
         """statistics of the object step with everything per frame given (another colour of the same exposures).  shift: register the whole capture to the object (one shift);
         first: also its mean flux; idx: only these frames.  Returns A, B, nll per frame, the applied shift (y, x) and log-flux change"""
         many = len(getattr(s, 'draws', None) or []) > 1
-        g = self.g; fr = s.fr; Xq = g.toq(torch.fft.rfft2(x))/4*s.tr; A = torch.zeros(g.Hh, g.qc, dtype=torch.complex128, device=dev); B = torch.zeros(g.Hh, g.qc, dtype=torch.float64, device=dev); N = 0; nl = 0; fr_ = torch.arange(s.n, device=dev) if idx is None else idx
-        for j in range(0, len(fr_), bs):
-            b = fr_[j:j + bs]; H, P = self.mean_H(s, b) if many else (self.model_H(s, b), None); M = Xq*H; m = torch.fft.irfft2(g.fromq(4*M*g.dap2), s=(g.Hf, g.Wf)); S_, e = warp2(m, s.field(s.a[b], b), fr.D[b], s.isd, g, fr.nsub, fr.sbits, s.det)
-            Y = (M + g.toq(torch.fft.rfft2(e))*g.dap2/fr.nsub)*g.band; A += (torch.conj(H*s.tr)*Y).sum(0)*4; B += (P*(s.tr.real**2 + s.tr.imag**2) if many and s.tr.is_complex() else P*s.tr**2 if many else (H*s.tr).abs()**2).sum(0, dtype=torch.float64); N = N + S_.double().sum((0, 1, 2)); nl += float(S_[..., 5].double().sum())
+        g = self.g; fr = s.fr; Xq = self.planes(s, x); mv = Xq.dim() == 3; NS = torch.zeros(len(s.slots), 6, dtype=torch.float64, device=dev) if mv else None; A, B = self.empty(Xq); N = 0; nl = 0; fr_ = torch.arange(s.n, device=dev) if idx is None else idx; j = 0; test = bs is None and not getattr(self, 'known', 0); bs = bs or (min(self.lot(), 16) if test else self.lot())
+        while j < len(fr_):
+            if test: memory.peak(); torch.cuda.reset_peak_memory_stats(); a_ = torch.cuda.memory_allocated()
+            b = fr_[j:j + bs]; H = P = M = m = S_ = e = Y = None          # nothing of the last batch stays while the next one is made
+            try:
+                H, P = self.mean_H(s, b) if many else (self.model_H(s, b), None); M = self.at(s, Xq, b)*H; m = torch.fft.irfft2(g.fromq(4*M*g.dap2), s=(g.Hf, g.Wf)); S_, e = warp2(m, s.field(s.a[b], b), fr.D[b], s.isd, g, fr.nsub, fr.sbits, s.det)
+                m = None; Y = (M + g.toq(torch.fft.rfft2(e))*g.dap2/fr.dens)*g.band; M = e = None
+            except torch.OutOfMemoryError:          # another program took some of the card, or it is in pieces: half as many frames
+                if len(b) <= 8: raise
+                bs = len(b)//2; H = P = M = m = S_ = e = Y = None; torch.cuda.empty_cache(); continue
+            j += len(b); self.put(s, b, A, B, torch.conj(H*s.tr)*Y, P*(s.tr.real**2 + s.tr.imag**2) if many and s.tr.is_complex() else P*s.tr**2 if many else (H*s.tr).abs()**2); Nf = S_.double().sum((1, 2)); N = N + Nf.sum(0); NS.index_add_(0, s.slot[b], Nf) if mv else None; nl += float(S_[..., 5].double().sum())
+            if test: self.FIELDS = self.known = max(1.15*(torch.cuda.max_memory_allocated() - a_)/(4*g.Hf*g.Wf*len(b)), 1.); test = False; H = P = S_ = Y = None; bs = self.lot()          # the first, small batch tells what a frame needs
         B = B*s.bq if many and getattr(s, 'bq', None) is not None else B; d = torch.zeros(2, dtype=torch.float64, device=dev); df = 0.0          # bq: the draws are not quite independent (solve.memory)
-        if shift: d = -torch.linalg.solve(torch.stack([torch.stack([N[0], N[1]]), torch.stack([N[1], N[2]])]), N[3:5]).clamp(-2, 2); s.U0 = s.U0 + d.float()
+        if mv: s.ABs = (A, B); A, B = self.move.gather(x, A, B, s.slots)
+        if shift: d = -torch.linalg.solve(torch.stack([torch.stack([N[0], N[1]]), torch.stack([N[1], N[2]])]), N[3:5]).clamp(-2, 2); s.U0 = s.U0 + d.float(); self.follow(s, NS, d) if mv else None
         if first: w = torch.full((g.qc,), 2.0, device=dev, dtype=torch.float64); w[0] = 1; Xo = g.toq(torch.fft.rfft2(x)); f = float((torch.conj(Xo)*A*w).sum().real/((Xo.abs()**2)*B*w).sum()); df = math.log(f); s.lf += df; s.dlf = getattr(s, 'dlf', 0.0) + df
         return A, B, nl/len(fr_), d.tolist(), df
+    def follow(self, s, NS, d):
+        """red and blue do not only lie beside green (refraction), they wander against it: .04-.07 px rms within minutes, along the refraction, the same in both halves of the frames (Saturn, 2026-11-21), while green stays put.
+        Too little to blur, but far more than the rotation of a planet needs to be mistaken: one offset per slot of time.  NS: the slots' normal equations at the present place, d: the step that the whole capture has just made.
+        How far a slot is believed follows from the scatter of the slots beyond their errors (no number chosen)"""
+        J = torch.stack([torch.stack([NS[:, 0], NS[:, 1]], -1), torch.stack([NS[:, 1], NS[:, 2]], -1)], -2); ok = (NS[:, 0] > 1e-3*NS[:, 0].max()) & (NS[:, 2] > 1e-3*NS[:, 2].max())
+        if int(ok.sum()) < 4: return
+        C = torch.zeros_like(J); C[ok] = torch.linalg.inv(J[ok]); v = C.diagonal(dim1=1, dim2=2); w = (s.wander.double() if s.wander is not None else 0) - d - (C @ NS[:, 3:5, None])[..., 0].clamp(-2, 2); W = torch.where(ok[:, None], 1/v.clamp(min=1e-12), 0*v); m = (W*w).sum(0)/W.sum(0); w = torch.where(ok[:, None], w - m, 0*w)
+        t = ((w**2 - v)[ok].mean(0)*len(w)/max(len(w) - 1, 1)).clamp(min=0); s.wander = (w*t/(t + v).clamp(min=1e-30)).float(); s.U0 = s.U0 + m.float(); s.wandered = (t.sqrt().tolist(), v[ok].mean(0).sqrt().tolist())
     def round(self, x, frames, bs=256, fit_its=25, wits=1, fit=True, bsf=1024, accum=True):
         """one EM round over frames = [index tensor per session]; x: object (full grid).  Returns statistics (A, B) in mfbd.py's normalisation and the objective"""
         g = self.g; Atot = 0; Btot = 0; self.nll = 0.0; self.prior = 0.0; nfr = 0
@@ -606,7 +715,7 @@ class Solver:
                 for j in range(0, len(bb), bs):          # E-step + compression
                     b = bb[j:j + bs]; M = Xq*self.model_H(s, b); m = torch.fft.irfft2(g.fromq(4*M*g.dap), s=(g.Hf, g.Wf))
                     if wits: s.d[b] = self.shifts(s, b, m, wits)
-                    Sn, e = warp(m, s.disp(b), fr.D[b], s.isd, g, fr.nsub, fr.sbits, s.det); self.nll += float(Sn[..., 5].double().sum()); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap/fr.nsub)*g.band
+                    Sn, e = warp(m, s.disp(b), fr.D[b], s.isd, g, fr.nsub, fr.sbits, s.det); self.nll += float(Sn[..., 5].double().sum()); Y = (M + g.toq(torch.fft.rfft2(e))*g.dap/fr.dens)*g.band
                     Ys.append(Y); C = torch.fft.irfft2(torch.conj(Xq)*torch.fft.rfft2(torch.fft.irfft2(Y, s=(g.Hh, g.Wh))*s.W), s=(g.Hh, g.Wh)); zs.append(s.o.tovec(torch.fft.rfft2(g.crop(C, N))))
                 t = self.tick('E-step', t); z = torch.cat(zs)
                 self.prior += float((0.5*((s.c[bb] - s.stat)/self.sd)**2).sum() + 0.5*(s.d[bb]**2).sum()/s.wsd**2); nfr += len(bb)

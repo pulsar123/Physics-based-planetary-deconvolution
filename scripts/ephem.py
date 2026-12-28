@@ -5,12 +5,14 @@ warnings.filterwarnings('ignore')
 from astropy.time import Time
 from astropy.coordinates import get_body, get_sun, SkyCoord, GCRS
 import astropy.units as u
-POLES = {'saturn': (40.589, 83.537), 'uranus': (257.311, -15.175), 'neptune': (299.36, 43.46)}
-REQ = {'saturn': 60268., 'uranus': 25559., 'neptune': 24764.}   # km
-FLAT = {'saturn': 0.09796, 'uranus': 0.02293, 'neptune': 0.0171}
+# pole (J2000 right ascension, declination), radius, flattening: IAU working group 2015
+POLES = {'mercury': (281.010, 61.416), 'venus': (272.76, 67.16), 'mars': (317.681, 52.887), 'jupiter': (268.057, 64.495), 'saturn': (40.589, 83.537), 'uranus': (257.311, -15.175), 'neptune': (299.36, 43.46)}
+REQ = {'mercury': 2440.53, 'venus': 6051.8, 'mars': 3396.19, 'jupiter': 71492., 'saturn': 60268., 'uranus': 25559., 'neptune': 24764.}   # km
+FLAT = {'mercury': 0.00093, 'venus': 0.0, 'mars': 0.00589, 'jupiter': 0.06487, 'saturn': 0.09796, 'uranus': 0.02293, 'neptune': 0.0171}
 def unit(ra, dec):
     ra, dec = np.radians(ra), np.radians(dec); return np.array([np.cos(dec)*np.cos(ra), np.cos(dec)*np.sin(ra), np.sin(dec)])
 def geometry(name, t):
+    assert name in POLES, f'no data for "{name}": known are {", ".join(POLES)}'
     T = Time(t); b = get_body(name, T); s = get_sun(T)
     pe = b.cartesian.xyz.to(u.km).value                    # Earth -> planet (geocentric, light-time corrected)
     ps = pe - s.cartesian.xyz.to(u.km).value                # Sun -> planet

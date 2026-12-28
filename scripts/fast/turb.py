@@ -33,6 +33,27 @@ def modes(D, eps, J, L0=10.0):
         if not i: continue
         w, V = np.linalg.eigh(C[np.ix_(i, i)]); w, V = w[::-1], V[:, ::-1]; V = V*np.where(np.diag(V) < 0, -1.0, 1.0)[None]; B[np.ix_(i, i)] = V; v[i] = w
     od = np.array([n for n, m in nm]); rel = np.array([v[k]/v[od == od[k]].mean() for k in range(J - 1)]); return B, rel
+_flow = {}; WAYS = (0, .01, .02, .035, .05, .075, .1, .14, .2, .27, .35, .45, .6, .8, 1.05, 1.4, 1.9, 2.6, 3.6, 5, 8, 14, 30)
+def flow(o, L0=10.0, n=40, nd=12):
+    """covariance of the solver's modes at two moments between which the air has moved by a way s over the telescope (frozen flow, direction of the wind averaged): table (ways in m, C (ways, modes, modes)), r0 = 1 m.
+    The modes are independent at one moment, but their CHANGES are not (focus changes against spherical aberration, -0.4): taken as independent, the air's change within an exposure blurs too much
+    (15 % of the transfer at 60 ms, 7 % at 20 ms, details of .8")"""
+    k = (o.D, o.eps, o.J, L0, o.B is None)
+    if k in _flow: return _flow[k]
+    from scipy.special import kv, gamma
+    f64 = torch.float64; x = (np.arange(n) + .5 - n/2)*o.D/n; Y, X = np.meshgrid(x, x, indexing='ij'); r = np.hypot(Y, X)/(o.D/2); m = (r <= 1) & (r >= o.eps); y, x = [torch.as_tensor(v[m], device=dev, dtype=f64) for v in (Y, X)]; rho, th = torch.as_tensor(r[m], device=dev), torch.atan2(y, x); Z = torch.stack([torch.ones_like(rho)] + [fm.zernike(j, rho, th) for j in range(2, o.J + 1)]); P = torch.linalg.solve(Z @ Z.T, Z)[1:]; P = P if o.B is None else torch.linalg.inv(o.B.double()) @ P
+    d = np.linspace(0, (WAYS[-1] + 1.5)*o.D, 60001); q = 2*math.pi*np.maximum(d, 1e-9)/L0; S = L0**(5/3)*(2**(1/6)*gamma(11/6)/math.pi**(8/3))*(24/5*gamma(6/5))**(5/6)*(gamma(5/6)/2**(1/6) - q**(5/6)*kv(5/6, q)); S[0] = 0; S = torch.as_tensor(S*(.5/(2*math.pi))**2, device=dev); dy, dx = y[:, None] - y[None], x[:, None] - x[None]; C = []
+    for w in WAYS:
+        c = 0
+        for a in (np.arange(nd) + .5)*2*math.pi/nd if w else (0,): u = torch.hypot(dy + w*o.D*math.sin(a), dx + w*o.D*math.cos(a))/float(d[1]); i = u.long().clamp(max=len(S) - 2); f = u - i; c = c - .5*(P @ (S[i]*(1 - f) + S[i + 1]*f) @ P.T)/(nd if w else 1)
+        C.append((c + c.T)/2)
+    _flow[k] = np.array(WAYS)*o.D, torch.stack(C); return _flow[k]
+def between(tab, s): w, C = tab; s = np.asarray(s, float); i = np.clip(np.searchsorted(w, s) - 1, 0, len(w) - 2); f = torch.as_tensor(np.clip((s - w[i])/(w[i + 1] - w[i]), 0, 1), device=dev)[:, None, None]; return C[i]*(1 - f) + C[i + 1]*f          # covariance for the ways s
+def way(o, share, orders, L0=10.0, n=16):
+    """way of the air during an exposure for which the mean over the exposure keeps the given share of the variance (mean over the radial orders named; from the measured coherence times)"""
+    w, C = flow(o, L0); od = np.array([fm.noll_nm(j)[0] for j in range(2, o.J + 1)]); js = [np.where(od == q)[0] for q in orders]; dg = torch.diagonal(C, dim1=1, dim2=2).cpu().numpy(); g = np.array([dg[:, j].sum(1)/dg[0, j].sum() for j in js]).mean(0); lag = abs(np.arange(n)[:, None] - np.arange(n)[None])/n; f = lambda s: np.interp(lag*s, w, g).mean(); lo, hi = 0.0, float(w[-1])
+    for _ in range(40): mid = (lo + hi)/2; lo, hi = (mid, hi) if f(mid) > share else (lo, mid)
+    return (lo + hi)/2
 _wave = {}
 def waves(NS, DS, levels=3):         # the 8 plane waves of every level of subharmonics, as real rows (cos; -sin), and their frequencies: the same for every screen
     if (NS, DS) not in _wave:
@@ -46,7 +67,7 @@ def screens(n, r0, L0, NS=256, DS=0.0025, gen=None):
 class Turbulence:
     def __init__(self, o, r0=0.045, L0=10.0, static=None, n=1536, M=512, seed=11, bs=128, r0h=None, fast=None, ratio=None, part=None):
         """o: fm.Optics of the solver (green reference); r0 in m at 500 nm.  r0h: Fried parameter of the distant turbulence whose aberrations differ from point to point of the image
-        (its image displacement is modelled per frame, the rest enters C as a loss).  fast: sd (um OPD) of every mode's evolution within one exposure.
+        (its image displacement is modelled per frame, the rest enters C as a loss).  fast: sd (um OPD) of every mode's evolution within one exposure; (moments, modes, modes): roots of the covariance of the change at several moments of it (Solve.changes).
         part: share of the distant turbulence that differs over the target, by mode (small targets: little); its mean stands for the orders beyond the modes
         ratio: strength of every mode in the mean wavefront of an exposure relative to the instantaneous one (the frames' wavefronts, for which C is made)"""
         g = torch.Generator(device=dev); g.manual_seed(seed); J1 = o.J1; D, eps = o.D, o.eps; prad = math.radians(o.pix/3600)/o.scale; NS, DS = 256, 0.0025; self.r0, self.L0 = r0, L0; assert D < 0.55*NS*DS or True
@@ -64,7 +85,7 @@ class Turbulence:
         for a in range(0, n, bs):
             w, wh, _ = draw(min(bs, n - a)); c0, c = [v[a:a + bs, :J1].float() for v in (X, new)]; cs.append(c); Ht = 0; ex = 0; df = c - c0
             if r0h: w = w + wh; am_ = torch.ones(J1, device=dev) if part is None else (part[0]/ps).sqrt(); am_ = am_.clone(); am_[:2] = 0; df = df + new[a:a + bs, J1:2*J1].float()*am_ - X[a:a + bs, J1:2*J1].float()
-            if fast is not None: q = new[a:a + bs, -J1:].float()*fast; q[:, :2] = q[:, :2] - q @ o.cg; df = df + q          # without the image shift, which is measured and applied on its own
+            if fast is not None: q = new[a:a + bs, -J1:].float(); q = q*fast if fast.dim() == 1 else torch.einsum('nk,njk->nj', q, fast[torch.arange(a, a + len(q), device=dev) % len(fast)]); q[:, :2] = q[:, :2] - q @ o.cg; df = df + q          # without the image shift, which is measured and applied on its own
             if ratio is not None: df = df + c*(ratio - 1); c = c*ratio
             for (gr, A, S_, kl, Zs), a_ in zip(grids, al): ph = torch.nn.functional.grid_sample(w[:, None], gr[None].expand(len(w), -1, -1, -1), mode='bicubic', align_corners=False)[:, 0] + S_ + (torch.einsum('nj,jyx->nyx', df, Zs) if torch.is_tensor(df) else 0.0); E = torch.polar(A.expand_as(ph), kl*ph); I = torch.fft.fft2(E, s=(M, M)).abs()**2; Ht = Ht + a_*torch.fft.rfft2(I)/(A**2).sum()/M**2
             p = o.psf(torch.cat([c + st]*max(1, o.np_//J1), 1)); big = torch.zeros(len(p), M//2, M//2, device=dev); h = o.N//2; big[:, :h, :h], big[:, :h, -h:], big[:, -h:, :h], big[:, -h:, -h:] = p[:, :h, :h], p[:, :h, h:], p[:, h:, :h], p[:, h:, h:]

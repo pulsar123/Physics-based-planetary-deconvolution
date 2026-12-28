@@ -1,0 +1,53 @@
+{
+ "telescope": {
+  "D": 0.2,
+  "eps": 0.465,
+  "pix": 0.1054
+ },
+ "crop": [
+  180,
+  166,
+  240,
+  464
+ ],
+ "J": 55,
+ "r0": 0.045,
+ "captures": [
+  {
+   "tag": "sat7",
+   "dt": 7.605,
+   "setting": 560,
+   "texp": 7.5,
+   "start": 72188
+  },
+  {
+   "tag": "sat20b",
+   "dt": 20.22,
+   "setting": 484,
+   "texp": 20.0,
+   "start": 72608
+  },
+  {
+   "tag": "sat20a",
+   "dt": 20.41,
+   "setting": 480,
+   "texp": 20.225,
+   "start": 71902
+  },
+  {
+   "tag": "sat30",
+   "dt": 30.3,
+   "setting": 456,
+   "texp": 30.0,
+   "start": 73175
+  }
+ ],
+ "white": [
+  1.295,
+  0.762
+ ],
+ "derotate": {
+  "planet": "saturn",
+  "utc": "2026-11-21T01:06:18"
+ }
+}
