@@ -61,6 +61,9 @@ time (each uses the whole GPU).
 TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 # 6. optional: report on telescope, air, mount, refraction and camera
 .venv/bin/python scripts/fast/physics.py RUN scripts/fast/TARGET.json
+# 7. optional: post-processing, with sliders in the browser (http://127.0.0.1:8765) or as a chain of steps
+.venv/bin/python scripts/fast/post.py PICTURE gui
+.venv/bin/python scripts/fast/post.py PICTURE contrast ringing color saturation:amount=1.5 name=NEW
 ```
 
 `--D` is the aperture in m, `--eps` the central obstruction as a fraction of it. The image scale is measured on the planet's disk, or given with
@@ -74,6 +77,20 @@ not used better than a planet that stands still. If nothing shows, a message ask
 **Measured contrast** (`contrast.py`, last output of step 4). For every size of detail in arcsec: the share of the true contrast that the picture
 shows, the same for a plain stack and for a perfect telescope, and the real detail against the noise. The true contrast comes from the product of
 two independent halves of the frames, in which the noise drops out. An error of the blur common to both halves cannot be seen this way.
+
+**Post-processing** (`post.py`, step 7). Independent steps, each with an amount. Results: `out/post_NEW_*` with a recipe and a contrast plot before and after.
+
+| Step | What it does |
+|---|---|
+| `contrast` | puts back contrast that the smoothing of the solver took away, only where real detail is clearly stronger than the noise |
+| `ringing` | takes out leftover waves beside the outline. Cleans the sky; on the disk it does little |
+| `limb` | rebuilds the brightness towards the limb from the scattering law and the geometry of the date; takes out wide bands along Saturn's limb. Only when asked for: on a simulated Saturn full of storms it did harm. Refuses where the law does not fit (Jupiter) |
+| `color` | published colour of the planet (Mallama et al. 2017), or the camera's white from moonlight |
+| `saturation` | stronger colours, brightness unchanged, colour noise kept at its level |
+| `gamma`, `dither` | other brightness curve; fine grain. For the picture to look at only |
+
+Without a list of steps, `contrast ringing` is used. The FITS file never contains colour, gamma or grain. The window opens on this computer only and
+works for planets in three colours. Whole-frame Moon: `post.py moon NAME SETTINGS.json`.
 
 Several captures of the same target can be given, each with its own tag. `cleanroom.sh` runs steps 2 and 4 without
 network and with nothing but the raw frames in sight. The settings of the Saturn run are in `scripts/fast/saturn.json` (without derotation) and `saturn_turn.json` (with).
@@ -172,6 +189,8 @@ To keep in mind:
 
 ## Remaining challenges
 
+- **Dark band inside Saturn's right limb** (6-9 px from the edge, all colours and captures). About a fifth of it is a one-sided error of the blur, the rest is
+  not explained. The step `limb` of `post.py` takes it out of the picture, not out of the solution.
 - **Contrast of Saturn's finest detail.** Two checks disagree at 0.7": the power of the frames asks for about 1.4 times more contrast (`framepower.py`),
   the sky beside the limb for none. The picture above is without that factor. Its Cassini division is less deep than in the first version (.56 against .67).
 - **Painted look.** Much weaker than before, now that edges are no sharper than the telescope allows. The grain hides the rest; it does not add detail.

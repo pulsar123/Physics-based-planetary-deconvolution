@@ -1,0 +1,41 @@
+"""falloff: brightness of a globe towards its limb, rebuilt from known physics (step "limb" of post.py).
+Light scattered by a globe: mu0^k mu^(k-1) (Minnaert), mu0 / mu = cosine of the height of the Sun / the observer above the ground, both exactly known for the date (ephemeris: directions, flattening, phase).  k by zones of latitude, and the belts (brightness by latitude), are measured in the picture itself.
+No synthetic picture takes part.  What follows the limb over a long arc and is neither fall-off nor belt cannot belong to the planet: it is taken out.  Detail shorter than the arc (storms, belts crossing the limb) stays.
+Left alone: rings, their shadow, the night side, the edge itself (how sharp the limb is stays what the frames say)."""
+import numpy as np, limbsmooth as ls, edgering as er; from scipy import ndimage as ndi
+ARC = 25.            # half length of the arc that must show the same thing, degrees; the median over it counts, so that single storms do not
+SURE = .7            # and only as far as it is this many times larger than its own uncertainty (scatter between pieces of 6 degrees)
+IN = 3.              # closer to the limb than this (camera pixels x 5.24 per telescope limit) the correction keeps its value, out over the edge: the edge changes its height, not its shape or sharpness
+DEEP = (24., 32.)    # and ends between these (same unit): ringing fades with the distance from its edge, storms and errors of the law do not
+ROUNDS, FREE, COVER = 1, 12., .3          # rounds (more did not help on the known truth); closer to the limb than FREE (camera px) the picture counts less for fall-off and belts; part of the arc that must be free of rings and shadow
+BELTS, STIFF = 90, 2e-5          # points of the curve brightness against latitude, and how strongly it is kept smooth: stiffer (2e-3) smeared the belts, and the error landed at the limb
+MOST = .08           # largest correction, part of the local brightness
+def globe(planet, utc, P, pix, unit, mirror, tilt):          # geometry on the picture P: Globe, u, v (radii), distance inside the limb (px), centre
+    gl, g = er.globe_of(planet, utc, mirror=mirror); R = float(g['ang_radius_arcsec']/pix); a = ndi.gaussian_filter(P, 1.7*unit); clear = lambda u, v: gl.bare(u, v, .06) | (~gl.ringzone(u, v, .08) & (np.hypot(u, v/gl.pol) >= 1))
+    b = ndi.gaussian_filter(P, 3*unit) > .5*np.percentile(a, 99.5); p, sc = ls.outline(a, (*ls.middle(b, R, tilt, gl), R), tilt, gl.pol, clear, R, gl=gl, blur=4.*unit, strip=min(.2, 12.*unit/R)); u, v = ls.sky2body(P.shape, p, tilt, gl.pol); return gl, u, v, (1 - np.hypot(u, v/gl.pol))*p[2], p, sc
+def knots(la, lo, hi, n): j = np.clip((la - lo)/(hi - lo)*(n - 1), 0, n - 1.001); i = j.astype(int); F = np.zeros((len(la), n)); r = np.arange(len(la)); F[r, i] = 1 - j + i; F[r, i + 1] = j - i; return F
+def blurred(Z, fw): return ndi.gaussian_filter(Z, fw/2.3548)
+def rebuild(P, geo, unit):          # -> factor (picture x factor), dictionary.  Several rounds: the band itself bends the first fit of fall-off and belts
+    f, first = np.ones_like(P), None
+    for _ in range(ROUNDS): f, q = once(P, P*f, geo, unit); first = first or q['top']          # fall-off and belts from the corrected picture, the correction always from the original: nothing adds up
+    bad = 'the calculated limb does not fit this picture (place)' if abs(q['shift']) > .95*unit else 'the correction would reach its limit: the law does not hold here' if q['top'] > .97*MOST else None          # Jupiter: storms and haze, no gain and on the simulation harm
+    return (np.ones_like(P), dict(q, why=bad)) if bad else (f, dict(q, first=first))
+def once(P0, P, geo, unit):          # -> factor (picture x factor), dictionary.  P: one colour (H, W); unit: px of P per camera px of the reference telescope
+    gl, u, v, d, p, sc = geo; r = np.hypot(u, v/gl.pol); body = r < 1; mu = np.sqrt(np.clip(1 - r*r, 1e-4, 1)); m0 = np.clip(gl.sun(u, v), 0, 1); lit = body & (m0 > .02); x, y, z, _ = gl.body(u, v); la = np.arctan2(z, np.hypot(x, y)); lo, hi = la[lit].min(), la[lit].max(); lev = np.median(P[lit & (r < .6)])
+    use = gl.bare(u, v, 2.5*unit/p[2], zone=False) & (d > 3*unit) & (P > .05*lev); nb = BELTS; nk = 7; lm = .5*(np.log(np.maximum(m0, .02)) + np.log(mu)); b0 = -np.log(mu)          # log I = belts + k (log mu0 + log mu) - log mu
+    B = lambda q: np.concatenate([knots(la[q], lo, hi, nb), 2*lm[q][:, None]*knots(la[q], lo, hi, nk)], 1); D = np.zeros((nb - 2, nb + nk)); [D.__setitem__((i, slice(i, i + 3)), [1, -2, 1]) for i in range(nb - 2)]; D2 = np.zeros((nk - 1, nb + nk)); [D2.__setitem__((i, slice(nb + i, nb + i + 2)), [1, -1]) for i in range(nk - 1)]
+    F = B(use); n = len(F); w = np.sqrt(np.clip(d[use]/(FREE*unit), .3, 1)); N = lambda t: (F*w[:, None]).T @ (t*w); C = (F*w[:, None]).T @ (F*w[:, None]) + (D.T @ D)*STIFF*n + (D2.T @ D2)*3e-2*n + np.eye(nb + nk)*1e-6*n; head = np.ones_like(P); q = None
+    for it in range(4):          # law -> its picture with the sharp edge, blurred like ours -> what the blur does near the limb is taken into account
+        c = np.linalg.solve(C, N(np.log(P[use]/head[use]) - b0[use])); law = np.zeros_like(P); law[lit] = np.exp(B(lit) @ c + b0[lit]); law = np.minimum(law, 1.5*lev)
+        if q is None:          # softness of our limb and its place against the calculated one (haze, half a pixel): both from the picture
+            near = (gl.bare(u, v, 3*unit/p[2], zone=False) | (~gl.ringzone(u, v, .08) & ~body)) & (abs(d) < 4*unit); full = np.where(d > -4*unit, np.where(lit, law, 0), 0); ix = ndi.distance_transform_edt(~(lit & (d > .5*unit)), return_distances=False, return_indices=True); wide = law[tuple(ix)]; dark = body & ~lit
+            q, sh = min(((f, t) for f in np.arange(1.5, 5.1, .5)*unit for t in np.arange(-1., 1.01, .25)*unit), key=lambda a: float(np.mean((P[near] - blurred(np.where((d > a[1]) & ~dark, np.where(d > .5*unit, law, wide), 0), a[0])[near])**2)))
+        drawn = np.where((d > sh) & ~(body & ~lit), np.where(d > .5*unit, law, law[tuple(ix)]), 0); head = np.where(lit, np.clip(blurred(drawn, q)/np.maximum(law, 1e-9), .3, 1.5), 1.)
+    e = np.where(use, P0/np.maximum(law*head, 1e-9) - 1, 0.)
+    nt = 360; dd = np.arange(0, DEEP[1]*unit + 1, .5*unit); az = np.arctan2(v/gl.pol, u) % (2*np.pi); m = use & (d > 0) & (d < dd[-1]); it, jd = (az[m]/(2*np.pi)*nt).astype(int) % nt, np.clip((d[m]/(.5*unit) + .5).astype(int), 0, len(dd) - 1); S = np.zeros((nt, len(dd))); W = S.copy(); np.add.at(S, (it, jd), e[m]); np.add.at(W, (it, jd), 1.)
+    f = lambda a, s: ndi.gaussian_filter1d(ndi.gaussian_filter1d(a, s, axis=0, mode='wrap'), .8, axis=1, mode='nearest'); s_, w_ = f(S, 2.), f(W, 2.); full = max(float(np.median(w_[w_ > 0])), 1e-6) if (w_ > 0).any() else 1.; piece = np.where(w_ > .3*full, s_/np.maximum(w_, 1e-9), np.nan)[::3]; n3 = len(piece); h = int(round(ARC/3)); M = np.zeros((n3, len(dd)))          # pieces every 3 degrees
+    for a in range(n3):
+        q_ = piece[np.arange(a - h, a + h + 1) % n3]; ok = np.isfinite(q_); cnt = ok.sum(0); good = cnt > COVER*(2*h + 1)
+        if good.any(): mid = np.nanmedian(q_[:, good], 0); se = 1.4826*np.nanmedian(np.abs(q_[:, good] - mid), 0)*1.25/np.sqrt(cnt[good]/2); M[a, good] = mid*np.clip(1 - (SURE*se/np.maximum(np.abs(mid), 1e-9))**2, 0, 1)
+    M = ndi.gaussian_filter1d(ndi.gaussian_filter1d(M, 2.5, axis=0, mode='wrap'), 1., axis=1, mode='nearest'); sm = lambda t: (lambda t: t*t*(3 - 2*t))(np.clip(t, 0, 1)); i_ = int(round(IN/.5)); M[:, :i_] = M[:, i_:i_ + 1]; M = np.clip(M, -MOST, MOST)*sm((DEEP[1] - dd/unit)/(DEEP[1] - DEEP[0])); on = (lit | (~body & (d > -8*unit))) & (d < dd[-1]); g = np.zeros_like(P); g[on] = ndi.map_coordinates(np.concatenate([M, M[:1]]), [az[on]/(2*np.pi)*n3, np.maximum(d[on], 0)/(.5*unit)], order=1, mode='nearest')
+    own = gl.bare(u, v, .3*unit/p[2], zone=False) | (~body & ~gl.ringzone(u, v, .02)) | (body & ~lit); fade = np.clip(ndi.distance_transform_edt(own)/(2*unit), 0, 1); return 1/(1 + g*fade), dict(M=M, dd=dd, fw=q, shift=sh, k=c[nb:], law=law*head, top=float(np.abs(g*fade).max()), scatter=sc, d=d, az=np.degrees(az), on=own)

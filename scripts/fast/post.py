@@ -1,0 +1,167 @@
+"""post: last improvements of a finished picture (any result of render.py or of the whole-frame Moon).  A chain of independent steps with plain parameters, so that a window with sliders can be put on top later.
+   post.py NAME[:BUDGET] [step:key=value,...] ...               planet: out/s15/NAME_nBUDGET_*.fits
+   post.py moon NAME SETTINGS.json [step:key=value,...] ...     Moon:   data/scratch_s16/moon_NAME.npz and out/final_moon_full_NAME_linear.fits
+   post.py NAME gui: window with sliders in the browser (gui.py)
+   default: contrast ringing;   name=NEW: name of the result (default NAME_post)
+Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.half and returns a line of text):
+  contrast   most = largest noise allowed (%): the point moves to coarser sizes until it is kept (default: MOST x the budget of the picture for the three automatic points, no limit for a size in arcsec)
+             to = noise (default: where real detail and noise are equally strong), half, eighty (where the picture shows 50, 80 % of the true contrast), or a size in arcsec;  amount = 0..1
+             The smoothing of the solver took contrast away.  A/B (contrast.py) is the same picture without any smoothing: what is missing in the finished picture is put back from there, for all sizes down to the point,
+             nothing beyond it.  So the detail comes from the frames; it is not guessed by a sharpening filter.  Never asked for: sizes that the frames cannot decide (end of the curve in contrast.py)
+             No new ringing: a sudden stop at the point would make waves beside every hard edge (limb, rings, crater shadows).  There the correction fades out slowly towards the point (soft): less than the full
+             contrast, no waves; edge=0: not.  Nothing is drawn: drawing the edges beyond the point was tried and looked painted (FINDINGS 51)
+             local=1: where real detail is not clearly stronger than the noise around it (dim areas, plains) nothing is boosted: there it would only bring blotches
+             A colour stays unchanged where the detail gained is less than WORTH x the noise gained
+  ringing    amount = 0..1: leftover waves beside the outline, found by themselves and taken out (waves.py)
+  limb       amount = 0..1: brightness towards the limb rebuilt from the scattering law (falloff.py); takes out wide bands along the limb; only when asked for
+  color, saturation, gamma, dither: only for the picture to look at (tone.py)
+Result: out/post_NAME_* : asinh.png or gamma2.2.png (non-linear brightness, for the eye), linear.tif (with the colours if step color was asked for), linear.fits (32 bit, as measured), recipe.json (all steps, to repeat them), contrast.png (contrast against the size of the detail, before and after)
+Chosen by hand: GENTLE, STEEP, BESIDE, SOFT, LOCAL, AROUND, WORTH, MOST, ROLL (below)"""
+import sys, os, json, math, time, shutil, numpy as np, torch
+sys.path[:0] = [q for q in ('scripts/fast', 'scripts') if q not in sys.path]
+import contrast, show, tone; from astropy.io import fits; from scipy import ndimage as ndi
+dev = contrast.dev; f64, f32 = torch.float64, torch.float32
+GENTLE = 1.8           # brightness range over twice the width / over the width of an edge: 1 for a step, 2 for an even slope
+STEEP = 15.            # smallest step that counts as a hard edge, % of full brightness: its waves (9 % of it) would be stronger than the noise
+BESIDE = 1.0           # how far "beside" goes (periods)
+SOFT = 1.20            # beside a hard edge the correction is made this much softer (round beam, fwhm in periods of the point)
+LOCAL = (3., 5.)      # real detail / noise around a pixel (rms): no boost below the first, full boost above the second
+AROUND = 1.5           # size of "around" (sd, periods)
+WORTH = 2.5            # detail gained / noise gained (power, sizes just above the point) below which a colour stays unchanged
+MOST = 2.0             # noise allowed for the automatic points, times the noise budget of the picture
+ROLL = 1.25          # finer than the point the correction fades out within this factor
+smooth = lambda u: (lambda q: q*q*(3 - 2*q))(u.clamp(0, 1))
+def pool(v, r, sign=1):          # largest (smallest: sign -1) value within the radius r, round; v: (..., H, W)
+    s = v.shape; v = sign*v.reshape(-1, 1, *s[-2:]); n = max(int(round(r)), 1); a = torch.arange(-n, n + 1, device=v.device); o = None
+    for y in range(-n, n + 1):          # rows of a disk
+        w = int(math.sqrt(max((r + .3)**2 - y*y, 0))); q = torch.nn.functional.max_pool2d(v, (1, 2*w + 1), 1, (0, w)); q = torch.roll(torch.nn.functional.pad(q, (0, 0, n, n), mode='replicate'), y, 2)[:, :, n:-n]; o = q if o is None else torch.maximum(o, q)
+    return sign*o.reshape(s)
+def hard(x, lod, step):          # where hard edges are: brightness steps higher than `step` within the width that the telescope leaves of an edge.  lod: telescope's limit, px of x
+    r = .75*lod; h = pool(x, r) - pool(x, r, -1); h2 = pool(x, 2*r) - pool(x, 2*r, -1); return smooth(h/step - 1)*smooth((GENTLE - h2/h.clamp(min=1e-9))/.3) > 0          # a slope that goes on is no edge
+def spread(v, sg):          # Gaussian mean, sg in px
+    n = 2*int(3*sg) + 1; t = torch.arange(n, device=dev, dtype=v.dtype) - n//2; g = torch.exp(-.5*(t/sg)**2); g = g/g.sum(); q = torch.nn.functional.pad(v[None, None], (n//2,)*4, mode='reflect'); return torch.nn.functional.conv2d(torch.nn.functional.conv2d(q, g[None, None, :, None]), g[None, None, None, :])[0, 0]
+class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W), linear, on the fine grid
+    real = False          # True: step color was asked for, linear.tif gets the colours too
+    def __init__(s, name, budget=.44):
+        s.name, s.budget, s.pre = name, budget, f'out/s15/{name}_n{budget:g}'; s.parts, s.I = contrast.load(name, budget); s.T = contrast.table({c: [v] for c, v in s.parts.items()}, s.I); s.S = contrast.summary(s.T, s.I); s.cols = [c for c in 'RGB' if c in s.parts]
+        s.head = fits.getheader(s.pre + '_fine.fits'); s.v = torch.as_tensor(fits.getdata(s.pre + '_fine.fits').astype(np.float64), device=dev); p = s.parts['G']; s.F = s.v.shape[1]//p.H; s.pix = s.I['pix']/s.F; s.lod = s.I['bands']['G'][0]*1e-9/s.I['D']*206264.8/s.pix
+        if len(s.cols) == 1: s.v = s.v[:1]
+        s.half = []
+        for i, c in enumerate(s.cols): q = s.parts[c]; r = torch.stack([s.finer(q.R[j] - q.R[0], q) for j in (1, 2)]); s.half.append(s.v[i] + r)          # half pictures on the fine grid: what differs from the whole is coarse enough for the camera's pixels
+        s.half = torch.stack(s.half, 1)
+        a = ndi.gaussian_filter(s.v[s.cols.index('G')].cpu().numpy(), 1.5*s.F); s.top = float(np.percentile(a, 99)); m = a > .1*s.top; s.dist = torch.as_tensor(ndi.distance_transform_edt(np.pad(m, 1))[1:-1, 1:-1], device=dev)          # px inside the target
+        s.quiet = s.dist > .25*float(s.dist.max()); s.planet = next((q for q in tone.ALBEDO if q in f'{s.I["planet"]} {name}'.lower()), None) or os.environ.get('TARGET', '').lower() or None; s.white = (s.head['WHITE_R'], s.head['WHITE_B']) if 'WHITE_R' in s.head else None; s.gain = (1., 1., 1.); s.first_ = s.v.clone()
+        if len(s.cols) == 3: tone.step_color(s, to='start')
+    def finer(s, X, p):          # spectrum on the camera's grid -> picture on the fine grid
+        F = s.F; h, w = p.Hf//2, p.Wf//2; o = torch.zeros(p.Hf*F, p.Wf*F//2 + 1, dtype=torch.complex128, device=dev); o[:h, :w] = X[:h, :w]; o[-h + 1:, :w] = X[-h + 1:, :w]; return torch.fft.irfft2(o*F*F, s=(p.Hf*F, p.Wf*F))[p.py*F:(p.py + p.H)*F, p.px*F:(p.px + p.W)*F]
+    def missing(s, c, w):          # what the frames show more than the picture, sizes weighted by w(k) (cycles per camera pixel): all, even, odd
+        p = s.parts[c]; b = p.B; e = (p.E*b).sum(0)/b.sum(0).clamp(min=1e-300); g = w(p.k); return torch.stack([s.finer(g*(q - r), p) for q, r in zip((e, p.E[0], p.E[1]), p.R)])
+    def filtered(s, D, w, c):          # w(k) applied to pictures on the fine grid, k in cycles per camera pixel
+        p = s.parts[c]; F = s.F; q = torch.zeros(*D.shape[:-2], p.Hf*F, p.Wf*F, dtype=f64, device=dev); cut = (..., slice(p.py*F, (p.py + p.H)*F), slice(p.px*F, (p.px + p.W)*F)); q[cut] = D
+        k = torch.hypot(torch.fft.fftfreq(p.Hf*F, device=dev, dtype=f64)[:, None], torch.fft.rfftfreq(p.Wf*F, device=dev, dtype=f64)[None])*F; return torch.fft.irfft2(torch.fft.rfft2(q)*w(k), s=q.shape[-2:])[cut]
+    def out(s, name):          # files like those of render.py, so that every program can go on with them
+        F = s.F; pre = f'out/s15/{name}_n{s.budget:g}'; V = torch.cat([s.v[None], s.half]); k = torch.tensor([.25, .5, .25], device=dev, dtype=f64); q = V.reshape(-1, 1, *V.shape[-2:])
+        cam = (torch.nn.functional.conv2d(torch.nn.functional.pad(q, (1, 1, 1, 1), mode='replicate'), (k[:, None]*k[None])[None, None])[..., ::2, ::2] if F == 2 else q[..., ::F, ::F]).reshape(3, len(s.cols), *[n//F for n in V.shape[-2:]]).cpu().numpy().astype(np.float32); h = s.head.copy(); h['POST'] = f'out/post_{name}_n{s.budget:g}_recipe.json'
+        for i, c in enumerate(s.cols): h['NOISE'] = round(s.noise(i), 4); fits.writeto(f'{pre}_{c}.fits', cam[:, i], h, overwrite=True)
+        t = lambda a: a if len(a) == 3 else np.repeat(a, 3, 0); fits.writeto(pre + '_fine.fits', t(s.v.cpu().numpy().astype(np.float32)), h, overwrite=True); r = t(cam[0]); fits.writeto(pre + '_rgb.fits', r, h, overwrite=True); shutil.copy(s.pre + '_inputs.json', pre + '_inputs.json')
+        import cv2; o = f'out/post_{name}_n{s.budget:g}_'; u = lambda a: (np.clip(a, 0, 1)*65535 + .5).astype(np.uint16)[..., ::-1]; cv2.imwrite(o + tone.tag(s) + '.png', u(tone.picture(s) if len(s.cols) == 3 else tone.grained(s, tone.curve(s, np.moveaxis(t(s.v.cpu().numpy()), 0, -1), *tone.scale(s, t(s.first_.cpu().numpy())))))); r3 = np.moveaxis(r, 0, -1)*(np.array(s.gain) if s.real else 1.)
+        cv2.imwrite(o + 'linear.tif', u(r3/(1.05*np.percentile(r3, 99.99)))); shutil.copy(pre + '_rgb.fits', o + 'linear.fits'); return o
+    def noise(s, i): d = (s.half[0, i] - s.half[1, i])/2; return 100*float(d[s.quiet].std())/s.top/max(float(s.v[i][s.quiet].median()/s.v[s.cols.index('G')][s.quiet].median()), 1e-6)
+    def check(s, name): return contrast.run(name, s.budget)
+class Moon:          # whole-frame Moon: v = brightness of moonfinal.py; the correction is put together from all windows and goes into every colour alike
+    dist = None; F = 1; cols = ['G']; budget = .44; planet = None; white = None; gain = (1., 1., 1.); real = False
+    def __init__(s, name, cfg):
+        import finish; s.name = name; t = json.load(open(cfg))['telescope']; band = tuple(t.get('band', (535., 45.))); s.I = dict(D=t['D'], eps=t['eps'], pix=t['pix'], bands={c: band for c in 'RGB'}, planet=None, mono=True); s.pix = t['pix']; s.lod = band[0]*1e-9/t['D']*206264.8/s.pix
+        P, _ = contrast.moon(name); s.T = contrast.table({'G': P}, s.I); s.S = contrast.summary(s.T, s.I); del P; z = np.load(f'data/scratch_s16/moon_{name}.npz'); s.z = {k: z[k] for k in z.files}; L = torch.as_tensor(z['L'].astype(np.float64), device=dev); s.v, s.half, s.old = L[:1].clone(), L[1:, None].clone(), L[0].clone(); s.H, s.W = L.shape[1:]; s.top = float(z['peak'])
+        def keep(p, y, x): s.k = p.k; s.box = (p.Hf, p.Wf, p.cut); b = p.B; e = (p.E*b).sum(0)/b.sum(0).clamp(min=1e-300); return y, x, p.soft[p.cut].to(f32), (torch.stack([e, p.E[0], p.E[1]]) - p.R).to(torch.complex64)
+        s.win, _ = contrast.moon(name, most=10**9, each=keep); s.sum = torch.zeros(s.H, s.W, device=dev, dtype=f64)
+        for y, x, m, _ in s.win: s.sum[y:y + m.shape[0], x:x + m.shape[1]] += m
+        g = ndi.gaussian_filter(z['L'][0], 2); st = np.hypot(*np.gradient(g)); m = (st < np.quantile(st[::4, ::4], .75)) & (g > .3); m[:60] = m[-60:] = False; m[:, :60] = m[:, -60:] = False; s.quiet = torch.as_tensor(m, device=dev); s.grain = finish.grain
+    def missing(s, c, w):
+        o = torch.zeros(3, s.H, s.W, device=dev, dtype=f64); g = w(s.k).to(f32); Hf, Wf, cut = s.box
+        for y, x, m, D in s.win: o[:, y:y + m.shape[0], x:x + m.shape[1]] += torch.fft.irfft2(D*g, s=(Hf, Wf))[cut]
+        return o/s.sum.clamp(min=.5)          # border of the frame, seen by no window: nothing added
+    def filtered(s, D, w, c): n = 32; q = torch.nn.functional.pad(D.reshape(-1, 1, s.H, s.W), (n,)*4, mode='reflect'); h, l = q.shape[-2:]; k = torch.hypot(torch.fft.fftfreq(h, device=dev, dtype=f64)[:, None], torch.fft.rfftfreq(l, device=dev, dtype=f64)[None]); return torch.fft.irfft2(torch.fft.rfft2(q)*w(k), s=(h, l))[..., n:-n, n:-n].reshape(D.shape)
+    def noise(s, i): return s.grain(((s.half[0, 0] - s.half[1, 0])/2).cpu().numpy(), s.quiet.cpu().numpy(), s.top)
+    def out(s, name):
+        import cv2; D = (s.v[0] - s.old).cpu().numpy(); f = f'out/final_moon_full_{s.name}_linear.fits'; a = fits.getdata(f).astype(np.float64); h, w = a.shape[1:]; L = s.old.cpu().numpy(); g = a[1]; b = min(((float(np.std((g - L[y:y + h, x:x + w])[::7, ::7])), y, x) for y in range(0, s.H - h + 1, 4) for x in range(0, s.W - w + 1, 4))); assert b[0] < .2*float(np.std(g[::7, ::7])), f'{f} does not belong to moon_{s.name}.npz'; a = np.maximum(a + D[b[1]:b[1] + h, b[2]:b[2] + w], 0)
+        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); u = lambda q: (np.clip(q, 0, 1)*65535 + .5).astype(np.uint16)[..., ::-1]; cv2.imwrite(o + tone.tag(s) + '.png', u(tone.grained(s, show.curve(v, 1., top) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top)))); cv2.imwrite(o + 'linear.tif', u(v/top)); hd = fits.Header(); hd['POST'] = o + 'recipe.json'; fits.writeto(o + 'linear.fits', a.astype(np.float32), hd, overwrite=True)
+        np.savez(f'data/scratch_s16/moon_{name}.npz', **dict(s.z, L=torch.cat([s.v, s.half[:, 0]]).cpu().numpy().astype(np.float32))); return o
+    def check(s, name): s.win = None; return contrast.run_moon(s.name, s.I['D'], s.I['eps'], s.I['pix'], s.I['bands']['G'], out=name)
+def point(P, c, to):          # size (arcsec) down to which the contrast is asked for, and why
+    S, l = P.S[c], P.I['line'][c]
+    if not l: return None, 'not measurable'
+    last = l[-1]['arcsec']
+    if str(to) == 'noise' and not S['noise']: return last, 'finest size that the frames decide; real detail is stronger than the noise down to there'
+    v = {'noise': S['noise'] or last, 'half': S['half'] or last, 'eighty': S['eighty'] or last}.get(str(to)); v = float(to) if v is None else v; return (v, str(to)) if v >= last else (last, f'{to} asked for; the frames decide nothing finer')
+def step_contrast(P, to='noise', amount=1., most=None, local=1, edge=1, **kw):
+    T = []; roll, soft = [float(kw.get(n, d)) for n, d in (('roll', ROLL), ('soft', SOFT))]; P.map = {}; P.asked = {}; P.first = P.v[P.cols.index('G')].clone()
+    for i, c in enumerate(P.cols):
+        p0, why = point(P, c, to)
+        if p0 is None: T.append(f'{c}: {why}'); continue
+        l = P.I['line'][c]; X = torch.stack([P.v[i], P.half[0, i], P.half[1, i]]).clone(); n0 = P.noise(i); cap = float(most) if most is not None else MOST*P.budget if str(to) in ('noise', 'half', 'eighty') else math.inf; sc = X.new_tensor([1., 2**.5, 2**.5])[:, None, None]
+        edge_ = hard(P.first, P.lod, STEEP/100*P.top)
+        on = P.dist > 0 if P.dist is not None else torch.ones_like(P.quiet); out = None if P.dist is None else torch.as_tensor(ndi.distance_transform_edt(~on.cpu().numpy()), device=dev)
+        def trial(p0):          # new pictures (all, even, odd) for this point
+            q = p0/P.I['pix']; r = p0/P.pix; w = lambda k: smooth(1 - torch.log(k.clamp(min=1e-9)*q)/math.log(roll)); D = P.missing(c, w); m = 1. if out is None else 1 - smooth((out/r - .75)/.75); near = torch.zeros_like(X[0]); u = torch.ones_like(X[0])
+            if int(float(edge)): near = smooth(spread(pool(edge_.to(f64), BESIDE*r), .25*r)*1.5); D = D + near*(P.missing(c, lambda k: w(k)*torch.exp(-2*math.pi**2*(soft*q/2.3548)**2*k*k)) - D)          # beside a hard edge the correction fades out slowly towards the point instead of stopping there
+            Z = X + D*m
+            if int(float(local)):          # real detail against noise in the new picture, sizes from the point to twice the point, around every pixel (edges not counted)
+                band = lambda k: torch.exp(-.5*((torch.log(k.clamp(min=1e-9)*q) + .35)/.25)**2); b = P.filtered(Z[1:], band, c); k = (on & (near < .1)).to(f64); sg = AROUND*r; S, N, K = spread(b[0]*b[1]*k, sg), spread((b[0] - b[1])**2/4*k, sg), spread(k, sg); sn = (S.clamp(min=0)/N.clamp(min=1e-30)).sqrt()*(K > .02); u = torch.maximum(smooth((sn - LOCAL[0])/(LOCAL[1] - LOCAL[0])), near); P.map[c] = u
+            return X + float(amount)*(Z - X)*u*m
+        before = lambda p: float(np.interp(-math.log(p), [-math.log(r['arcsec']) for r in l], [r['kept'] for r in l]))/100
+        def put(Y): P.v[i], P.half[0, i], P.half[1, i] = Y; return P.noise(i)
+        Y = trial(p0); n1 = put(Y)
+        if n1 > max(cap, 1.02*n0):          # too noisy: the finest point that keeps the noise allowed
+            lo, hi = p0, 4*p0
+            for _ in range(7): m = math.sqrt(lo*hi); lo, hi = (lo, m) if put(trial(m)) <= max(cap, 1.02*n0) else (m, hi)
+            why = f'instead of {p0:.2f}": there the noise would be {n1:.2f} %, more than the {cap:.2f} % allowed'; p0 = hi; Y = trial(p0)
+        kept = before(p0); q = p0/P.I['pix']; band = lambda k: torch.exp(-.5*((torch.log(k.clamp(min=1e-9)*q) + .35)/.25)**2); x_, y_ = P.filtered(X[1:], band, c), P.filtered(Y[1:], band, c)          # sizes from the point to twice the point
+        real, noisy = float((y_[0]*y_[1] - x_[0]*x_[1])[on].mean()), float(((y_[0] - y_[1])**2 - (x_[0] - x_[1])**2)[on].mean())/4; worth = real/max(noisy, 1e-30)          # what the picture gains in detail that both halves of the frames show, against what it gains in noise (power)
+        if real <= 0 or 0 < worth < WORTH: put(X); T.append(f'{c}: left unchanged: down to {p0:.2f}" the correction would bring too much noise for the detail gained ({worth:.1f} x, at least {WORTH:g} x asked for)'); continue
+        P.asked[c] = p0; put(torch.where(X >= 0, Y.clamp(min=0), Y)); T.append(f'{c}: contrast asked for down to {p0:.2f}" ({why}; {100*kept:.0f} % there before); detail gained ' + (f'{worth:.0f} x noise gained (power)' if noisy > 0 else 'without more noise') + f'; noise {n0:.2f} -> {P.noise(i):.2f} %; boosted less or not at all (too little detail against the noise): {100*float((P.map[c] < .5)[on].double().mean()) if c in P.map else 0:.0f} % of the picture')
+    return '\n   '.join(T)
+def step_limb(P, amount=1.):          # brightness towards the limb rebuilt from the scattering law and the exact geometry of the date; falloff.py.  Only when asked for
+    import falloff; mo = P.I.get('motion') or {}
+    if not mo.get('utc') or mo.get('tilt') is None: return 'left unchanged: date and orientation of the planet are not known'
+    if P.dist is None: return 'left unchanged: no dark sky beside the target'
+    V = P.v.cpu().numpy(); unit = P.lod/5.24; geo = falloff.globe(mo['planet'], mo['utc'], V[P.cols.index('G')], P.pix, unit, int(mo.get('mirror') or 1), float(mo['tilt'])); R = [falloff.rebuild(v, geo, unit) for v in V]; bad = next((q['why'] for _, q in R if 'why' in q), None)
+    if bad: return 'left unchanged: ' + bad          # all colours or none: no coloured rims
+    f = 1 + float(amount)*(torch.as_tensor(np.stack([r[0] for r in R]), device=dev) - 1); P.v = P.v*f; P.half = P.half*f
+    return 'rebuilt from the law; largest change ' + ', '.join(f'{c} {100*q["top"]:.1f} % (strength of the fall-off {q["k"].mean():.2f})' for c, (_, q) in zip(P.cols, R))
+
+def step_ringing(P, amount=1.):          # leftover waves beside hard edges: waves.py; every colour on its own (its waves have its own length), the edges from green
+    import waves; T = []; e = hard(P.v[P.cols.index('G')], P.lod, STEEP/100*P.top); g = P.I['bands']['G'][0]
+    if P.dist is None: return 'left unchanged: no dark sky beside the target, so ringing cannot be told from detail'
+    n = ndi.label((P.v.amax(0) > .1*P.top).cpu().numpy()); k = np.bincount(n[0].ravel()); k[0] = 0; o_ = torch.as_tensor((n[0] > 0) & (n[0] != k.argmax()), device=dev); sky = (P.dist <= 0) & (pool(o_.to(f64), 1.5*P.lod) < .5)          # satellites and their surroundings are no sky
+    for i, c in enumerate(P.cols):
+        top = P.top*float(P.v[i][P.quiet].median()/P.v[P.cols.index('G')][P.quiet].median()); d, o = waves.remove(P.v[i], P.lod*P.I["bands"][c][0]/g, e, sky, spread, pool)
+        if not o['n']: T.append(f'{c}: no hard edges'); continue
+        old = P.v[i].clone(); P.v[i] = old + float(amount)*d; P.v[i] = torch.where(old >= 0, P.v[i].clamp(min=0), P.v[i]); P.half[:, i] += P.v[i] - old
+        T.append(f'{c}: waves parallel to hard edges taken out: {100*o["sky"]/top:.2f} % in the sky beside the target, {100*o["disk"]/top:.2f} % on the target (rms; strongest {100*o["top"]/top:.1f} %)')
+    return '\n   '.join(T)
+def compare(P, T, I, out, title, asked=None):          # contrast and noise against the size of the detail, before and after
+    import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt, matplotlib.ticker as tk; ink, soft, line, blue, orange, gray = '#1f1f1d', '#6b6a64', '#e4e3dc', '#2a78d6', '#d9591c', '#8a8982'; plt.rcParams.update({'font.size': 10, 'text.color': ink, 'axes.edgecolor': line, 'axes.labelcolor': soft, 'xtick.color': soft, 'ytick.color': soft, 'font.family': 'DejaVu Sans'})
+    c = 'G' if 'G' in T else next(iter(T)); lim = I['bands'][c][0]*1e-9/I['D']*206264.8; get = lambda q, n: np.array([r[n] for r in q], float); a0, a1, b0, b1 = P.I['line'][c], I['line'][c], P.T[c], T[c]; hi, lo = max(get(b0, 'arcsec'))*1.04, lim*.8; fig, ax = plt.subplots(2, 1, figsize=(8.6, 9.), sharex=True, facecolor='#fcfcfa', gridspec_kw=dict(height_ratios=[1.3, 1], hspace=.2)); xs = np.exp(np.linspace(math.log(lim*.9), math.log(hi), 300)); pf = 100*contrast.perfect(xs, I['D'], I['eps'], I['bands'][c]); todo = []
+    ax[0].plot(xs, pf, color=gray, lw=1.6, ls=(0, (5, 3))); names = [('Perfect telescope, no air', xs[::-1], pf[::-1])]
+    for q, col, n in ((a0, orange, 'Before'), (a1, blue, 'After')): x, y, e = get(q, 'arcsec'), get(q, 'kept'), get(q, 'kept_e'); ax[0].fill_between(x, y - e, y + e, color=col, alpha=.16, lw=0); ax[0].plot(x, y, color=col, lw=2.2, marker='o', ms=4, label=n); names.append((n, x, y))
+    top = max(112, 1.08*np.nanmax([*get(a0, 'kept'), *get(a1, 'kept')])); ax[0].set_ylim(0, top); ax[0].axhline(100, color=soft, lw=.8); todo.append((ax[0], names[:1], [])); names = []
+    for q, col, n in ((b0, orange, 'Noise before'), (b1, blue, 'Noise after')): x, y = get(q, 'arcsec'), get(q, 'noise'); m = x > lo; ax[1].plot(x[m], y[m], color=col, lw=2.2, marker='o', ms=4, label=n); names.append((n, x[m], y[m]))
+    ax[1].set_yscale('log'); ax[1].set_ylim(top=3*max(np.nanmax(v[2]) for v in names)); ax[0].set_title(f'Contrast of the picture, share of the true contrast   {title}', fontsize=12, loc='left', pad=10); ax[1].set_title('Noise in the picture', fontsize=12, loc='left', pad=10); ax[0].set_ylabel('contrast, % of the true contrast'); ax[1].set_ylabel('variation of the brightness (rms)'); ax[0].yaxis.set_major_formatter(tk.PercentFormatter(decimals=0)); ax[1].yaxis.set_major_formatter(tk.FuncFormatter(lambda v, _: f'{v:g} %')); ax[1].yaxis.set_minor_formatter(tk.NullFormatter())
+    for a in ax: a.set_xscale('log'); a.set_xlim(hi, lo); a.axvspan(lim, lo, color='#efeee8', zorder=0); a.grid(True, which='major', color=line, lw=.8); a.set_axisbelow(True); [a.spines[k].set_visible(False) for k in ('top', 'right')]; a.legend(loc='lower left' if a is ax[0] else 'upper left', frameon=False)
+    if asked: [a.axvline(asked, color=ink, lw=1, ls=':') for a in ax]; ax[1].annotate(f'boosted down to {asked:.2f}"', (asked, 0), xycoords=('data', 'axes fraction'), xytext=(-6, 8), textcoords='offset points', ha='right')
+    ax[1].xaxis.set_major_locator(tk.FixedLocator([v for v in (.1, .15, .2, .3, .4, .5, .6, .7, .8, 1, 1.5, 2, 3, 4, 5, 7, 10, 15, 20) if lo < v < hi])); ax[1].xaxis.set_major_formatter(tk.FuncFormatter(lambda v, _: f'{v:g}"')); ax[1].xaxis.set_minor_locator(tk.NullLocator()); ax[1].set_xlabel('size of the detail: one bright and one dark line together (arcsec), finer to the right; shaded: beyond the telescope\'s limit')
+    contrast.names_beside(fig, todo, math.log(hi), math.log(lo), ink, 10); fig.savefig(out, dpi=140, bbox_inches='tight', facecolor=fig.get_facecolor()); plt.close(fig); print(f'   wrote {out}')
+STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'limb': step_limb, **tone.STEPS}
+def run(P, steps, name, log=print):          # steps: [(step, parameters)]
+    R = []
+    for n, a in steps: t = STEPS[n](P, **a); P.real |= n == 'color'; log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
+    o = P.out(name); json.dump(dict(source=P.name, steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
+def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
+if __name__ == '__main__':
+    torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); a = [v for v in a if not v.startswith('name=')]
+    if a[0] == 'moon': n = a[1]; P = Moon(n, a[2]); a = a[2:]
+    else: n, b = (a[0].split(':') + ['0.44'])[:2]; P = Planet(n, float(b))
+    if a[1:] == ['gui']: import gui; gui.serve(P); sys.exit()
+    st = [parse(v) for v in a[1:]] or [('contrast', {}), ('ringing', {})]; name = name or n + '_post'; o = run(P, st, name); print(f'wrote {o}*   [{time.time() - t0:.0f}s]')
+    if int(os.environ.get('CONTRAST', 1)): T, I = P.check(name); compare(P, T, I, o + 'contrast.png', (n + ', green') if len(T) > 1 or a[0] == 'moon' else n, getattr(P, 'asked', {}).get('G'))

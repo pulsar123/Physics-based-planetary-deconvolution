@@ -1,6 +1,20 @@
 # Change log
 
-## 2026-12-28
+## 2026-12-28, post-processing
+
+### Added
+- **Post-processing** (`post.py`): contrast from the frames themselves, leftover ringing (`waves.py`), fall-off at the limb (`falloff.py`), colour, saturation, gamma and grain (`tone.py`),
+  every step with an amount, a recipe and a contrast plot before and after. **Window with sliders** in the browser (`gui.py`), this computer only, nothing to install.
+- Known truth: fall-off at the limb of a computed Saturn with a band put in: error 1.19 -> .60 %; without a band .35 -> .38 %. On a simulated Saturn full of storms .66 -> .98 %: only when asked for.
+- Colours twice as strong: colour noise stays within .01 of its level on Saturn, Jupiter and Uranus.
+
+### Changed
+- `contrast.py` hands the orientation of the planet on, and lets `post.py` use its windows on the Moon.
+
+### Known limits
+- Ringing on the disk itself is hardly corrected. The window was tested through its addresses, not yet in a browser. No window for the Moon.
+
+## 2026-12-28, derotation
 
 ### Added
 - **Derotation** (`derotate.py`, `satellites.py`): globe and satellites are turned back to one moment inside the solution; no frame is resampled. Orientation from `--north`, from the
