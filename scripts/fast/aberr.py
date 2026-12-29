@@ -9,6 +9,7 @@ import sys, json, math, numpy as np, torch; sys.path[:0] = [p for p in ('scripts
 import fmfbd as fm, edgering as er; from fmfbd import dev
 FINE = np.array([8.2, 7.2, 6.5, 6.0, 5.6, 5.3]); SDF = np.array([.15, .25, .4, .6, .8, 1.])          # contrast of the finest detail: periods, px (scaled with the telescope's limit), expected size
 BANDS = {0: (620., 45.), 1: (535., 45.), 2: (465., 40.)}; P = {0: '0', 1: '', 2: '2'}; NAME = {0: 'red', 1: 'green', 2: 'blue'}; JS = tuple(range(4, 16)); PAR = [f'Z{j}' for j in JS] + ['seeing', 'yy', 'xx', 'yx'] + [f'fine {p:g}' for p in FINE]; NP = len(PAR); WORSE = 1.1;          # (hand-chosen) the correction counts only if the ringing on the globe, never used in the fit, does not grow by more than this factor: Saturn 1.04 (good), Jupiter with the C11 1.5 (made a dark line inside the limb: the drawn edge does not fit its limb)
+MORE = 1.5           # (hand-chosen) nor may the detail finer than the telescope's limit, which the picture needs, grow by more than this factor (beyond()): Mars with wrong numbers (seeing -22 %) 6.3 and 5.2, Saturn 1.05
 ON = np.arange(len(JS) + 4)
 SDP = np.r_[np.where(np.array(JS) < 11, 1., .5), .5, .3, .3, .3, SDF]          # expected size: 10 nm (Z4-Z10), 5 nm (Z11-Z15), 5 % seeing strength, motion .3 px^2, size as in edgering
 def bands(Z, ch): b = json.loads(str(Z['bands'])) if 'bands' in Z else {}; return tuple(b.get(str(ch), BANDS[ch]))
@@ -57,9 +58,22 @@ def write(Z, g, tab, a, out, chs):
         if not p: Z['A'] = Z['A']*np.conj(T); Z['B'] = Z['B']*abs(T)**2
         if 'x' + p in Z: Z['x' + p] = np.stack([np.fft.irfft2(np.fft.rfft2(v.astype(float))/T, s=v.shape) for v in Z['x' + p]]).astype(np.float32)
     return Z
+def beyond(Z, g, chs, tel):       # -> per colour: detail finer than the telescope's limit which a picture from these statistics needs on the target, % of its brightness.  A right blur needs hardly any; with a wrong one the frames cannot be explained without it
+    import image; from scipy import ndimage as ndi; o = []
+    for c in chs:
+        A, B = [sum(g.fromq(torch.as_tensor(sum(Z[f'{q}{P[c]}_{h}_{k}'] for k in range(len(Z['tags']))), device=dev)) for h in (0, 1))[None, None] for q in 'AB']; s2 = float(Z['sig2' + ('_' + P[c] if P[c] else '')]); f = torch.hypot(torch.fft.fftfreq(g.Hf, device=dev, dtype=torch.float64)[:, None], torch.fft.rfftfreq(g.Wf, device=dev, dtype=torch.float64)[None]); l = f*bands(Z, c)[0]*1e-9/tel['D']/math.radians(tel['pix']/3600)
+        x0 = torch.fft.irfft2(torch.where(B[0, 0] > 1e-3*B.max(), A[0, 0]/B[0, 0].clamp(min=1e-300), 0)*torch.exp(-2*l**2), s=(g.Hf, g.Wf)).clamp(min=0); pk = float(torch.quantile(x0.reshape(-1)[::3], .99)); lod = 1/float((f/l.clamp(min=1e-9)).max()); x = image.solve2(A, B, [s2], [.3], 1.6*lod, x0[None, None].float(), eps=.003*pk, iters=1500)[0, 0].double(); X = torch.fft.rfft2(x)
+        m = ndi.binary_erosion((torch.fft.irfft2(X*torch.exp(-4*l**2), s=x.shape) > .3*pk).cpu().numpy(), iterations=max(1, int(round(lod)))); y = torch.fft.irfft2(X*torch.sigmoid((l - 1.02)/.01)*torch.exp(-1.5*l**2), s=x.shape); o.append(100*float(y[torch.as_tensor(m, device=dev)].std())/pk if m.any() else 0.)
+    return o
 def grid(Z): c = Z['crop']; g = fm.Grid(int(c[2]), int(c[3])); return g if (g.Hf, g.Wf) == Z['A'].shape[1:2] + (2*(Z['A'].shape[2] - 1),) else fm.Grid(int(c[2]), int(c[3]), Z['A'].shape[1], 2*(Z['A'].shape[2] - 1))
 def main(lab, out, planet, utc, passes=1, say=lambda *a: print(*a, flush=True)):
     Z = dict(np.load(f'data/fast_{lab}.npz', allow_pickle=True)); er.lengths(Z); g = grid(Z); chs = [c for c in (1, 0, 2) if f'A{P[c]}_0_0' in Z]; tel = dict(D=float(Z['D']) if 'D' in Z else .2, eps=float(Z['eps']) if 'eps' in Z else .465, pix=float(Z['pix'])); tab = {c: table(Z, g, c, tel) for c in chs}; tot = np.zeros(NP)
-    for i in range(passes): X = Fit(Z, g, planet, utc, tab, chs); say(f'pass {i + 1}'); a, e = tests(X, say=say); bad = X.globe[1] > WORSE*X.globe[0]; report(a, e, [X.solve(half=h, on=ON, use=sky)[0] for h in (0, 1)], say); say('   -> NOT applied: the globe, which took no part in the fit, would ring more than before; the solution goes on unchanged') if bad else None; Z, tot = (Z, tot) if bad else (write(Z, g, tab, a, out, chs), tot + a)
+    for i in range(passes):
+        X = Fit(Z, g, planet, utc, tab, chs); say(f'pass {i + 1}'); a, e = tests(X, say=say); report(a, e, [X.solve(half=h, on=ON, use=sky)[0] for h in (0, 1)], say); why = 'the globe, which took no part in the fit, would ring more than before' if X.globe[1] > WORSE*X.globe[0] else ''
+        if not why:
+            new = write(dict(Z), g, tab, a, out, chs); b0, b1 = beyond(Z, g, chs, tel), beyond(new, g, chs, tel); t = '  '.join(f'{NAME[c]} {u:.2f} -> {v:.2f}' for c, u, v in zip(chs, b0, b1)); say(f"   detail finer than the telescope's limit that the picture needs, %: {t}")
+            if np.mean(np.square(b1)) > MORE**2*np.mean(np.square(b0)): why = f"the picture would need more detail finer than the telescope's limit ({t}): the numbers are no real errors of the telescope, and stripes would follow"
+        if why: say(f'   -> NOT applied: {why}; the solution goes on unchanged')
+        else: Z, tot = new, tot + a
     Z['aberr'] = tot; np.savez(f'data/fast_{out}.npz', **Z); say(f'wrote data/fast_{out}.npz'); return tab, tot
 if __name__ == '__main__': len(sys.argv) < 5 and sys.exit(__doc__); torch.set_grad_enabled(False); main(*sys.argv[1:5], *[int(v) for v in sys.argv[5:6]])

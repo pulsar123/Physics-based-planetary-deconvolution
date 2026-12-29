@@ -7,14 +7,14 @@ Tested on a Mars capture from another telescope and camera (280 mm, disk of 112 
 ### Fixed
 - **Contour lines in one colour.** For cameras that hold more than 5000 electrons and have low read noise, the table of brightness probabilities was too coarse. At some brightnesses it pushed the picture by up to 1.5 %
   (red on Mars), which drew lines like those of a map. The push is now below .001 %, and the table is made in .5 to 2.5 s instead of 1 to 27 s. The author's other captures checked were not affected.
+- **Hard stripes along one limb.** Step 3 (`aberr.py`) is made for small leftover errors of the telescope. On Mars, with a bright cloud at the limb, it found large errors that do not exist and applied them. It now checks that
+  the picture does not need more detail finer than the telescope's limit after the correction than before, and leaves the solution unchanged otherwise. Saturn's correction is applied as before.
 - `render.py`: when the best strength of the smoothing rule lay at the end of the list, the list was moved and could lose the strength that the noise limit needs. The list grows now.
 - The check of the globe's size with the sharp picture could make a small planet too small (.65 % on Mars). Frames that were not used for the picture now decide between both sizes.
 
 ### Added
 - **8-bit files with uneven steps.** White balance in the camera software makes some numbers cover more light than others. `newtarget.py` finds the pattern in each colour and the detector model uses it.
 - `render.py` puts back only detail on which the two halves of the frames agree (`TRUST=1`, default; `0`: as before).
-- **Step `ringing`: test by colour.** Ringing of the telescope has a length in proportion to the wavelength, real detail lies at the same place in all colours. Waves beside the outline that pass this test are taken out even where
-  the sky shows none. It weakens the stripes along Mars' bright limb; faint ones remain. It found nothing to take out on Saturn.
 
 ## 2026-12-28, large pictures and faint satellites
 
