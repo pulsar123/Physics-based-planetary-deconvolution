@@ -1,34 +1,59 @@
 """window: desktop window with sliders for post.py.   post.py  (choose a picture in the window)   or   post.py NAME      Needs the Ubuntu package python3-tk; on Windows it is shown by WSL itself (WSLg).  Same engine as the browser page (gui.py)
 Every slider shows its effect at once on the real picture.  Double click or right click on a slider: its default.  Mouse wheel: zoom; drag: move the picture; button "Before": the picture without any step while it is held.  "Save" runs the same steps through post.py: files with a recipe, repeatable without the window
 How it stays quick: the picture is calculated in a second thread, always for the newest slider position (older ones are skipped).  Contrast, ringing and the limb need 1-5 s for the exact picture: while they move a near one is shown (Engine.quick), after REST s without a move the exact one, marked by the end of "refining..."; zoom and moving only cut out another part"""
-import os, time, queue, threading, numpy as np, cv2, tkinter as tk; from tkinter import ttk, messagebox, filedialog; import gui
-SLIDERS = (('Detail', (('contrast', 'Contrast boost', 0, 1, 1), ('ringing', 'Remove ringing', 0, 1, 1), ('limb', 'Rebuild falloff at the limb', 0, 1, 0))),
+import os, re, json, time, queue, threading, numpy as np, cv2, tkinter as tk, tkinter.font as tkfont; from tkinter import ttk, messagebox, filedialog; import gui
+SLIDERS = (('Detail', (('contrast', 'Contrast boost', 0, 1, 1), ('ringing', 'Remove ringing', 0, 1, 1), ('halo', 'Remove rings around satellites', 0, 1, 1), ('limb', 'Rebuild falloff at the limb', 0, 1, 0))),
            ('Color', (('saturation', 'Saturation', 0, 3, 1), ('noise', 'Color noise allowed', .1, 2, 1))), ('Satellites', (('moons', 'Brightness of the satellites', 0, 2, 0),)), ('Brightness', (('gamma', 'Gamma', .5, 4, 2.2),)), ('Dithering', (('grain', 'Grain, %', 0, 3, 0), ('size', 'Grain size, px', .3, 1.5, .45))))
-COLORS = dict(start='As in the finished picture', published='Published color of the planet', camera='White of the camera'); CURVES = dict(asinh='Asinh curve', gamma='Gamma'); KINDS = {'PNG, 16 bit': 'png16', 'PNG, 8 bit': 'png8', 'JPEG 100 %, 8 bit': 'jpg'}
+COLORS = dict(start='As in the finished picture', published='Published color of the planet', camera='White of the camera'); CURVES = dict(asinh='Asinh curve', gamma='Gamma'); KINDS = {'PNG, 16 bit': 'png16', 'TIFF, 16 bit': 'tif16', 'PNG, 16 bit, and linear FITS': 'png16+fits', 'PNG, 8 bit': 'png8', 'JPEG 100 %, 8 bit': 'jpg'}
 TEXT = lambda k, v: f'x {10**v:.3g}' if k == 'moons' else f'{v:.2f}'          # satellites: slider in powers of ten
 STEP = .05; REST = .35; BG, PANEL, FIELD, INK, DIM, BLUE = '#000000', '#1b1b1b', '#2a2a2a', '#e6e4df', '#a9a69e', '#2a5d96'
+KEEP = os.path.expanduser('~/.config/planetary_deconvolution/window.json')          # size of the text chosen with A- A+ (or Ctrl - +)
+def size(r):          # how much larger than on an ordinary screen (96 dpi, 1080 lines) text and controls must be: chosen before, else from the resolution that the system reports and the lines of the screen
+    try: return float(np.clip(json.load(open(KEEP))['size'], .75, 4))
+    except (OSError, ValueError, KeyError, TypeError): h = r.winfo_screenheight(); return max(1., min(max(np.floor(h/1080*4)/4, round(r.winfo_fpixels('1i')/96*4)/4), 3., (h - 80)/760))
+def blurred(r):          # what makes the window look coarse although its own size is right -> advice, or ''
+    t = []
+    try:
+        if r.tk.call('::tk::pkgconfig', 'get', 'fontsystem') != 'xft': t.append('This Python draws text with old bitmap fonts. Newer versions have smooth ones: see "Sharp window on a 4K screen" in README.md')
+    except tk.TclError: pass
+    try: z = re.findall(r'scale:(\d+), client', open('/mnt/wslg/weston.log', errors='ignore').read()); z = int(z[-1]) if z else 1; z > 1 and t.append(f'Windows enlarges this window {z} times, which blurs it: see "Sharp window on a 4K screen" in README.md')
+    except OSError: pass
+    return '\n'.join(t)
 class Window:
     def __init__(s, pick=None):          # pick: (name, budget, recipe) to open at once
         s.E = s.info = None; s.img = None; s.old = False; s.busy = False; s.zoom = None; s.mid = None; s.at = None; s.todo = queue.Queue(); s.done = queue.Queue(); s.var, s.out, s.first = {}, {}, {}
-        r = s.root = tk.Tk(className='Post-processing'); r.title('Post-processing'); w, h = min(1320, r.winfo_screenwidth() - 80), min(860, r.winfo_screenheight() - 120); r.geometry(f'{w}x{h}'); r.minsize(760, 700); r.configure(bg=PANEL)
-        st = ttk.Style(r); st.theme_use('clam'); st.configure('.', background=PANEL, foreground=INK, fieldbackground=FIELD, bordercolor='#444444', lightcolor=PANEL, darkcolor=PANEL, troughcolor='#3a3a3a', font=('TkDefaultFont', 10)); st.configure('Dim.TLabel', foreground=DIM); st.configure('H.TLabel', font=('TkDefaultFont', 10, 'bold')); st.configure('TButton', background=FIELD, padding=5); st.map('TButton', background=[('active', '#3a3a3a')]); st.configure('Main.TButton', background=BLUE); st.map('Main.TButton', background=[('disabled', FIELD), ('active', '#35699f')])
-        st.configure('Horizontal.TScale', background='#6ea8e8'); st.map('Horizontal.TScale', background=[('disabled', '#555555'), ('active', '#8fbdf0')]); st.map('TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('disabled', DIM), ('readonly', INK)]); st.configure('TCombobox', arrowcolor=INK, background=FIELD); st.configure('TEntry', insertcolor=INK); st.configure('Treeview', background=FIELD, rowheight=24); st.map('Treeview', background=[('selected', BLUE)], foreground=[('selected', INK)]); st.configure('Treeview.Heading', background=PANEL, foreground=DIM); st.map('Treeview.Heading', background=[('active', PANEL)]); r.option_add('*TCombobox*Listbox.background', FIELD); r.option_add('*TCombobox*Listbox.foreground', INK)
-        side = ttk.Frame(r, padding=12, width=310); side.pack(side='left', fill='y'); side.pack_propagate(False); b = ttk.Frame(side); b.pack(fill='x'); s.head = ttk.Label(b, text='No picture open', style='H.TLabel'); s.head.pack(side='left'); s.b_open = ttk.Button(b, text='Open...', command=s.choose, width=8); s.b_open.pack(side='right')
+        r = s.root = tk.Tk(className='Post-processing'); r.title('Post-processing'); s.S = size(r); k = s.px; w, h = min(k(1320), r.winfo_screenwidth() - 80), min(k(880), r.winfo_screenheight() - 80); r.geometry(f'{w}x{h}'); s.fonts(); r.configure(bg=PANEL)
+        st = ttk.Style(r); st.theme_use('clam'); st.configure('.', background=PANEL, foreground=INK, fieldbackground=FIELD, bordercolor='#444444', lightcolor=PANEL, darkcolor=PANEL, troughcolor='#3a3a3a', font='TkDefaultFont'); st.configure('Dim.TLabel', foreground=DIM); st.configure('H.TLabel', font='WindowHead'); st.configure('TButton', background=FIELD); st.map('TButton', background=[('active', '#3a3a3a')]); st.configure('Main.TButton', background=BLUE); st.map('Main.TButton', background=[('disabled', FIELD), ('active', '#35699f')])
+        st.configure('Horizontal.TScale', background='#6ea8e8'); st.map('Horizontal.TScale', background=[('disabled', '#555555'), ('active', '#8fbdf0')]); st.map('TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('disabled', DIM), ('readonly', INK)]); st.configure('TCombobox', arrowcolor=INK, background=FIELD); st.configure('TEntry', insertcolor=INK); st.configure('Treeview', background=FIELD); st.map('Treeview', background=[('selected', BLUE)], foreground=[('selected', INK)]); st.configure('Treeview.Heading', background=PANEL, foreground=DIM); st.map('Treeview.Heading', background=[('active', PANEL)]); r.option_add('*TCombobox*Listbox.background', FIELD); r.option_add('*TCombobox*Listbox.foreground', INK)
+        side = s.side = ttk.Frame(r, padding=k(12)); s.sized(); side.pack(side='left', fill='y'); side.pack_propagate(False); b = ttk.Frame(side); b.pack(fill='x'); s.head = ttk.Label(b, text='No picture open', style='H.TLabel'); s.head.pack(side='left'); s.b_open = ttk.Button(b, text='Open...', command=s.choose, width=8); s.b_open.pack(side='right')
         for head, rows in SLIDERS:
-            ttk.Label(side, text=head, style='H.TLabel').pack(anchor='w', pady=(6, 0))
+            ttk.Label(side, text=head, style='H.TLabel').pack(anchor='w', pady=(s.px(6), 0))
             if head == 'Color': s.choice(side, 'color', COLORS)
             if head == 'Brightness': s.choice(side, 'curve', CURVES)
             for row in rows: s.slider(side, *row)
-        b = ttk.Frame(side); b.pack(fill='x', pady=(10, 0)); hold = ttk.Button(b, text='Before (hold)'); hold.pack(side='left', expand=True, fill='x', padx=(0, 4)); [hold.bind(e, lambda _, v=v: s.before(v), add='+') for e, v in (('<ButtonPress-1>', True), ('<ButtonRelease-1>', False), ('<FocusOut>', False))]
-        ttk.Button(b, text='Reset', command=s.reset).pack(side='left', expand=True, fill='x', padx=4); ttk.Button(b, text='Fit', command=s.fit, width=5).pack(side='left', padx=(4, 0)); s.needs = b.winfo_children()
-        b = ttk.Frame(side); b.pack(fill='x', pady=(8, 0)); s.name = tk.StringVar(); ttk.Entry(b, textvariable=s.name).pack(side='left', expand=True, fill='x', padx=(0, 4)); s.go = ttk.Button(b, text='Save', style='Main.TButton', command=s.save); s.go.pack(side='left'); s.needs.append(s.go); s.kind = ttk.Combobox(side, values=list(KINDS), state='readonly'); s.kind.current(0); s.kind.pack(fill='x', pady=(4, 0)); s.kind.bind('<<ComboboxSelected>>', lambda e: s.kind.selection_clear())
-        s.msg = tk.Text(side, height=5, wrap='word', bg=PANEL, fg=DIM, bd=0, highlightthickness=0, font=('TkDefaultFont', 9)); s.msg.pack(fill='both', expand=True, pady=(8, 0)); s.msg.configure(state='disabled')
-        right = ttk.Frame(r); right.pack(side='left', fill='both', expand=True); s.note = ttk.Label(right, text='', style='Dim.TLabel', padding=(8, 4)); s.note.pack(anchor='w'); c = s.canvas = tk.Canvas(right, bg=BG, highlightthickness=0, cursor='fleur'); c.pack(fill='both', expand=True); s.item = c.create_image(0, 0, anchor='nw'); s.photo = None
+        b = ttk.Frame(side); b.pack(fill='x', pady=(s.px(10), 0)); hold = ttk.Button(b, text='Before (hold)'); hold.pack(side='left', expand=True, fill='x', padx=(0, s.px(4))); [hold.bind(e, lambda _, v=v: s.before(v), add='+') for e, v in (('<ButtonPress-1>', True), ('<ButtonRelease-1>', False), ('<FocusOut>', False))]
+        ttk.Button(b, text='Reset', command=s.reset).pack(side='left', expand=True, fill='x', padx=s.px(4)); ttk.Button(b, text='Fit', command=s.fit, width=5).pack(side='left', padx=(s.px(4), 0)); s.needs = b.winfo_children()
+        b = ttk.Frame(side); b.pack(fill='x', pady=(s.px(8), 0)); s.name = tk.StringVar(); ttk.Entry(b, textvariable=s.name).pack(side='left', expand=True, fill='x', padx=(0, s.px(4))); s.go = ttk.Button(b, text='Save', style='Main.TButton', command=s.save); s.go.pack(side='left'); s.needs.append(s.go); s.kind = ttk.Combobox(side, values=list(KINDS), state='readonly'); s.kind.current(0); s.kind.pack(fill='x', pady=(s.px(4), 0)); s.kind.bind('<<ComboboxSelected>>', lambda e: s.kind.selection_clear())
+        s.msg = tk.Text(side, height=5, wrap='word', bg=PANEL, fg=DIM, bd=0, highlightthickness=0, font='WindowSmall'); s.msg.pack(fill='both', expand=True, pady=(s.px(8), 0)); s.msg.configure(state='disabled')
+        right = ttk.Frame(r); right.pack(side='left', fill='both', expand=True); b = ttk.Frame(right); b.pack(fill='x'); s.note = ttk.Label(b, text='', style='Dim.TLabel', padding=(k(8), k(4))); s.note.pack(side='left'); [ttk.Button(b, text=t, width=3, command=lambda f=f: s.resize(f)).pack(side='right') for t, f in (('A+', 1), ('A-', -1))]; [r.bind(f'<Control-{q}>', lambda e, f=f: s.resize(f)) for q, f in (('plus', 1), ('equal', 1), ('KP_Add', 1), ('minus', -1), ('KP_Subtract', -1), ('Key-0', 0))]; c = s.canvas = tk.Canvas(right, bg=BG, highlightthickness=0, cursor='fleur'); c.pack(fill='both', expand=True); s.item = c.create_image(0, 0, anchor='nw'); s.photo = None
         c.bind('<Configure>', lambda e: s.show()); c.bind('<ButtonPress-1>', lambda e: setattr(s, 'at', (e.x, e.y))); c.bind('<B1-Motion>', s.drag); c.bind('<Double-Button-1>', lambda e: s.fit())
         for e, f in (('<MouseWheel>', None), ('<Button-4>', 1.25), ('<Button-5>', .8)): c.bind(e, lambda e, f=f: s.wheel(e, f or (1.25 if e.delta > 0 else .8)))
         r.protocol('WM_DELETE_WINDOW', r.destroy); threading.Thread(target=s.work, daemon=True).start(); r.bind('<Control-o>', lambda e: s.choose()); s.able(); r.after(15, s.poll); s.load(*pick) if pick else r.after(200, s.choose)
+    def px(s, n): return int(round(n*s.S))
+    def fonts(s):          # all text of the window and of its dialogs, in pixels
+        for n in tkfont.names(s.root):
+            if n.startswith('Tk'): tkfont.nametofont(n, root=s.root).configure(size=-s.px(13))
+        for n, h, w in (('WindowHead', 13, 'bold'), ('WindowSmall', 12, 'normal')):
+            f = tkfont.nametofont(n, root=s.root) if n in tkfont.names(s.root) else tkfont.Font(root=s.root, name=n, exists=False); s.kept = [*getattr(s, 'kept', []), f]; f.configure(family=tkfont.nametofont('TkDefaultFont', root=s.root).actual('family'), size=-s.px(h), weight=w)
+    def sized(s): k = s.px; st = ttk.Style(s.root); s.side.configure(width=k(310)); s.root.minsize(min(k(760), s.root.winfo_screenwidth() - 80), min(k(740), s.root.winfo_screenheight() - 80)); st.configure('TButton', padding=k(4)); st.configure('Treeview', rowheight=k(24)); st.configure('Horizontal.TScale', sliderlength=k(30), arrowsize=k(14)); st.configure('TCombobox', arrowsize=k(14), padding=k(1)); st.configure('TScrollbar', arrowsize=k(14)); st.configure('TEntry', padding=k(1))
+    def resize(s, f):          # A+ A-: text and controls larger or smaller, kept for the next time; Ctrl 0: automatic again
+        if f == 0:
+            if os.path.exists(KEEP): os.remove(KEEP)
+            s.S = size(s.root)
+        else: s.S = float(np.clip(round(s.S*8 + f)/8, .75, 4)); os.makedirs(os.path.dirname(KEEP), exist_ok=True); json.dump(dict(size=s.S), open(KEEP, 'w'))
+        s.fonts(); s.sized()
     def slider(s, box, key, text, lo, hi, v):
-        f = ttk.Frame(box); f.pack(fill='x', pady=(3, 0)); ttk.Label(f, text=text).pack(side='left'); o = s.out[key] = ttk.Label(f, text=TEXT(key, v), style='Dim.TLabel'); o.pack(side='right'); x = s.var[key] = tk.DoubleVar(value=v); s.first[key] = v
+        f = ttk.Frame(box); f.pack(fill='x', pady=(s.px(3), 0)); ttk.Label(f, text=text).pack(side='left'); o = s.out[key] = ttk.Label(f, text=TEXT(key, v), style='Dim.TLabel'); o.pack(side='right'); x = s.var[key] = tk.DoubleVar(value=v); s.first[key] = v
         def moved(t):
             t = min(hi, max(lo, round(float(t)/STEP)*STEP)); x.set(t); u = TEXT(key, t)
             if o['text'] != u: o['text'] = u; s.draw()
@@ -47,7 +72,7 @@ class Window:
         w.bind('<Button-1>', press); w.bind('<B1-Motion>', pull); w.bind('<ButtonRelease-1>', lambda e: grip.__setitem__(0, None), add='+'); [w.bind(k, default) for k in ('<Double-Button-1>', '<Button-3>')]
         [w.bind(k, lambda e, d=d: (moved(x.get() + d), 'break')[1]) for k, d in (('<Left>', -STEP), ('<Right>', STEP))]
     def choice(s, box, key, names):
-        w = ttk.Combobox(box, values=list(names.values()), state='readonly'); w.current(0); w.pack(fill='x', pady=(4, 0)); k0 = next(iter(names)); s.first[key] = k0; x = s.var[key] = tk.StringVar(value=k0); w.names = dict(names)
+        w = ttk.Combobox(box, values=list(names.values()), state='readonly'); w.current(0); w.pack(fill='x', pady=(s.px(4), 0)); k0 = next(iter(names)); s.first[key] = k0; x = s.var[key] = tk.StringVar(value=k0); w.names = dict(names)
         def picked(e): x.set(list(w.names)[w.current()]); w.selection_clear(); s.able(); s.draw()
         w.bind('<<ComboboxSelected>>', picked); setattr(s, 'w_' + key, w)
     def able(s):          # which controls make sense now
@@ -62,7 +87,7 @@ class Window:
         else: s.reset()
     def choose(s):          # list of the finished pictures, newest first; or any file of a result
         if 'disabled' in s.b_open.state() or getattr(s, 'dialog', None) is not None: return
-        d = s.dialog = tk.Toplevel(s.root); d.title('Open a finished picture'); d.configure(bg=PANEL); d.transient(s.root); d.geometry(f'620x520+{s.root.winfo_rootx() + 160}+{s.root.winfo_rooty() + 60}'); F = ttk.Frame(d, padding=12); F.pack(fill='both', expand=True); q = tk.StringVar(); L = gui.available()
+        d = s.dialog = tk.Toplevel(s.root); d.title('Open a finished picture'); d.configure(bg=PANEL); d.transient(s.root); d.geometry(f'{s.px(620)}x{s.px(520)}+{s.root.winfo_rootx() + s.px(160)}+{s.root.winfo_rooty() + s.px(60)}'); F = ttk.Frame(d, padding=s.px(12)); F.pack(fill='both', expand=True); q = tk.StringVar(); L = gui.available()
         def close(): s.dialog = None; d.destroy()
         def take(e=None):
             i = t.selection()
@@ -74,8 +99,8 @@ class Window:
             if a: close(); s.load(*a)
             else: messagebox.showwarning('Cannot be opened', f'{os.path.basename(f)} does not belong to a finished picture of this program (out/s15), or the statistics of its frames are missing.', parent=d)
         def fill(*_): t.delete(*t.get_children()); w = q.get().lower().split(); [t.insert('', 'end', iid=str(i), values=(a[0], a[1], 'post-processed' if a[3] else 'finished picture', time.strftime('%Y-%m-%d %H:%M', time.localtime(a[2])))) for i, a in enumerate(L) if all(x in a[0].lower() for x in w)]; c = t.get_children(); c and (t.selection_set(c[0]), t.focus(c[0]))
-        h = ttk.Frame(F); h.pack(fill='x'); ttk.Label(h, text='Search').pack(side='left', padx=(0, 8)); e = ttk.Entry(h, textvariable=q); e.pack(side='left', fill='x', expand=True); b = ttk.Frame(F); b.pack(side='bottom', fill='x', pady=(10, 0)); ttk.Button(b, text='Browse files...', command=browse).pack(side='left'); ttk.Button(b, text='Open', style='Main.TButton', command=take).pack(side='right'); ttk.Button(b, text='Cancel', command=close).pack(side='right', padx=8)
-        m = ttk.Frame(F); m.pack(fill='both', expand=True, pady=(10, 0)); t = ttk.Treeview(m, columns=('n', 'b', 'k', 't'), show='headings', selectmode='browse'); [(t.heading(c, text=x, anchor='w'), t.column(c, width=w, anchor='w', stretch=c == 'n')) for c, x, w in (('n', 'Name', 220), ('b', 'Noise, %', 70), ('k', 'Kind', 125), ('t', 'Made', 135))]; y = ttk.Scrollbar(m, command=t.yview); t.configure(yscrollcommand=y.set); y.pack(side='right', fill='y'); t.pack(fill='both', expand=True)
+        h = ttk.Frame(F); h.pack(fill='x'); ttk.Label(h, text='Search').pack(side='left', padx=(0, s.px(8))); e = ttk.Entry(h, textvariable=q); e.pack(side='left', fill='x', expand=True); b = ttk.Frame(F); b.pack(side='bottom', fill='x', pady=(s.px(10), 0)); ttk.Button(b, text='Browse files...', command=browse).pack(side='left'); ttk.Button(b, text='Open', style='Main.TButton', command=take).pack(side='right'); ttk.Button(b, text='Cancel', command=close).pack(side='right', padx=s.px(8))
+        m = ttk.Frame(F); m.pack(fill='both', expand=True, pady=(s.px(10), 0)); t = ttk.Treeview(m, columns=('n', 'b', 'k', 't'), show='headings', selectmode='browse'); [(t.heading(c, text=x, anchor='w'), t.column(c, width=s.px(w), anchor='w', stretch=c == 'n')) for c, x, w in (('n', 'Name', 220), ('b', 'Noise, %', 70), ('k', 'Kind', 125), ('t', 'Made', 135))]; y = ttk.Scrollbar(m, command=t.yview); t.configure(yscrollcommand=y.set); y.pack(side='right', fill='y'); t.pack(fill='both', expand=True)
         q.trace_add('write', fill); fill(); t.bind('<Double-Button-1>', lambda e: take() if t.identify_row(e.y) else None); [d.bind(k, f) for k, f in (('<Return>', take), ('<Escape>', lambda e: close()))]; e.bind('<Down>', lambda _: t.focus_set()); d.protocol('WM_DELETE_WINDOW', close); e.focus_set(); s.tree, s.query, s.take = t, q, take
     def values(s): return {k: v.get() for k, v in s.var.items()}
     def draw(s):
@@ -144,8 +169,8 @@ class Window:
     def show(s):          # part of the picture that the window shows, at its zoom
         w, h = s.canvas.winfo_width(), s.canvas.winfo_height()
         if s.img is None or w < 8 or h < 8: return
-        z = s.zoom or s.least(); my, mx = s.mid or (s.img.shape[0]/2, s.img.shape[1]/2); M = np.array([[1/z, 0, mx - .5 + (.5 - w/2)/z], [0, 1/z, my - .5 + (.5 - h/2)/z]]); a = cv2.warpAffine(s.img, M, (w, h), flags=(cv2.INTER_LINEAR if z >= 1 else cv2.INTER_AREA) | cv2.WARP_INVERSE_MAP, borderValue=(0, 0, 0)); s.photo = tk.PhotoImage(master=s.root, data=b'P6 %d %d 255\n' % (w, h) + a.tobytes(), format='ppm'); s.canvas.itemconfigure(s.item, image=s.photo)
+        z = s.zoom or s.least(); my, mx = s.mid or (s.img.shape[0]/2, s.img.shape[1]/2); M = np.array([[1/z, 0, mx - .5 + (.5 - w/2)/z], [0, 1/z, my - .5 + (.5 - h/2)/z]]); a = cv2.warpAffine(s.img, M, (w, h), flags=(cv2.INTER_CUBIC if z > 1 else cv2.INTER_LINEAR if z == 1 else cv2.INTER_AREA) | cv2.WARP_INVERSE_MAP, borderValue=(0, 0, 0)); s.photo = tk.PhotoImage(master=s.root, data=b'P6 %d %d 255\n' % (w, h) + a.tobytes(), format='ppm'); s.canvas.itemconfigure(s.item, image=s.photo)
 def open_window(pick=None):
-    w = Window(pick); print('window open; close it, or press Ctrl-C here, to end', flush=True)
+    w = Window(pick); t = blurred(w.root); t and (print(t), w.say(t)); print('window open; close it, or press Ctrl-C here, to end', flush=True)
     try: w.root.mainloop()
     except KeyboardInterrupt: print('ended')

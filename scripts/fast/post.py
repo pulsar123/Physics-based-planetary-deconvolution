@@ -2,7 +2,7 @@
    post.py NAME[:BUDGET] [step:key=value,...] ...               planet: out/s15/NAME_nBUDGET_*.fits
    post.py moon NAME SETTINGS.json [step:key=value,...] ...     Moon:   data/scratch_s16/moon_NAME.npz and out/s15/final_moon_full_NAME_linear.fits
    post.py: desktop window with sliders, choose the picture there (window.py; needs the Ubuntu package python3-tk);   post.py NAME[:BUDGET]: the same with this picture;   post.py NAME browser: the same as a page in the browser (gui.py)
-   Without steps but with name= or image=: contrast ringing;   name=NEW: name of the result (default NAME_post);   image=png16 (default), png8 or jpg (8 bit, quality 100): file of the picture to look at;   existing files are only replaced after a question, or with overwrite=1
+   Without steps but with name= or image=: contrast ringing halo;   name=NEW: name of the result (default NAME_post);   image=png16 (default), tif16, png8 or jpg (8 bit, quality 100): file of the picture to look at; image=png16+fits, tif16+fits ...: the linear data as well;   existing files are only replaced after a question, or with overwrite=1
 Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.half and returns a line of text):
   contrast   most = largest noise allowed (%): the point moves to coarser sizes until it is kept (default: MOST x the budget of the picture for the three automatic points, no limit for a size in arcsec)
              to = noise (default: where real detail and noise are equally strong), half, eighty (where the picture shows 50, 80 % of the true contrast), or a size in arcsec;  amount = 0..1
@@ -13,9 +13,10 @@ Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.
              local=1: where real detail is not clearly stronger than the noise around it (dim areas, plains) nothing is boosted: there it would only bring blotches
              A colour stays unchanged where the detail gained is less than WORTH x the noise gained
   ringing    amount = 0..1: leftover waves beside the outline, found by themselves and taken out (waves.py)
+  halo       amount = 0..1: false rings around satellites and around their shadows on the planet (halo.py);  at=X/Y or X/Y+X/Y...: also around these places of the picture, px from the upper left corner
   limb       amount = 0..1: brightness towards the limb rebuilt from the scattering law (falloff.py); takes out wide bands along the limb; only when asked for
   color, saturation, satellites, gamma, dither: only for the picture to look at (tone.py)
-Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again in the window), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  The linear data stay in the files of render.py
+Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again in the window), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  linear.fits (only with image=...+fits).  The linear data before all steps stay in the files of render.py
 Chosen by hand: GENTLE, STEEP, BESIDE, SOFT, LOCAL, AROUND, WORTH, MOST, ROLL (below)"""
 import sys, os, json, math, time, numpy as np, torch
 sys.path[:] = ['scripts/fast', 'scripts'] + [q for q in sys.path if q not in ('scripts/fast', 'scripts')]          # always in this order
@@ -40,12 +41,15 @@ def hard(x, lod, step):          # where hard edges are: brightness steps higher
     r = .75*lod; h = pool(x, r) - pool(x, r, -1); h2 = pool(x, 2*r) - pool(x, 2*r, -1); return smooth(h/step - 1)*smooth((GENTLE - h2/h.clamp(min=1e-9))/.3) > 0          # a slope that goes on is no edge
 def spread(v, sg):          # Gaussian mean, sg in px
     n = 2*int(3*sg) + 1; t = torch.arange(n, device=dev, dtype=v.dtype) - n//2; g = torch.exp(-.5*(t/sg)**2); g = g/g.sum(); q = torch.nn.functional.pad(v[None, None], (n//2,)*4, mode='reflect'); return torch.nn.functional.conv2d(torch.nn.functional.conv2d(q, g[None, None, :, None]), g[None, None, None, :])[0, 0]
-IMAGES = dict(png16=('png', 16), png8=('png', 8), jpg=('jpg', 8))
+IMAGES = dict(png16=('png', 16), tif16=('tif', 16), png8=('png', 8), jpg=('jpg', 8))
 def write(P, o, p):          # picture to look at, p: 0..1, RGB; P.image: kind of file
-    import cv2; e, n = IMAGES[getattr(P, 'image', 'png16')]; m = 2**n - 1; f = f'{o}{tone.tag(P)}.{e}'; assert cv2.imwrite(f, (np.clip(p, 0, 1)*m + .5).astype(np.uint16 if n == 16 else np.uint8)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444] if e == 'jpg' else []), f'{f} could not be written'; return f
+    import cv2; e, n = IMAGES[getattr(P, 'image', 'png16').removesuffix('+fits')]; m = 2**n - 1; f = f'{o}{tone.tag(P)}.{e}'; assert cv2.imwrite(f, (np.clip(p, 0, 1)*m + .5).astype(np.uint16 if n == 16 else np.uint8)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444] if e == 'jpg' else []), f'{f} could not be written'; return f
+def linear(P, o, v):          # image=...+fits: the picture after all steps but colour, saturation, satellites' brightness, curve and grain; v: (R G B, H, W)
+    if not getattr(P, 'image', '').endswith('+fits'): return
+    h = fits.Header(); h['CONTENT'] = ('linear brightness', 'no curve, colours as the camera gave them'); h['CTYPE3'] = ('RGB', 'planes: red, green, blue'); h['PIXSCALE'] = (round(float(P.pix), 6), 'arcsec per pixel'); fits.writeto(o + 'linear.fits', np.asarray(v, np.float32), h, overwrite=True)
 def existing(P, name):          # -> files of an earlier result with this name.  Finished renders are never replaced
     import glob
-    if isinstance(P, Moon): assert name != P.name, f'{name} is the name of a finished picture, choose another'; return sorted(f for t in ('recipe.json', 'contrast.png', 'asinh.*', 'gamma*') for f in glob.glob(f'out/post_{glob.escape(name)}_{t}'))
+    if isinstance(P, Moon): assert name != P.name, f'{name} is the name of a finished picture, choose another'; return sorted(f for t in ('recipe.json', 'contrast.png', 'linear.fits', 'asinh.*', 'gamma*') for f in glob.glob(f'out/post_{glob.escape(name)}_{t}'))
     a = sorted(glob.glob(f'out/post_{glob.escape(name)}_n{P.budget:g}_*')); b = sorted(glob.glob(f'out/s15/{glob.escape(name)}_n{P.budget:g}_*')); assert name != P.name and (a or not b), f'{name} is the name of a finished render, choose another'; return a
 class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W), linear, on the fine grid
     def __init__(s, name, budget=.44):
@@ -66,7 +70,7 @@ class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W)
         p = s.parts[c]; F = s.F; q = torch.zeros(*D.shape[:-2], p.Hf*F, p.Wf*F, dtype=f64, device=dev); cut = (..., slice(p.py*F, (p.py + p.H)*F), slice(p.px*F, (p.px + p.W)*F)); q[cut] = D
         k = torch.hypot(torch.fft.fftfreq(p.Hf*F, device=dev, dtype=f64)[:, None], torch.fft.rfftfreq(p.Wf*F, device=dev, dtype=f64)[None])*F; return torch.fft.irfft2(torch.fft.rfft2(q)*w(k), s=q.shape[-2:])[cut]
     def out(s, name):          # -> start of the file names
-        o = f'out/post_{name}_n{s.budget:g}_'; write(s, o, tone.picture(s) if len(s.cols) == 3 else tone.grained(s, tone.curve(s, np.moveaxis(np.repeat(s.v.cpu().numpy(), 3, 0), 0, -1), *tone.scale(s, np.repeat(s.first_.cpu().numpy(), 3, 0))))); return o
+        o = f'out/post_{name}_n{s.budget:g}_'; write(s, o, tone.picture(s) if len(s.cols) == 3 else tone.grained(s, tone.curve(s, np.moveaxis(np.repeat(s.v.cpu().numpy(), 3, 0), 0, -1), *tone.scale(s, np.repeat(s.first_.cpu().numpy(), 3, 0))))); linear(s, o, np.repeat(s.v.cpu().numpy(), 3 if len(s.cols) == 1 else 1, 0)); return o
     def coarse(s):          # {colour: all, even, odd} in camera pixels, as in the files of render.py
         F = s.F; V = torch.cat([s.v[None], s.half]); k = torch.tensor([.25, .5, .25], device=dev, dtype=f64); q = V.reshape(-1, 1, *V.shape[-2:]); q = torch.nn.functional.conv2d(torch.nn.functional.pad(q, (1, 1, 1, 1), mode='replicate'), (k[:, None]*k[None])[None, None])[..., ::2, ::2] if F == 2 else q[..., ::F, ::F]
         q = q.reshape(3, len(s.cols), *[n//F for n in V.shape[-2:]]).cpu().numpy().astype(np.float32); return {c: q[:, i] for i, c in enumerate(s.cols)}
@@ -89,7 +93,7 @@ class Moon:          # whole-frame Moon: v = brightness of moonfinal.py; the cor
     def noise(s, i): return s.grain(((s.half[0, 0] - s.half[1, 0])/2).cpu().numpy(), s.quiet.cpu().numpy(), s.top)
     def out(s, name):
         import cv2; D = (s.v[0] - s.old).cpu().numpy(); f = [f'{q}/final_moon_full_{s.name}_linear.fits' for q in ('out/s15', 'out')]; f = f[0] if os.path.exists(f[0]) else f[1]; a = fits.getdata(f).astype(np.float64); h, w = a.shape[1:]; L = s.old.cpu().numpy(); g = a[1]; b = min(((float(np.std((g - L[y:y + h, x:x + w])[::7, ::7])), y, x) for y in range(0, s.H - h + 1, 4) for x in range(0, s.W - w + 1, 4))); assert b[0] < .2*float(np.std(g[::7, ::7])), f'{f} does not belong to moon_{s.name}.npz'; a = np.maximum(a + D[b[1]:b[1] + h, b[2]:b[2] + w], 0)
-        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); write(s, o, tone.grained(s, show.curve(v, 1., top) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top)))
+        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); write(s, o, tone.grained(s, show.curve(v, 1., top) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top))); linear(s, o, a)
         return o
     def check(s, name):
         s.win = None; t = f'{name}_check{os.getpid()}'; f = f'data/scratch_s16/moon_{t}.npz'; b = s.I['bands']['G']; I = dict(D=s.I['D'], eps=s.I['eps'], pix=s.I['pix'], bands={c: tuple(b) for c in 'RGB'}, planet=None, mono=True)
@@ -160,14 +164,39 @@ def compare(P, T, I, out, title, asked=None):          # contrast and noise agai
     if asked: [a.axvline(asked, color=ink, lw=1, ls=':') for a in ax]; ax[1].annotate(f'boosted down to {asked:.2f}"', (asked, 0), xycoords=('data', 'axes fraction'), xytext=(-6, 8), textcoords='offset points', ha='right')
     ax[1].xaxis.set_major_locator(tk.FixedLocator([v for v in (.1, .15, .2, .3, .4, .5, .6, .7, .8, 1, 1.5, 2, 3, 4, 5, 7, 10, 15, 20) if lo < v < hi])); ax[1].xaxis.set_major_formatter(tk.FuncFormatter(lambda v, _: f'{v:g}"')); ax[1].xaxis.set_minor_locator(tk.NullLocator()); ax[1].set_xlabel('size of the detail: one bright and one dark line together (arcsec), finer to the right; shaded: beyond the telescope\'s limit')
     contrast.names_beside(fig, todo, math.log(hi), math.log(lo), ink, 10); fig.savefig(out, dpi=140, bbox_inches='tight', facecolor=fig.get_facecolor()); plt.close(fig); print(f'   wrote {out}')
-STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'limb': step_limb, **tone.STEPS}
+def spots(P, at=None):          # [(name, y, x, on the planet?)], px of the fine grid
+    import points; F = P.F; o = [(t.get('name') or 'satellite', t.get('kind', 'sky'), (t['y'] + .5)*F - .5, (t['x'] + .5)*F - .5) for t in (P.I.get('motion') or {}).get('sats') or []]
+    if P.dist is None: return []
+    for y, x, _ in tone.places(P):
+        if all(math.hypot(y - q[2], x - q[3]) > 1.5*P.lod for q in o): o.append(('satellite', 'sky', float(y), float(x)))
+    for q in str(at).split('+') if at else []: x, y = map(float, q.split('/')); o.append((f'place {x:g}/{y:g}', 'given', y, x))
+    return [q for q in o if 0 < q[2] < P.v.shape[1] - 1 and 0 < q[3] < P.v.shape[2] - 1]
+def step_halo(P, amount=1., at=None):          # false rings around satellites and their shadows: halo.py; every colour on its own, the place from green
+    import halo; S = spots(P, at); T = []; H, W = P.v.shape[1:]
+    if not S: return 'left unchanged: no satellites known in this picture'
+    V = P.v.cpu().numpy(); gi = P.cols.index('G'); g0 = P.I['bands']['G'][0]; e = hard(P.v[gi], P.lod, STEEP/100*P.top); on = (P.dist > 0).cpu().numpy(); yy, xx = np.mgrid[:H, :W]; at_ = [halo.centre(V[gi], y, x, P.lod) for _, _, y, x in S]; dist = [np.hypot(yy - y, xx - x) for y, x in at_]; e = e.cpu().numpy(); new = V.copy()
+    for d in dist: e[d < 1.6*P.lod] = False          # the spots themselves are no edges of the planet
+    out = ndi.distance_transform_edt(~e) if e.any() else np.full((H, W), 1e9); inner, outer = ndi.distance_transform_edt(on), ndi.distance_transform_edt(~on)          # the correction ends smoothly at the outline
+    for j, (name, kind, _, _) in enumerate(S):
+        y, x = at_[j]; here = on[int(round(y)), int(round(x))] if kind in ('front', 'shadow', 'given') else False; a = []; q = {'front': f'{name}, in front of the planet', 'shadow': f'shadow of {name}'}.get(kind, name)
+        for i, c in enumerate(P.cols):
+            l = P.lod*P.I['bands'][c][0]/g0; bad = (out < halo.CLEAR*l) | (on != here if here else outer < halo.CLEAR*l) & (dist[j] > 1.6*l)
+            for m in range(len(S)):
+                if m != j: bad = bad | (dist[m] < 1.6*l) & (dist[j] > 1.2*l)
+            s, f, r = halo.ring(V[i], y, x, l, bad, None if not here else float((P.I.get('motion') or {}).get('tilt') or 0.))
+            if f is None: a.append(f'{c} left ({r["why"]})'); continue
+            new[(i, *s)] += float(amount)*f*halo.ease((inner if here else outer)[s]/(.5*l) + (dist[j][s] < 1.6*l)*(not here)); ref = r['level'] if here else r['spot']; a.append(f'{c} {100*r["ring"]/ref:+.1f} %' if abs(ref) > 0 else c)
+        T.append(f'{q} (x {x:.0f}, y {y:.0f}): strongest ring ' + ', '.join(a) + (' of the brightness there' if here else ' of the satellite'))
+    old = P.v; n = torch.as_tensor(new, device=dev); n = torch.where(old >= 0, n.clamp(min=0), n); P.half = P.half + (n - old); P.v = n
+    return ('taken out:' if bool((n != old).any()) else 'left unchanged:') + '\n   ' + '\n   '.join(T)
+STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'halo': step_halo, 'limb': step_limb, **tone.STEPS}
 def run(P, steps, name, log=print):          # steps: [(step, parameters)]
     R = []
     for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
     o = P.out(name); json.dump(dict(source=P.name, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
 if __name__ == '__main__':
-    torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); opt = dict(v.split('=') for v in a if v.startswith(('image=', 'overwrite='))); a = [v for v in a if not v.startswith(('name=', 'image=', 'overwrite='))]; assert opt.get('image', 'png16') in IMAGES, 'image: ' + ', '.join(IMAGES)
+    torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); opt = dict(v.split('=') for v in a if v.startswith(('image=', 'overwrite='))); a = [v for v in a if not v.startswith(('name=', 'image=', 'overwrite='))]; assert opt.get('image', 'png16').removesuffix('+fits') in IMAGES, 'image: ' + ', '.join(IMAGES) + ', each also with +fits'
     top = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if not os.path.isdir('out/s15') and os.path.isdir(top + '/out/s15'): os.chdir(top)          # started from another folder
     a = [v for v in a if v != 'gui']
@@ -184,7 +213,7 @@ if __name__ == '__main__':
     if a[0] == 'moon': n = a[1]; P = Moon(n, a[2]); a = a[2:]
     else: n, b = (a[0].split(':') + ['0.44'])[:2]; P = Planet(n, float(b))
     if a[1:] == ['browser']: import gui; gui.serve(P); sys.exit()
-    st = [parse(v) for v in a[1:]] or [('contrast', {}), ('ringing', {})]; name = name or n + '_post'; P.image = opt.get('image', 'png16')
+    st = [parse(v) for v in a[1:]] or [('contrast', {}), ('ringing', {}), ('halo', {})]; name = name or n + '_post'; P.image = opt.get('image', 'png16')
     try: there = existing(P, name)
     except AssertionError as e: sys.exit(f'Nothing written: {e}')
     if there and opt.get('overwrite') != '1':

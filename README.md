@@ -10,7 +10,7 @@ derotation and post-processing (`contrast ringing limb`). Non-linear brightness 
 ![Saturn with Enceladus and Tethys](images/saturn_satellites.png)
 
 *The same captures solved again on 2026-12-29, with both satellites followed on their calculated ways: Enceladus (magnitude 11.7) and Tethys (10.2). **Both are shown 12 times brighter than they are**
-(`contrast ringing limb satellites:boost=12`), Saturn is unchanged. Enceladus is so faint that its yellow colour is not reliable. Non-linear brightness (asinh), without fine grain.*
+(`contrast ringing halo limb satellites:boost=12`), Saturn is unchanged. Enceladus is so faint that its yellow colour is not reliable. Non-linear brightness (asinh), without fine grain.*
 
 ## Purpose
 
@@ -95,7 +95,7 @@ TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 .venv/bin/python scripts/fast/physics.py RUN scripts/fast/TARGET.json
 # 7. optional: post-processing, in a window with sliders or as a chain of steps
 .venv/bin/python scripts/fast/post.py
-.venv/bin/python scripts/fast/post.py PICTURE contrast ringing color saturation:amount=1.5 name=NEW
+.venv/bin/python scripts/fast/post.py PICTURE contrast ringing halo color saturation:amount=1.5 name=NEW
 ```
 
 Results: step 2 writes `data/fast_RUN.npz` and `out/advice_RUN.txt` (what to do better next time), step 4 `out/s15/PICTURE_n0.44_asinh.png` and the contrast plot, step 5 `out/final_jupiter_PICTURE_n0.44_asinh.png`,
@@ -171,6 +171,7 @@ It works for planets in three colours. For the Moon use the terminal (below).
 | **Open...** (Ctrl+O) | | choose another picture |
 | **Contrast boost** | 0-1, 1 | puts back contrast that the smoothing of the solver took away. It comes from the frames, and only for detail that is clearly stronger than the noise. 0: off, 1: all that was lost |
 | **Remove ringing** | 0-1, 1 | takes out faint waves that run beside the outline of globe and rings. Cleans the sky; on the disk it does little |
+| **Remove rings around satellites** | 0-1, 1 | takes out the false dark or bright rings (ringing at the telescope's limit) around satellites, also in front of the planet, and around their shadows on it. The spot itself and all detail that is not a ring around it stay. Does nothing if no satellite is known |
 | **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Where the wide correction does not hold (Jupiter), it only takes out a narrow bright rim just inside the sunlit limb, if there is one. Does nothing where the law does not fit the limb |
 | **Color** (list) | as in the finished picture | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
 | **Saturation** | 0-3, 1 | strength of the colours; brightness stays. 0: grey, 1: unchanged |
@@ -183,24 +184,46 @@ It works for planets in three colours. For the Moon use the terminal (below).
 | **Before (hold)** | | shows the picture without any step while held |
 | **Reset** | | all controls back to their defaults |
 | **Fit** | | whole picture in the window |
-| File type | PNG 16 bit | PNG 16 bit (best for further editing), PNG 8 bit, JPEG 8 bit at quality 100 |
+| **A-**, **A+** (Ctrl - and Ctrl +) | automatic | size of text and controls, kept for the next time. Ctrl 0: automatic again |
+| File type | PNG 16 bit | PNG or TIFF with 16 bit (best for further editing), PNG 8 bit, JPEG 8 bit at quality 100. *And linear FITS*: also the data with linear brightness, after the *Detail* sliders, for measuring |
 
 - **One slider back to its default:** double click or right click on it. Arrow keys move the slider used last.
 - **In the picture:** mouse wheel zooms, dragging moves, double click fits.
 - The text below **Save** says what every step did, with numbers.
 - Color, saturation, satellites, brightness and grain are for the eye. Do not measure on such a picture.
 
+**Sharp window on a 4K screen.** Text and controls follow the resolution of the screen; **A-** and **A+** change them. If the text still looks coarse:
+
+1. *Bitmap fonts.* The Python that `uv` installed before December 2026 cannot draw smooth text. This prints `xft` if yours can, `x11` if not:
+   ```bash
+   .venv/bin/python -c "import tkinter; print(tkinter.Tk().tk.call('::tk::pkgconfig', 'get', 'fontsystem'))"
+   ```
+   If it prints `x11`, get a newer build, then test again:
+   ```bash
+   uv self update
+   uv python install --reinstall 3.12
+   ```
+   If it still prints `x11`, make `.venv` again (`uv venv --clear --python 3.12 .venv` and the two `uv pip` lines of the installation).
+2. *Windows enlarges the window* (WSL2 with a display scaling of 200 % or more). The program says so when it starts. Put this into the file `.wslgconfig` in your Windows user folder, then run `wsl --shutdown` in Windows, which ends everything that runs in WSL:
+   ```ini
+   [system-distro-env]
+   WESTON_RDP_HI_DPI_SCALING=false
+   ```
+   This setting comes from reports of other users and was not tested here.
+3. The browser page is always sharp:
+
 **In the browser:** `post.py PICTURE browser` shows a similar page at `http://127.0.0.1:8765`, for computers without Tk. It can be reached from the same computer only.
 
 ### In the terminal
 
 ```bash
-.venv/bin/python scripts/fast/post.py PICTURE contrast ringing color saturation:amount=1.5 name=NEW image=jpg
+.venv/bin/python scripts/fast/post.py PICTURE contrast ringing halo color saturation:amount=1.5 name=NEW image=jpg
 .venv/bin/python scripts/fast/post.py moon NAME SETTINGS.json contrast name=NEW
 ```
 
-The steps are those of the window: `contrast`, `ringing`, `limb`, `color` (`to=published`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
-`gamma` (`value`), `dither` (`amount`, `size`). `image` is `png16`, `png8` or `jpg`. Without a value: saturation 1.25, satellites x 10, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
+The steps are those of the window: `contrast`, `ringing`, `halo` (rings around satellites), `limb`, `color` (`to=published`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
+`gamma` (`value`), `dither` (`amount`, `size`). `halo:at=X/Y` also cleans around a place that you give, in px from the upper left corner (`X/Y+X/Y` for several), for a satellite or shadow that the program does not know.
+`image` is `png16`, `tif16`, `png8` or `jpg`; `image=tif16+fits` also writes the linear data. Without a value: saturation 1.25, satellites x 10, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
 The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain.py`. Besides picture and recipe, this writes a plot of the measured contrast before and after.
 
 ## Faint satellites
@@ -277,7 +300,7 @@ sending only the bodies' numbers and the time), the shadow from the line Sun - s
 picture agree better with that. How bright or dark they are comes from the frames alone.
 
 A small bright satellite in front of the globe gets a faint dark ring (about 3-6 % of the globe's brightness), and a dark shadow a bright one: ringing at the telescope's resolution limit, not an effect
-of the derotation (a solution from one minute without it shows the same ring).
+of the derotation (a solution from one minute without it shows the same ring). The step `halo` of the post-processing takes it out.
 
 Not modelled: shadows of satellites on the rings, satellites behind the rings, and the field rotation of an alt-azimuth mount.
 

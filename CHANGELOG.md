@@ -1,5 +1,12 @@
 # Change log
 
+## 2026-12-29, rings around satellites, sharper window
+
+### Added
+- Post-processing step `halo` and slider **Remove rings around satellites** (`halo.py`), on by default: false rings around satellites, in the sky or in front of the planet, and around their shadows.
+- 16-bit TIFF and linear FITS files from the window and from `post.py` (`image=tif16`, `image=png16+fits`).
+- The window follows the resolution of the screen (4K); **A-**, **A+** change the size of its text. It says when an old Python or Windows blurs it.
+
 ## 2026-12-29, satellites and shadows in front of the planet
 
 ### Added
