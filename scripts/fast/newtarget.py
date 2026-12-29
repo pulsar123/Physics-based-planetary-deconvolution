@@ -120,6 +120,7 @@ if __name__ == '__main__':
     # captures are aligned to the first one by solve.py: its window counts
     w = win or out[0][1]; assert w is not None, 'the object is larger than the sensor: name a piece of it with --window y0,x0,H,W'
     night = same_night(opt['--night'], opt['--settings'], [float(opt[v]) for v in ('--D', '--eps', '--pix')]) if opt['--night'] else {}
+    faint_moons = lambda: __import__('faint').MOONS
     if opt['--planet']:
         name, _, when = opt['--planet'].partition('@'); assert when or 'middle' in out[0][0], 'no start time found next to the capture: name it, --planet uranus@2026-11-21T02:15:00'
         name = name.lower(); when = when or out[0][0]['middle']; nor = float(opt['--north']) if opt['--north'] else None; sys.path.insert(0, 'scripts'); import ephem; geo = ephem.geometry(name, when); lod_ = math.degrees(535e-9/float(opt['--D']))*3600; small = geo['ang_radius_arcsec'] < 7.6*lod_ and geo['ang_radius_arcsec']*(1 - math.cos(math.radians(geo['phase']))) < .06*lod_          # small and fully lit
@@ -135,7 +136,12 @@ if __name__ == '__main__':
             elif way > shows: sys.exit(f'WHICH WAY IS NORTH?  The program could not find it: {q["why"]}.  {name.capitalize()} turns by {way:.0f} px during the capture, enough to blur the finest detail.  Give a rough direction of celestial north in the picture, degrees clockwise from up: --north 0 (up), 90 (right), 180 (down), 270 (left).  30 degrees are good enough, it is fine-tuned later.  Or --derotate off.  The steps done so far are kept')
             else: print(f'direction of north: not found ({q["why"]}), and not needed: {name} turns by {way:.1f} px during the capture, {shows:.1f} px would show')
         if small: night['disk'] = planet_disk(name, when, float(opt['--pix']), nor); print('size of the planet:', night['disk'])          # large planets show enough detail to find the blur themselves
-        if opt['--derotate'] != 'off' and name: night['derotate'] = dict(planet=name, utc=when, mirror=mir, **turn); print('the picture will be derotated:' if turn or name == 'saturn' else 'no derotation unless solve.py finds the direction:', night['derotate'])
+        if opt['--derotate'] != 'off' and name: night['derotate'] = dict(planet=name, utc=when, mirror=mir, **turn)
+        if opt['--derotate'] != 'off' and name and name in faint_moons():          # satellites and their shadows move differently from the clouds: their ways come from the ephemeris
+            import transits; c_ = out[0][0]; lo_ = min(q.get('start', 0.) for q, _ in out); hi_ = max(q.get('start', 0.) + q['dt']*q['frames']/1000 for q, _ in out); m_ = c_.get('start', 0.) + c_['dt']*c_['frames']/2000
+            try: night['derotate']['moons'] = [q for q in transits.tracks(name, when, m_ - lo_, hi_ - m_) if q['size'] > .02]; print('\n'.join(transits.say(night['derotate']['moons'], hi_ - lo_)) or f'no satellite or shadow in front of {name}')
+            except (OSError, AssertionError) as e: print(f'WARNING: no answer from JPL Horizons ({e}): if a satellite or a shadow crosses {name}, it will be blurred.  Do this step again with the internet')
+        if opt['--derotate'] != 'off' and name: print('the picture will be derotated:' if turn or name == 'saturn' else 'no derotation unless solve.py finds the direction:', {k: v for k, v in night['derotate'].items() if k != 'moons'})
     b_ = {tuple(v) for v in bands.values()}; assert len(b_) < 2, f'captures through different filters: one settings file per filter ({bands})'; assert len({c['bayer'] == 'MMMM' for c, _ in out}) == 1, 'cameras with and without colour filters: one settings file each'
     b_ = {} if not b_ else dict(band=list(next(iter(b_)))) if out[0][0]['bayer'] == 'MMMM' else dict(band=list(next(iter(b_))), bands={k: list(next(iter(b_))) for k in '012'})
     checklist([c for c, _ in out], opt, caps[0][1], mir, night.get('derotate', {}) if night.get('derotate', {}).get('tilt') is not None else None); [c.pop('from_', None) for c, _ in out]

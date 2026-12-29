@@ -77,7 +77,15 @@ class Moving:
     def __init__(s, g, geo, times, sats=()):
         s.g, s.geo, s.t, s.sats = g, geo, np.asarray(times, float), list(sats); s.n = len(s.t); s.maps = None; s.S = None; s.power = {}; sh = (g.Hf, g.Wf); s.ky = torch.fft.fftfreq(g.Hf, device=dev, dtype=f64)[:, None]; s.kx = torch.fft.rfftfreq(g.Wf, device=dev, dtype=f64)[None]
         if geo is not None and geo.rate: s.build(sh)
-        if s.sats: yy, xx = torch.meshgrid(torch.arange(sh[0], device=dev, dtype=f64), torch.arange(sh[1], device=dev, dtype=f64), indexing='ij'); s.win = [((q.reach + 1.5*fm.UNIT - torch.hypot(yy - g.py - q.at(0.)[0], xx - g.px - q.at(0.)[1]))/3/fm.UNIT).clamp(0, 1) for q in s.sats]; s.win = [w*w*(3 - 2*w) for w in s.win]
+        if s.sats: yy, xx = torch.meshgrid(torch.arange(sh[0], device=dev, dtype=f64), torch.arange(sh[1], device=dev, dtype=f64), indexing='ij'); s.win = [((q.reach + 1.5*fm.UNIT - torch.hypot(yy - g.py - q.at(0.)[0], xx - g.px - q.at(0.)[1]))/3/fm.UNIT).clamp(0, 1) for q in s.sats]; s.win = [w*w*(3 - 2*w) for w in s.win]; s.beds = [None]*len(s.sats); s.fence(sh, yy, xx) if any(q.kind != 'sky' for q in s.sats) else None
+    def fence(s, sh, yy, xx):     # what is lifted out of the globe ends before the limb, the rings and their shadow: these edges stay where they are, and a piece of them must not travel with the spot
+        if s.geo is None: return
+        G = s.geo.pixels(sh); U = fm.UNIT; far = np.minimum(np.where(G.bare, G.d, 0.), s.geo.apart(sh, s.FINE) if (~G.bare & (G.d > 3*U)).any() else 1e9); s.open = torch.as_tensor(np.where(G.bare, far, 0.), device=dev); a = ((s.open/U - .5)/2.5).clamp(0, 1); a = a*a*(3 - 2*a)
+        for i, q in enumerate(s.sats):
+            if q.kind != 'sky': s.win[i] = s.win[i]*a; s.beds[i] = s.bed(q, yy, xx)
+    def bed(s, q, yy, xx):        # what a satellite before the globe, or its shadow, hides: a curved surface through the pixels around it -> (its functions on the picture, the pixels used, solution)
+        y, x = q.at(0.)[0] + s.g.py, q.at(0.)[1] + s.g.px; r = torch.hypot(yy - y, xx - x); on = (r > q.reach) & (r < q.reach + 9*fm.UNIT); bare = s.open > 4*fm.UNIT; on = on & bare if int((on & bare).sum()) > 40 else on
+        u, v = (yy - y)/q.reach, (xx - x)/q.reach; F = torch.stack([torch.ones_like(u), u, v, u*u, u*v, v*v]); i = torch.nonzero(on.reshape(-1))[:, 0]; M = F.reshape(6, -1)[:, i]; return F*(r < 3*q.reach), i, torch.linalg.solve(M @ M.T + 1e-6*len(i)*torch.eye(6, device=dev, dtype=f64), M)
     HID = property(lambda s: (1.0*fm.UNIT, 3.0*fm.UNIT))              # px from a ring or a shadow on the globe: the same (a sharp dark edge has a fixed rim in every deconvolved picture; it must not travel with the clouds)
     def build(s, sh):
         import scipy.sparse as sp; U = fm.UNIT; up_ = lambda a: torch.sparse_csr_tensor(torch.as_tensor(a.indptr, dtype=torch.int32), torch.as_tensor(a.indices, dtype=torch.int32), torch.as_tensor(a.data), a.shape, dtype=f64); G = s.geo.pixels(sh); lo, hi = s.LIMB; m = (G.bare & (G.d > 0)) | ((G.d <= 0) & (G.d > -4*U) & ~G.gl.ringzone(*ls.sky2body(sh, G.p, G.tilt, G.gl.pol), .03)); s.px = torch.as_tensor(np.nonzero(m.ravel())[0], device=dev); bare = G.bare.astype(float); from scipy import ndimage as ndi; step = lambda q: (lambda a: a*a*(3 - 2*a))(np.clip((q - lo)/(hi - lo), 0, 1)); om = G.speed(G.lat[m]); own = step(G.d[m])*G.bare[m]
@@ -113,7 +121,14 @@ class Moving:
         s.bg = [None]*len(s.sats)
         if s.sats:
             z = x.double()
-            for i, w in enumerate(s.win): rim = ((w > 0) & (w < .5)); s.bg[i] = float(z[rim].median()) if bool(rim.any()) else 0.0
+            for i, w in enumerate(s.win):
+                if s.beds[i] is not None: F, j, K = s.beds[i]; s.bg[i] = torch.einsum('k,kyx->yx', K @ z.reshape(-1)[j], F); continue
+                rim = ((w > 0) & (w < .5)); s.bg[i] = float(z[rim].median()) if bool(rim.any()) else 0.0
+            s.dark = [None]*len(s.sats); m = None
+            for i, q in enumerate(s.sats):          # a shadow takes the same share of the light everywhere: where the globe is darker it is weaker
+                if q.kind == 'shadow':
+                    if m is None: m = torch.fft.irfft2(torch.fft.rfft2(s.without(z))*torch.exp(-2*(math.pi*6*fm.UNIT/2.3548)**2*(s.ky**2 + s.kx**2)), s=z.shape)
+                    p = torch.as_tensor(np.array([q.at(t) for t in (0., *s.t)]), device=dev) + torch.tensor([s.g.py, s.g.px], device=dev, dtype=f64); l = torch.nn.functional.grid_sample(m[None, None], torch.stack([p[:, 1]/(z.shape[1] - 1)*2 - 1, p[:, 0]/(z.shape[0] - 1)*2 - 1], -1)[None, None], align_corners=True)[0, 0, 0]; s.dark[i] = (l[1:]/l[0].clamp(min=1e-9)).clamp(.2, 5.)
         if s.maps: s.xs = s.without(x.double()).reshape(-1); s.S = s.smooth(s.xs.view(x.shape)); Sg = torch.zeros(s.g.Hf*s.g.Wf, device=dev, dtype=f64); Sg[s.px] = s.S; Sg[Sg == 0] = float(s.S.median()); s.Sg = Sg
         return s
     def clouds(s, x): return x.double()*s.inner          # the picture without the surroundings of the limb: the law of the clouds (solve.expected) does not hold for it
@@ -153,7 +168,7 @@ class Moving:
     def through_S(s, gS):         # transpose of dS/dx
         with torch.enable_grad(): v = s.xs.view(s.g.Hf, s.g.Wf).clone().requires_grad_(True); return torch.autograd.grad(s.smooth(v), v, gS)[0].detach()
     def phase(s, i, ks):          # shift of satellite i from the reference moment to the slots ks, as a factor of the spectrum
-        a = np.array(s.sats[i].at(0.)); d = torch.as_tensor(np.array([np.array(s.sats[i].at(s.t[k])) - a for k in ks]), device=dev); return torch.exp(-2j*math.pi*(s.ky[None]*d[:, 0, None, None] + s.kx[None]*d[:, 1, None, None]))
+        a = np.array(s.sats[i].at(0.)); d = torch.as_tensor(np.array([np.array(s.sats[i].at(s.t[k])) - a for k in ks]), device=dev); f = getattr(s, 'dark', None); f = 1. if f is None or f[i] is None else f[i][torch.as_tensor(np.asarray(ks), device=dev)][:, None, None]; return f*torch.exp(-2j*math.pi*(s.ky[None]*d[:, 0, None, None] + s.kx[None]*d[:, 1, None, None]))
     def spectra(s, x, ks=None, lin=False):   # picture (full grid) -> its spectrum in every slot (n, Hh, qc), same units as Grid.toq(rfft2(x)); ks: only these slots; lin: x is a small change of the last picture
         g = s.g; x = x.double(); lin or s.renew(x); ks = list(range(s.n)) if ks is None else list(ks); o = []; bg = [0.]*len(s.sats) if lin else s.bg; m = s.without(x, bg); P = [torch.fft.rfft2(w*(x - b)) for w, b in zip(s.win if s.sats else [], bg)]
         for c in s.parts(ks):

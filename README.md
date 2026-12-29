@@ -7,6 +7,11 @@ Sharp images of planets from raw video frames, by modelling everything that blur
 *Saturn on 2026-11-20 with a 200 mm telescope, made by this code (version of 2026-12-28) from 95 000 raw frames, with
 derotation and post-processing (`contrast ringing limb`). Non-linear brightness (asinh), with the optional fine grain, which is made by the computer. The dot at the lower right is a satellite.*
 
+![Saturn with Enceladus and Tethys](images/saturn_satellites.png)
+
+*The same captures solved again on 2026-12-29, with both satellites followed on their calculated ways: Enceladus (magnitude 11.7) and Tethys (10.2). **Both are shown 12 times brighter than they are**
+(`contrast ringing limb satellites:boost=12`), Saturn is unchanged. Enceladus is so faint that its yellow colour is not reliable. Non-linear brightness (asinh), without fine grain.*
+
 ## Purpose
 
 Lucky-imaging programs stack the best frames and then sharpen the stack with an estimated blur. This code works on
@@ -265,9 +270,16 @@ laboratory notes that are not part of this repository. Changes between versions:
 | Camera | photon noise, gain, read noise with a tail of noisier reads, black level, clipping at zero, white-balance factors, 8-bit rounding |
 | Camera | the hot-pixel filter inside the camera, which changes about 15 % of all pixels |
 | Camera | Bayer mosaic and pixel size: every raw pixel is used where it is, without colour interpolation |
-| Target | rotation of the globe during the captures, with the jets of Jupiter and Saturn; motion of satellites |
+| Target | rotation of the globe during the captures, with the jets of Jupiter and Saturn; motion of satellites beside the planet and in front of it, and of their shadows on the globe |
 
-Not modelled: satellites and their shadows in front of the disk, and the field rotation of an alt-azimuth mount.
+**Satellites and shadows in front of the disk** move differently from the clouds under them. Step 1 calculates their ways (`transits.py`): places in space from JPL Horizons (asked once,
+sending only the bodies' numbers and the time), the shadow from the line Sun - satellite and the shape of the globe. Step 2 follows each of them only if frames that were not used for the
+picture agree better with that. How bright or dark they are comes from the frames alone.
+
+A small bright satellite in front of the globe gets a faint dark ring (about 3-6 % of the globe's brightness), and a dark shadow a bright one: ringing at the telescope's resolution limit, not an effect
+of the derotation (a solution from one minute without it shows the same ring).
+
+Not modelled: shadows of satellites on the rings, satellites behind the rings, and the field rotation of an alt-azimuth mount.
 
 ## Numerical methods and tricks
 

@@ -1,5 +1,13 @@
 # Change log
 
+## 2026-12-29, satellites and shadows in front of the planet
+
+### Added
+- **Satellites in front of the disk and their shadows on it are derotated on their own ways** (`transits.py`), at the same time as the clouds under them. Tested on a simulated Saturn with known truth and on a real
+  Saturn with Tethys and its shadow. Settings files made before do not have the ways: do step 1 again.
+- Known satellites beside the planet are looked for on their calculated ways, so fainter ones are found (signal/noise 5 instead of 8).
+- Picture of Saturn with Enceladus and Tethys (`images/saturn_satellites.png`).
+
 ## 2026-12-29, lessons of three captures from other observers
 
 ### Changed (needs your attention)

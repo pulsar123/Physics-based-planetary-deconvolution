@@ -12,10 +12,12 @@ from scipy import ndimage as ndi
 dev = 'cuda'; f64 = torch.float64; ZK, ZF, VMAX, MOVE, REST, EDGE, TILTED = 6.0, 8.0, 1.6/60, 6.0, .3, 3.0, 2.0          # signal/noise (orbit known, free), px per second, px between the first and the last slot, share of the light of a brighter moon whose track is near, degrees: equator seen closer to edge-on than this -> place says nothing about the orbit, straight tracks only (Jupiter); degrees: tilt of a moon's orbit against the equator
 class Sat:
     def __init__(s, y, x, vy=0., vx=0., geo=None, c=None, flux=0., z=0., reach=None): s.y, s.x, s.vy, s.vx, s.geo, s.c, s.flux, s.z, s.reach, s.halves = y, x, vy, vx, geo, c, flux, z, reach or 9.*fm.UNIT, (0., 0.)
+    kind, name, way = 'sky', '', None          # front: before the globe, shadow: a shadow on it; way: known way (times, px down, px right) relative to y, x (transits.py)
     def at(s, t):                 # place in the window (px) t seconds from the reference time
+        if s.way is not None: return s.y + float(np.interp(t, s.way[0], s.way[1])), s.x + float(np.interp(t, s.way[0], s.way[2]))
         if s.geo is None: return s.y + s.vy*t, s.x + s.vx*t
         dy, dx, _ = s.geo.orbit(s.y - s.c[0], s.x - s.c[1], t); return float(dy) + s.c[0], float(dx) + s.c[1]
-    def __repr__(s): a, b = s.at(-30.), s.at(30.); return f'y {s.y:.1f} x {s.x:.1f}, moving {b[0] - a[0]:+.2f} {b[1] - a[1]:+.2f} px/min' + (f', orbit {float(s.geo.orbit(s.y - s.c[0], s.x - s.c[1], 0.)[2])/1e3:.0f} thousand km' if s.geo is not None else ', free track') + f', signal/noise {s.z:.1f} (halves {s.halves[0]:.1f} {s.halves[1]:.1f}), light {s.flux:.0f}'
+    def __repr__(s): a, b = s.at(-30.), s.at(30.); return f'y {s.y:.1f} x {s.x:.1f}, moving {b[0] - a[0]:+.2f} {b[1] - a[1]:+.2f} px/min' + (f', way of {s.name}' if s.way is not None else f', orbit {float(s.geo.orbit(s.y - s.c[0], s.x - s.c[1], 0.)[2])/1e3:.0f} thousand km' if s.geo is not None else ', free track') + f', signal/noise {s.z:.1f} (halves {s.halves[0]:.1f} {s.halves[1]:.1f}), light {s.flux:.0f}'
 def sky(g, geo, x, gap=None):       # places outside the target (px of the full grid); target: globe and rings by geometry, or whatever is brighter than 3 % of the picture's bright parts
     import limbsmooth as ls; q = x.double().cpu().numpy(); gap = gap or 7.*fm.UNIT
     if geo is not None: u, v = ls.sky2body(q.shape, geo.p, geo.tilt, geo.gl.pol); m = (np.hypot(u, v/geo.gl.pol) < 1) | (geo.gl.ringzone(u, v) if geo.gl.rings else False)
@@ -92,8 +94,19 @@ class Search:
         return o
 def near(q, r, ts):               # smallest distance of two tracks (at the same time or not: a wing, or a trace left behind)
     a, b = [np.array([v.at(float(t)) for t in ts[::max(1, len(ts)//12)]]) for v in (q, r)]; return float(np.hypot(*(a[:, None] - b[None]).transpose(2, 0, 1)).min())
-def find(g, geo, move, X, ST, ts, log=print, most=8):
+SLIP, ZT = 4., 5.               # UNITs beside its calculated place; signal/noise that a satellite with a known way needs: one trial, not millions
+def follow(s, t, log):             # a satellite whose way is known (transits.py): only its light and a small error of its place are looked for -> Sat or None
+    d = np.array([t.at(float(v)) for v in s.ts]) - np.array(t.at(0.)); way = float(np.hypot(*(d[-1] - d[0]))); y0, x0 = t.y + s.g.py, t.x + s.g.px
+    if way*s.n/max(s.n - 1, 1) <= MOVE*fm.UNIT or not (0 <= y0 < s.a and 0 <= x0 < s.b): return None          # hardly moves (it stays part of the picture), or outside
+    dy, dx = [torch.as_tensor(d[:, i], device=dev)[:, None, None] for i in (0, 1)]; o, v = s.along(s.oy[None] + dy, s.ox[None] + dx); z = o/torch.sqrt((v*float(s.own(way*s.n/max(s.n - 1, 1)))).clamp(min=.02*s.full))*(v > .5*s.full)*s.good; sc = s.scatter(z); z = z/sc*(torch.hypot(s.oy - y0, s.ox - x0) < SLIP*fm.UNIT); i = int(z.argmax()); y, x = i//s.b, i % s.b
+    if float(z[y, x]) < .7*ZT: return None
+    def make(p): q = Sat(p[0] - s.g.py, p[1] - s.g.px, reach=t.reach); q.way, q.name = t.way, t.name; return q
+    q = s.finer(make, [float(y), float(x)], (.5, .5), float(sc[y, x])); return q if q.z > ZT and min(q.halves) > .35*q.z else None
+def find(g, geo, move, X, ST, ts, log=print, most=8, told=()):
     s = Search(g, geo, move, X, ST, ts); L = []; bad = 0
+    for t in told:
+        q = follow(s, t, log)
+        if q is not None: s.light(q); L.append(q); log(f'   satellite: {q}, {q.y - t.y:+.2f} {q.x - t.x:+.2f} px beside its calculated place')
     while len(L) < most and bad < 4:
         k, f = s.kepler() if geo is not None and abs(math.degrees(geo.gl.B)) >= EDGE else None, s.free(); k = k if k and k.z > ZK else None; f = f if f and f.z > ZF else None
         if not k and not f: break
