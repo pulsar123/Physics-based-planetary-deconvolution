@@ -14,6 +14,7 @@
 - **A program that still runs out of memory starts itself again with half the portions** (steps 1 and 3 to 7). Step 2 does so once its sampling stage is saved, and goes on from there.
 
 ### Fixed
+- Installation: the README forced the Python of the system, which is too old on Ubuntu 22.04. `uv` now brings Python 3.12.
 - Out of memory while registering frames of large sensors (12 megapixels on an 8 GB card, full HD on a small one). The positions are unchanged.
 - Fixed batch sizes in the search for satellites, the refraction measurement, the camera model and `faint.py --wide`.
 - `render.py` says so when the card is too small to draw the picture at double size.
