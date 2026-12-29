@@ -23,9 +23,10 @@ if len(sys.argv) < 3 and __name__ == '__main__': sys.exit(__doc__)
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
 from scipy import ndimage as ndi
 from astropy.io import fits
-import fmfbd as fm, zero, coarse, image, fade, show, psfmodel as pm, provenance as prov; from fmfbd import dev
+import memory, fmfbd as fm, zero, coarse, image, fade, show, psfmodel as pm, provenance as prov; from fmfbd import dev
 E = os.environ; t0 = time.time(); label = sys.argv[1]; BUD = [float(v) for v in sys.argv[2].split(',')]; name = sys.argv[3] if len(sys.argv) > 3 else label; prov.guard({f'data/fast_{label}.npz': 'statistics of all frames (solve.py)'}); Z = np.load(f'data/fast_{label}.npz'); before = json.loads(str(Z['inputs'])) if 'inputs' in Z.files else None
-H, W = [int(v) for v in Z['crop'][2:]]; py_, px_ = [int(v) for v in Z['pad']]; g = fm.Grid(H, W) if Z['x'].shape[1:] == (fm.Grid(H, W).Hf, fm.Grid(H, W).Wf) else fm.Grid(H, W, *Z['x'].shape[1:]); assert (g.py, g.px) == (py_, px_); g.open = 'mean_0' in Z.files; TGT = E.get('TGT', 'auto'); F = int(E.get('F', 2)); ITO = int(E.get('ITO', 4000)); nk = len(Z['tags']); use = [int(v) for v in E['CAPS'].split(',')] if E.get('CAPS') else range(nk); FMIN = float(E.get('FMIN', 1.0)); os.makedirs('out/s15', exist_ok=True); pix = float(Z['pix']) if 'pix' in Z.files else 0.1054
+H, W = [int(v) for v in Z['crop'][2:]]; py_, px_ = [int(v) for v in Z['pad']]; g = fm.Grid(H, W) if Z['x'].shape[1:] == (fm.Grid(H, W).Hf, fm.Grid(H, W).Wf) else fm.Grid(H, W, *Z['x'].shape[1:]); assert (g.py, g.px) == (py_, px_); g.open = 'mean_0' in Z.files; TGT = E.get('TGT', 'auto'); F = int(E.get('F', 2 if 3*200*4*g.Hf*g.Wf < .85*memory.limit() else 1));          # drawn twice as fine as the camera's grid; not when even one picture of that size would not fit
+ITO = int(E.get('ITO', 4000)); nk = len(Z['tags']); use = [int(v) for v in E['CAPS'].split(',')] if E.get('CAPS') else range(nk); FMIN = float(E.get('FMIN', 1.0)); os.makedirs('out/s15', exist_ok=True); pix = float(Z['pix']) if 'pix' in Z.files else 0.1054
 WHITE = [float(v) for v in E['WHITE'].split(',')] if E.get('WHITE') else [float(v) for v in Z['white']] if 'white' in Z.files else None; f64, c128 = torch.float64, torch.complex128; say = lambda *a: print(*a, f'  [{time.time() - t0:.0f}s]', flush=True); freq = lambda f: (torch.fft.fftfreq(g.Hf*f, device=dev, dtype=f64)[:, None]*f, torch.fft.rfftfreq(g.Wf*f, device=dev, dtype=f64)[None]*f); KY, KX = freq(1); ky, kx = freq(F); k2 = ky**2 + kx**2
 CH = [c for c, p in ((1, ''), (0, '0'), (2, '2')) if f'A{p}_0_0' in Z.files and str(c) in E.get('COL', '012')]; NAME = {0: 'R', 1: 'G', 2: 'B'}; P = {0: '0', 1: '', 2: '2'}; q = lambda n, h: g.fromq(torch.as_tensor(sum(Z[f'{n}_{h}_{k}'] for k in use), device=dev)); A, B, s2 = [], [], []
 for c in CH: a = [q('A' + P[c], h).to(c128) for h in (0, 1)]; b = [q('B' + P[c], h).double() for h in (0, 1)]; A.append(torch.stack([a[0] + a[1], *a])); B.append(torch.stack([b[0] + b[1], *b])); s2.append(float(Z['sig2' if c == 1 else f'sig2_{c}']))
@@ -116,6 +117,8 @@ def rule_picture(N, old=None):   # the rule at the strength that predicts unseen
         CUR = (CU, nf)
     CU, nf = CUR; lamc = LG[int(np.argmin(CU[beta][:, 2]))]/2; ib = int(np.argmin(np.abs(np.array(BM) - max(FMIN, .5*lod)))); lq = math.exp(at(np.log(CU[beta][:, 3 + ib]), np.log(LG), math.log(QUIET*N))); new = max(RULE*lamc, lq)
     if old is not None and abs(math.log(new/lam)) < .05: return old
+    if old is not None: old.__dict__.clear()          # the pictures of the last budget give way first: with a large picture both sets do not fit
+    memory.quiet()
     lam = new; om = [1.0]*len(CH)
     say(f'rule: lambda {lam:.3g} ({RULE*lamc:.3g} predicts unseen frames best, {lq:.3g} keeps its own noise at {QUIET:g} x the budget of {N:g} %), slope scale {beta:g} px; noise of the frames alone at {.67*lod:.1f} px {nf:.2f} %: steps below {eps:.2g} are no edges'); Y = run(lam, om, ITO); fd = None
     for t in range(4):            # a colour which is too noisy for the budget even without anything put back: more smoothing, for this colour only
@@ -125,7 +128,7 @@ def rule_picture(N, old=None):   # the rule at the strength that predicts unseen
         Y = run(lam, om, 1500, run.state)
     run.state = None; fd = fade.Fade(A, B, Y, F, KY, KX, k2, gauss, noise, crop, lod, peak, BN); fd.test(lambda a, b: solver(a, b, s2[:1], [lam]*3, beta, X0[None, :1].expand(3, -1, -1, -1), F=F, iters=ITO//2)[0]); say('noise of the picture of the rule ' + ' '.join(f'{NAME[c]} {v:.2f}' for c, v in zip(CH, noise(Y, gauss(max(FMIN, .5*lod), k2)))) + f' % at {max(FMIN, .5*lod):.1f} px' + (f'; extra smoothing R {om[1]:.2f} B {om[2]:.2f}' if len(CH) == 3 else '')); return fd
 for N in BUD:
-    fb = FMIN; T = gauss(fb, k2) if TGT == 'auto' else torch.as_tensor(pm.target_otf(TGT, torch.sqrt(k2).cpu().numpy(), 1, (torch.sinc(ky)*torch.sinc(kx)).cpu().numpy(), eps=OBS), device=dev)
+    Y = R = S = Pw = ST = None; torch.cuda.empty_cache(); fb = FMIN; T = gauss(fb, k2) if TGT == 'auto' else torch.as_tensor(pm.target_otf(TGT, torch.sqrt(k2).cpu().numpy(), 1, (torch.sinc(ky)*torch.sinc(kx)).cpu().numpy(), eps=OBS), device=dev)
     if FADE:
         FD = rule_picture(N, FD); fb, mu, rg, n0, n1 = FD.choose(N, RING, FMIN, beam=float(E['BEAM']) if E.get('BEAM') else None, most=BEYOND); T = gauss(fb, k2); Y = FD.back(mu, fb); trace = [0]; kr_ = torch.sqrt(KY**2 + KX**2); sh = FD.share(mu, fb)[0]
         if E.get('SHOWFADE'): print('   beam, noise of the rule alone, ringing, blur: ' + ' | '.join(' '.join(f'{v:.2f}' for v in q) for q in FD.table))

@@ -150,9 +150,11 @@ def distinct(b, stat, near=0.030, within=1.0):          # sorted [(misfit, start
         if i is None: K.append([f, th, 1, s])
         else: K[i][2] += 1
     return [tuple(k[:3]) for k in K]
+@memory.again
 def multistart(m, n=12, seed=0, amp=2.5, its=40, sub=None):
     gen = torch.Generator(device=dev); gen.manual_seed(seed); S = [m.start() for _ in range(n)]; [th[:len(m.js)].add_(amp*torch.randn(len(m.js), device=dev, generator=gen)*(1.0 if i else 0.2)) for i, th in enumerate(S)]
-    for f in (.04, .08, .12): th = m.start(); th[0] = f/.02; S.append(th)          # nothing but a focus error (um): the most common fault of all, and random mixtures of twelve aberrations can miss it
+    a = len(m.js); [th[a:a + len(m.ns)].add_(math.log(.3*4**((i*.618) % 1))/.3) for i, th in enumerate(S) if i]          # and the air .3 to 1.2 times as strong as the usual values (amplitude): a large telescope in good air never gets out of the wrong valley from there (0 of 48 starts; 25 of 48 with this)
+    for f in (.04, .08, .12): th = m.start(); th[0] = f/.02; th[a:a + len(m.ns)] += math.log(.6)/.3; S.append(th)          # nothing but a focus error (um): the most common fault of all, and random mixtures of twelve aberrations can miss it
     b = polish_all(m, S, its, sub); b.sort(key=lambda q: q[0]); return b, m.ne
 def cma(m, sigma=1.5, gens=150, lam=24, seed=0, sub=None):
     """covariance matrix adaptation evolution strategy (Hansen): global, no gradients"""

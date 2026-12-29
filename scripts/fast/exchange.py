@@ -5,6 +5,7 @@ X -> X (1 + sum t_j phi_j(k)) one round covers the fraction (Ic + P)^-1 (Ic + P 
   Ic  information about the image if the wavefronts were known,   Im  part that wavefronts and fluxes of the frames absorb (Louis 1982),   P  curvature of the image prior.
 So the step that a round has made is multiplied by  M = (Ic + P - gamma Im)^-1 (Ic + P):  same fixed point (no step, no change), up to 1/(1 - gamma) times faster, never past it for
 gamma < 1.  The wavefronts of all frames are moved along with the image, so the sampler stays in equilibrium."""
+import memory
 import math, torch
 import fmfbd as fm
 dev = 'cuda'; f32 = torch.float32; f64 = torch.float64; c64 = torch.complex64
@@ -20,6 +21,7 @@ def basis(ky, kx, knots=KNOTS, even=(0, 2, 4), odd=(1, 3)):
 class Exchange:
     def __init__(self, g, o, gamma=0.9, nfr=192, cap=0.25, sdt=0.3, keep=0.6):
         self.g, self.o, self.gamma, self.nfr, self.cap, self.sdt, self.keep_ = g, o, gamma, nfr, cap, sdt, keep; self.Pg, self.Pv = basis(g.ky.expand_as(g.kr).contiguous(), g.kx.expand_as(g.kr).contiguous()), basis(o.KY, o.KX); self.K = len(self.Pg); self.wt = torch.where(g.kx > 0, 2.0, 1.0)*g.band; self.I = None; self.new = [0.0, 0.0]; self.rate = None
+    @memory.again
     def information(self, s, segs, R, lamt, sdf=0.1):          # Ic, Im of one capture from a few of its segments (G, T frame indices), scaled to all of them
         G0, T = segs.shape; n = max(1, min(G0, self.nfr//T)); q = segs[torch.linspace(0, G0 - 1, n).long().to(segs.device)]; b = q.reshape(-1); o = s.o; nk = o.nk; Us, Hs, Ic = [], [], 0.0
         for i in range(0, len(b), 64):
@@ -32,11 +34,20 @@ class Exchange:
     def ready(self):                 # information of all captures added: running mean over the rounds
         new = [0.5*(q + q.T) for q in self.new]; self.I = new if self.I is None else [self.keep_*a + (1 - self.keep_)*b for a, b in zip(self.I, new)]; self.new = [0.0, 0.0]
     def prior(self, x, lam, eps=0.3):         # curvature of the smoothness prior in the directions phi_j X
-        g = self.g; Xq = g.toq(torch.fft.rfft2(x.double())).to(c64); d = lambda a, k: torch.roll(a, -1, k) - a; x = x.float(); gy, gx = d(x, 0), d(x, 1); r = torch.sqrt(gy**2 + gx**2 + eps*eps); D = []
-        for i in range(0, self.K, 32): v = torch.fft.irfft2(g.fromq(self.Pg[i:i + 32]*Xq), s=(g.Hf, g.Wf)); vy, vx = d(v, 1), d(v, 2); al = (gy*vy + gx*vx)/r**2; D.append(torch.stack([(vy - al*gy)/r.sqrt(), (vx - al*gx)/r.sqrt(), al*eps/r.sqrt()], 1).flatten(1))
-        D = torch.cat(D); return lam*(D @ D.T).double()
+        g = self.g; Xq = g.toq(torch.fft.rfft2(x.double())).to(c64); d = lambda a, k: torch.roll(a, -1, k) - a; x = x.float(); gy, gx = d(x, 0), d(x, 1); r = torch.sqrt(gy**2 + gx**2 + eps*eps); bs = memory.portion(32, 60*g.Hf*g.Wf, .2, 4); m = -(-memory.portion(self.K, 12*g.Hf*g.Wf, .2, 4)//bs)*bs; st = range(0, self.K, m); M = torch.empty(self.K, self.K, device=dev)
+        def bend(a):                 # directions a, a + 1, ... (at most m: all at once need several GB for a large picture)
+            D = []
+            for i in range(a, min(a + m, self.K), bs): v = torch.fft.irfft2(g.fromq(self.Pg[i:min(i + bs, a + m)]*Xq), s=(g.Hf, g.Wf)); vy, vx = d(v, 1), d(v, 2); al = (gy*vy + gx*vx)/r**2; D.append(torch.stack([(vy - al*gy)/r.sqrt(), (vx - al*gx)/r.sqrt(), al*eps/r.sqrt()], 1).flatten(1))
+            return torch.cat(D) if len(D) > 1 else D[0]
+        for a in st:
+            D = bend(a); M[a:a + m, a:a + m] = D @ D.T
+            for c in st:
+                if c > a: q = D @ bend(c).T; M[a:a + m, c:c + m] = q; M[c:c + m, a:a + m] = q.T
+            del D
+        return lam*M.double()
     def project(self, X, Xn, B):     # smooth transfer t that turns X into Xn best (weighted by the information of the image)
         w = (self.wt*B.float()*X.abs()**2).reshape(-1); P = self.Pg.reshape(self.K, -1); r = ((Xn - X)/torch.where(X.abs() > 0, X, torch.ones_like(X))).reshape(-1).to(c64); fr = lambda a, b_: ((a.real*w) @ b_.real.T + (a.imag*w) @ b_.imag.T).double(); M = fr(P, P); return torch.linalg.solve(M + 1e-4*torch.diag(torch.diagonal(M).clamp(min=1e-12)), fr(P, r[None])[:, 0])
+    @memory.again
     def advance(self, x, xn, B, lam, S, Rs):       # x -> xn: the ordinary round.  Returns the image moved further along the smooth directions; the wavefronts of the sessions S follow
         g = self.g; Ic, Im = self.I; P = self.prior(xn, lam); C = Ic + P; C = C + torch.diag(1e-3*torch.diagonal(C) + 1/self.sdt**2); d = 1/torch.sqrt(torch.diagonal(C)); W = lambda A: d[:, None]*A*d[None]; X, Xn = [g.toq(torch.fft.rfft2(q.double())).to(c64) for q in (x, xn)]; t0 = self.project(X, Xn, g.toq(B)); M = torch.linalg.solve(W(C - self.gamma*Im), W(C)); t = d*(M @ (t0/d)); tr = lambda t: (t.float()[:, None, None]*self.Pg).sum(0)
         self.rate = torch.linalg.eigvalsh(W(C - Im)).clamp(min=0)

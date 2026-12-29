@@ -136,7 +136,7 @@ def step_limb(P, amount=1.):          # brightness towards the limb rebuilt from
     V = P.v.cpu().numpy(); unit = P.lod/5.24; geo = falloff.globe(mo['planet'], mo['utc'], V[P.cols.index('G')], P.pix, unit, int(mo.get('mirror') or 1), float(mo['tilt'])); R = [falloff.rebuild(v, geo, unit) for v in V]; bad = next((q['why'] for _, q in R if 'why' in q), None)
     if bad: return 'left unchanged: ' + bad          # all colours or none: no coloured rims
     f = 1 + float(amount)*(torch.as_tensor(np.stack([r[0] for r in R]), device=dev) - 1); P.v = P.v*f; P.half = P.half*f
-    return 'rebuilt from the law; largest change ' + ', '.join(f'{c} {100*q["top"]:.1f} % (strength of the fall-off {q["k"].mean():.2f})' for c, (_, q) in zip(P.cols, R))
+    return ('bright rim just inside the limb taken out (the wider fall-off is left alone: the law does not hold well enough); largest change ' if any(q.get('rim') for _, q in R) else 'rebuilt from the law; largest change ') + ', '.join(f'{c} {100*q["top"]:.1f} % (strength of the fall-off {q["k"].mean():.2f})' for c, (_, q) in zip(P.cols, R))
 
 def step_ringing(P, amount=1.):          # leftover waves beside hard edges: waves.py; every colour on its own (its waves have its own length), the edges from green
     import waves; T = []; e = hard(P.v[P.cols.index('G')], P.lod, STEEP/100*P.top); g = P.I['bands']['G'][0]

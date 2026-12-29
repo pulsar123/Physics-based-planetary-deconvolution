@@ -41,6 +41,9 @@ def stamps(path):
     h = header(path); at = 178 + h['N']*h['H']*h['W']*h['bytes']
     if os.path.getsize(path) < at + 8*h['N'] or h['N'] < 3: return None
     t = np.fromfile(path, '<i8', offset=at, count=h['N']); d = np.diff(t); return (t - t[0]//864000000000*864000000000)/1e7 if t[0] > 6e17 and (d >= 0).mean() > .99 and d.max() > 0 else None          # .NET ticks, 100 ns
+def ticks(s): u = np.diff(np.unique(np.round(s, 7))); d = np.diff(s); return float(np.percentile(u, 5))*1e3 if len(u) > 2 and (d < 1e-6).mean() > .02 else 0.          # step of the clock behind the time stamps (ms), 0: fine enough (frames that share a stamp give a coarse one away)
+def notes(path):                    # free text in the header: observer, camera, telescope
+    with open(path, 'rb') as f: return ' '.join(f.read(178)[42:162].decode('latin1').replace('\0', ' ').split())
 def pattern(path, default='GRBG'):          # Bayer pattern stored in a SER file; MMMM: no colour filters
     if not path.lower().endswith('.ser'): return default
     return {0: 'MMMM', 8: 'RGGB', 9: 'GRBG', 10: 'GBRG', 11: 'BGGR'}.get(header(path)['col'], default)
@@ -75,8 +78,14 @@ def settings(path):                         # path: capture file or folder; look
     elif g('Duration') and g('FrameCount', 'Frames captured'): o['dt'] = 1000*g('Duration')/g('FrameCount', 'Frames captured')
     if 'StartCapture' in t: m = re.search(r'T(\d+):(\d+):([\d.]+)', t['StartCapture']); o['start'] = int(m[1])*3600 + int(m[2])*60 + float(m[3]) if m else 0.0
     s = None if os.path.isdir(path) else stamps(path)
+    if path.lower().endswith('.ser') and os.path.isfile(path):          # notes of the capture program inside the SER file (Player One: exp=10.86 gain=312, ms)
+        n = notes(path); m = re.search(r'(?<![A-Za-z])exp(?:osure)?\s*[=:]\s*([\d.]+)\s*(us|µs|ms|s)?', n, re.I); every = (s[-1] - s[0])*1e3/(len(s) - 1) if s is not None else None
+        if m and 'texp' not in o: v = float(m[1])*{'us': 1e-3, 'µs': 1e-3, 's': 1e3}.get((m[2] or 'ms').lower(), 1); o.update(texp=v) if v > 0 and (every is None or v < 1.05*every) else None
+        m = re.search(r'(?<![A-Za-z])gain\s*[=:]\s*([\d.]+)', n, re.I); o.setdefault('setting', float(m[1])) if m else None
     if s is not None:                       # time stamps: the usual interval counts, not the mean (dropped frames)
-        d = np.diff(s)*1e3; o['dt'] = float(np.median(d)); o.setdefault('start', float(s[0])); late = float((d > 1.5*o['dt']).mean()); o.update(gaps=round(late, 3)) if late > .02 else None
+        d = np.diff(s)*1e3; o['dt'] = float(np.median(d)); o.setdefault('start', float(s[0])); w = ticks(s)
+        if w: k = min(max(20, int(40*w/max(d.mean(), 1e-9))), len(s)//3); o['dt'] = float(np.median(s[k:] - s[:-k]))*1e3/k; d = d - w          # clock of the computer with coarse ticks (Windows: 15.6 ms): the interval comes from many frames together; only gaps larger than a tick are seen
+        late = float((d > 1.5*o['dt']).mean()); o.update(gaps=round(late, 3)) if late > .02 else None
     return o
 def displacement(a, b):          # (dy, dx, correlation): where the target of picture a lies in picture b (same size).  Only structure of 6-60 px counts: a brightness gradient over the field (terminator of the Moon) must not decide
     import torch

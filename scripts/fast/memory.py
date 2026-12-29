@@ -5,8 +5,9 @@
   4. frames     get everything that is left (plan()).  What does not fit goes to a file that deletes itself (Store) and comes back block by block, just before it is used.  The system keeps this file in the computer's
                 memory as far as there is room, so three levels are used by themselves: card, main memory, disk.  Every round goes through the frames in order, so a block is read once or twice per round.
   5. balance()  before every half round: what did the last one really need?  If that is more than what is free, frames give way (block by block into the file).  So a wrong estimate, or something that grows, costs a little time instead of the run.
+  6. again()    a step that runs out of memory all the same is repeated in smaller portions: a run must never be lost that way.
 Nothing here changes a result: the same frames in the same order, only the place where they wait is different."""
-import os, gc, math, weakref, contextlib, tempfile, numpy as np, torch
+import os, gc, math, functools, traceback, weakref, contextlib, tempfile, numpy as np, torch
 from concurrent.futures import ThreadPoolExecutor
 import rawio
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')          # blocks that can grow: otherwise free memory falls into pieces and a request fails although there is room (must be set before the first use of the card)
@@ -17,22 +18,41 @@ def limit():                      # sets the hard limit once per process; bytes 
     return CAP
 TOP = [0]
 def peak(): TOP[0] = max(TOP[0], torch.cuda.max_memory_allocated()); return TOP[0]          # highest use so far in this process
-def room(): return limit() - torch.cuda.memory_allocated()          # bytes left
+def free(): return limit() - torch.cuda.memory_allocated()          # the same without caution (for tables that are thrown away when memory runs out)
+def room(): return SQUEEZE[0]*min(limit() - torch.cuda.memory_allocated(), TIGHT[0])          # bytes left
+TIGHT = [1e12]          # while a stage is measured (watch): what the parts that adapt to the free memory may think there is.  Otherwise they take most of the empty card and the stage seems to need all that
+class Table(dict): __hash__ = object.__hash__; __eq__ = object.__eq__          # can be listed in SPARE without being kept alive by it
+SPARE = weakref.WeakSet()          # tables kept only to save time (dicts): thrown away when memory runs out
+SQUEEZE = [1.]          # smaller after a step ran out of memory: all portions shrink by this factor
+fit = lambda n, least=1: max(int(n*SQUEEZE[0]), least)          # batch sizes that were planned, not measured
+def again(f):
+    """decorator, the last line of defence: a step that runs out of memory on the card is repeated in portions half as large, and frames leave the card for it.  Only for steps that may be repeated (pictures: they end with their result; sampling: going on from where the chain is)"""
+    @functools.wraps(f)
+    def g(*a, **k):
+        while True:
+            try: return f(*a, **k)
+            except torch.OutOfMemoryError as e: q = [t for t in traceback.extract_tb(e.__traceback__) if 'torch' not in t.filename][-1]; msg = '.'.join(str(e).split('.')[1:3]).strip() + f', {os.path.basename(q.filename)}:{q.lineno}, {torch.cuda.memory_allocated()/1e9:.1f} GB in use'; e.__traceback__ = None
+            if SQUEEZE[0] < .01: raise MemoryError(f'the graphics card is too small for {f.__name__}, even in the smallest portions.  Close other programs that use the card, or use a smaller window')
+            SQUEEZE[0] /= 2; [d.clear() for d in list(SPARE)]; Store.kept.clear(); balance(.25*limit()); print(f'   (memory: {f.__name__} did not fit [{msg}]; repeated in portions {round(1/SQUEEZE[0])} x smaller)', flush=True)
+    return g
 def portion(n, each, share=.25, least=1): return int(min(max(share*room()/max(each, 1.), least), n))          # how many of n things of `each` bytes to do at once with a share of what is left
 @contextlib.contextmanager
 def watch(name, count):           # measures what a stage needs beyond what was there before; count: its batch size
-    peak(); torch.cuda.synchronize(); torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); a = torch.cuda.memory_reserved(); yield; q = NEED.setdefault(name, {}); q[count] = max(q.get(count, 0.), float(torch.cuda.max_memory_reserved() - a))          # with the gaps between the pieces
+    peak(); torch.cuda.synchronize(); torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats(); a = torch.cuda.memory_reserved(); TIGHT[0] = .3*limit()
+    try: yield
+    finally: TIGHT[0] = 1e12
+    q = NEED.setdefault(name, {}); q[count] = max(q.get(count, 0.), float(torch.cuda.max_memory_reserved() - a))          # with the gaps between the pieces
 def need(name, r):                # bytes for a batch of r: a part that is always the same + a part that grows with the batch, from the sizes that were measured
     q = NEED.get(name)
     if not q: return 5e8 + 5e6*r
     x, y = min(q), max(q); b = max((q[y] - q[x])/(y - x), 0.) if y > x else q[x]/x; return 1.1*(q[x] + b*(r - x) if r > x or y > x else q[x])
 def perframe(q, n): return sum(v.numel()*v.element_size()/n for w in vars(q).values() for v in (w if isinstance(w, (tuple, list)) else (w,)) if torch.is_tensor(v) and v.dim() and v.shape[0] == n and v.is_cuda)          # bytes per frame that a session keeps besides the raw frames
-def plan(n, raw, per, name, fixed=0., sizes=(128, 64, 32, 16)):          # n frames of `raw` bytes, `per` bytes of numbers each; work: name of the measured stage; -> batch size, share of the frames that stays on the card
-    left = room() - fixed - n*per - GAPS*limit()
+def plan(n, raw, per, name, fixed=0., sizes=(128, 64, 32, 16, 8, 4)):          # n frames of `raw` bytes, `per` bytes of numbers each; work: name of the measured stage; -> batch size, share of the frames that stays on the card
+    SQUEEZE[0] = 1.; left = room() - fixed - n*per - GAPS*limit()          # a new stage begins: full portions again
     if 'SHARE' in os.environ: return sizes[min(1, len(sizes) - 1)], float(os.environ['SHARE'])          # forced, for tests
     for r in sizes:               # larger batches are hardly faster: they shrink before frames have to leave the card
         if left - need(name, r) >= n*raw: return r, 1.0
-    r = next((r for r in sizes[1:] if left - need(name, r) > min(.25*n*raw, .1*limit())), sizes[-1]); s = (left - need(name, r) - 2*BLOCK*raw)/(n*raw); assert left > need(name, r), f'the card is too small: {n} frames need {(fixed + n*per + need(name, r))/1e9:.1f} GB besides the frames themselves, {room()/1e9:.1f} GB are left.  Use fewer frames (NMAX) or a smaller window'
+    r = next((r for r in sizes[1:] if left - need(name, r) > min(.25*n*raw, .1*limit())), sizes[-1]); s = (left - need(name, r) - 2*BLOCK*raw)/(n*raw); left > need(name, r) or print(f'   (memory: tight: {n} frames may need {(fixed + n*per + need(name, r))/1e9:.1f} GB besides the frames themselves, {room()/1e9:.1f} are left: smallest portions)', flush=True)
     return r, float(np.clip(s, 0., 1.))
 class Store:
     """(n, ...) uint8 frames in blocks of BLOCK, read like a tensor on the card: [b], [b, k], [:, k].  A share of the blocks stays there, the others wait in a file; the last KEEP blocks fetched are kept (KEEP for all sets of frames together: they are used one after the other)"""
@@ -76,4 +96,5 @@ def balance(work):                # before a piece of work that needs `work` byt
         if not S: break
         max(S, key=lambda q: len(q.G)).leave(); torch.cuda.empty_cache(); k += 1
     torch.cuda.reset_peak_memory_stats(); START[0] = torch.cuda.memory_reserved(); return k
+def quiet(): gc.collect(); Store.kept.clear(); torch.cuda.empty_cache()          # work without raw frames begins: the last blocks fetched give way
 def used(): return float(torch.cuda.max_memory_reserved() - START[0])

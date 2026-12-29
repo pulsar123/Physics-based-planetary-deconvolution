@@ -1,5 +1,30 @@
 # Change log
 
+## 2026-12-28, large pictures and faint satellites
+
+Tested on a Jupiter capture from another telescope and camera (600 mm, disk of 600 pixels, solved on a grid of 1296 x 1456).
+
+### Added
+- **Search for faint known satellites** (`faint.py`): places and brightness from JPL Horizons, all frames added along each satellite's predicted way. It also gives the faintest satellite that would have been found,
+  checks the direction of north, and tests itself with artificial moons (`--inject`).
+- **No more stops when the graphics card is full.** All large steps work in portions that fit the free memory. A step that fails all the same is repeated in smaller portions.
+- **Size of the globe from the sharp picture.** The image scale measured on the blurred mean picture was .6 and 1.1 % too large on two real Jupiters. The limb was then turned along with the clouds, which left a glow
+  outside it. The solver now measures the size again as soon as its picture is sharp and corrects the globe. On a simulated Jupiter drawn 1.10 % too large it found 1.07 %.
+- **Step `limb` works on Jupiter**: where the wide correction does not hold, only a narrow bright rim just inside the sunlit limb is taken out. It still refuses if the law does not describe the limb, or if there is no such rim.
+- `RESUME=1` in front of step 2: a run that was interrupted goes on after its sampling stage.
+- The turning globe has its own CUDA kernel (`turn.cu`): 2.5 to 3 times faster and a twentieth of the memory for its tables.
+
+### Changed
+- The picture steps stop when the picture no longer changes, instead of after a fixed number of steps.
+- The search for the start values also tries weaker air. Before, none of 48 starts found the right solution for this telescope.
+- With a large picture the derotation uses fewer stretches of time: as many as the rotation of the globe needs.
+
+### Fixed
+- A picture was called mirrored on too little evidence. On Jupiter upright and mirrored turn the clouds almost alike, only the satellites need to know. Now upright is kept unless the other way is clearly better.
+- `render.py` with several noise limits and a large picture ran out of graphics memory; the step `limb` used several GB of main memory.
+- Globes that were no longer needed stayed in main memory during the search for the orientation, up to 0.8 GB each with a large picture. They are freed at once now.
+- Exposure and frame interval were wrong for SER files whose time stamps have coarse steps. Exposure and gain are now also read from the header text.
+
 ## 2026-12-28, window and first public documentation
 
 ### Added

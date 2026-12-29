@@ -10,7 +10,7 @@ config: written by newtarget.py; its entries are explained in the README (Settin
 Writes data/fast_{label}.npz: per half object, statistics A, B on the working grid, learned parameters."""
 import sys
 if __name__ == '__main__' and (len(sys.argv) < 3 or sys.argv[1] in ('-h', '--help')): sys.exit(__doc__)
-import os, copy, contextlib, json, time, types, math, numpy as np, torch
+import os, gc, copy, contextlib, json, time, types, math, numpy as np, torch
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
 import memory, rawio, camera, detector, zero, mfbd, image, fmfbd as fm, turb, airerror, aniso, motion, refraction, exchange, moons, speckle, provenance as prov; from fmfbd import dev; from detector import Detector
 f32 = torch.float32; E = os.environ
@@ -100,11 +100,15 @@ class Solve:
         import derotate; T_ = self.cfg['telescope']; g = self.g; geo = None
         when = q.get('utc') or self.caps[0].get('middle')
         if q.get('planet') and not when: self.log('   NO DEROTATION: the captures have no date and time (settings: "derotate": {"utc": "2026-11-21T01:06:00"})'); self.cfg['derotate'] = None; return
-        if q.get('planet'): geo = derotate.Geometry(q['planet'], when, T_['pix'], north=q.get('north'), rate=q.get('rate'), tilt=q.get('tilt'), mirror=(q.get('mirror') or 1)).fit(((self.x[0] + self.x[1])/2).double().cpu().numpy())
+        if q.get('planet'): geo = derotate.Geometry(q['planet'], when, T_['pix'], north=q.get('north'), rate=q.get('rate'), tilt=q.get('tilt'), mirror=(q.get('mirror') or 1), size=q.get('size') or 1.).fit(((self.x[0] + self.x[1])/2).double().cpu().numpy())
         if not hasattr(self, 'times'):
-            v = max(max(geo.fastest(), geo.moon()) if geo is not None else 0., q.get('speed', 0.0)); ck = q.get('clock', 1.0); self.times, self.tref = derotate.slots(self.caps, q.get('step', .5*fm.UNIT)/v/ck if v else 60./ck); self.times = self.times*ck          # clock: only for simulations that run faster than nature
+            v = max(max(geo.fastest(), geo.moon()) if geo is not None else 0., q.get('speed', 0.0)); ck = q.get('clock', 1.0); cut = lambda v: derotate.slots(self.caps, q.get('step', .5*fm.UNIT)/v/ck if v else 60./ck); self.times, self.tref = cut(v); big = lambda: len(self.times)*2*3*24*self.g.Hh*self.g.qc          # bytes of the statistics of all slots: two halves, three times (kept, new, differences)
+            if geo is not None and geo.rate and big() > .15*memory.limit() and geo.fastest() < v: self.times, self.tref = cut(geo.fastest()); self.log(f'   large picture: slots only as short as the rotation of the globe needs, {len(self.times)} of them')          # a fast satellite is then a little longer than a point
+            if big() > .3*memory.limit(): self.times, self.tref = cut((geo.fastest() if geo is not None and geo.rate else v)*.3*memory.limit()/big()); self.log(f'   very large picture or long capture: {len(self.times)} slots, more do not fit on the card')
+            self.times = self.times*ck          # clock: only for simulations that run faster than nature
             if geo is not None: self.log(f'motion of the target: {q["planet"]} turns by {abs(geo.rate)*np.ptp(self.times)/86400:.1f} degrees between the first and the last frames, at most {geo.fastest()*np.ptp(self.times):.1f} px; {len(self.times)} slots of {np.ptp(self.times)/max(len(self.times) - 1, 1):.0f} s')
         if geo is not None: self.log(f'   globe: centre y {geo.p[0] - g.py:.2f} x {geo.p[1] - g.px:.2f}, radius {geo.R:.2f} px, equator {geo.tilt:+.2f} degrees, outline fits to {geo.scatter:.2f} px')
+        self.moves = None; [setattr(q_, 'move', None) for q_ in getattr(self, 'sols', None) or []]; gc.collect()          # the old ones first: a large globe takes a gigabyte, and as it refers to itself Python would keep it for a long time
         m = derotate.Moving(g, geo, self.times, getattr(self, 'sats', ())); self.geo_, self.moves = geo, [m, copy.copy(m)]; self.slotted()
     def slotted(self):               # frames -> slots, operators -> solvers
         if not getattr(self, 'moves', None): return
@@ -120,6 +124,7 @@ class Solve:
         P, I, k = ring(g.toq(torch.fft.rfft2(x.double())).abs()**2), ring(B), ring(g.kr); ok = (k > .03/fm.UNIT) & (P*I > 30*N); ok = ok if ok.sum() > 3 else (k > .015/fm.UNIT) & (P*I > 5*N); q = np.polyfit(np.log(k[ok]), np.log(P[ok]), 1) if ok.sum() > 3 else [0]; ok = ok if ok.any() else np.arange(len(k)) == 1; q = q if q[0] < -1 else [-1., np.log(P[ok]).mean() + np.log(k[ok]).mean()]; self.law = q[0]
         r = N/torch.exp(q[0]*torch.log(g.kr.double().clamp(min=.03/fm.UNIT)) + q[1]); return r*(r/B.clamp(min=1e-3*r)) if self.STEEP else r          # steep: weight 1/(1 + 1/s^2) with s = signal/noise of the scale instead of 1/(1 + 1/s): nothing is lost where the frames see well (s = 30: .1 instead of 3 %), and what they do not see is held just as well
     STEEP = bool(int(E.get('STEEP', 1))); CLOUDS = bool(int(E.get('CLOUDS', 1)))          # CLOUDS: the expectation concerns the inside of the globe only (Moving.clouds): a limb or a ring edge has far more fine structure than the law of the clouds allows, and damped edges ring
+    @memory.again
     def settle(self, col=None, its=30, lam=None, hs=(0, 1), tol=2e-4, law=None, even=False):      # picture step for a moving target: picture and statistics at the reference moment agree with the statistics of the slots (no frame is needed).  col: a colour's dict
         """proximal steps with an upper limit of the true operator (derotate.Moving.limit) and momentum (FISTA, restarted when it overshoots).  even: as many steps as this target needs to come as close to its best picture as one that stands still (limit 3) does in `its` steps, for a fair comparison: the error falls with steps/sqrt(limit)"""
         D = self.slotAB if col is None else col['slots']; st = self.stats if col is None else col['stats']; X = self.x if col is None else col['x']; ob = self.ob if col is None else col['ob']; g = self.g; sg = self.sig2 if col is None else col['sig2']; chg = 0.0
@@ -127,6 +132,7 @@ class Solve:
             mv = self.moves[h] if col is None else col['moves'][h]; (setattr(mv, 'sats', self.moves[0].sats), setattr(mv, 'win', getattr(self.moves[0], 'win', None))) if col is None else None; Q = [(list(range(c['slots'][0], sum(c['slots']))), *D[(h, k)]) for k, c in enumerate(self.caps)]; Bt = sum(B.sum(0) + (0 if pin is None else pin[1]) for _, A, B, n, pin in Q); Bs, top = mv.limit(X[h], Bt, [(ks, B, pin) for ks, A, B, n, pin in Q]); Rg = self.expected((X if law is None else law)[h], Bt, sg) if mv.maps else 0*Bt; Rm = Rg; safe = None; B0 = Bs, top; y = X[h].double(); old = y; t = 1.0
             for r in range(4*its if even else its):
                 At = sum(mv.gather(y, A, B, ks, pin)[0] for ks, A, B, n, pin in Q); F = g.toq(torch.fft.rfft2(y)); R = At - Bt*F - (0 if not mv.maps else Rg*F if not self.CLOUDS else g.toq(torch.fft.rfft2(mv.clouds(torch.fft.irfft2(g.fromq((Rg*g.toq(torch.fft.rfft2(mv.clouds(y)))).to(torch.complex128)), s=(g.Hf, g.Wf))))))
+                if r and not math.isfinite(float(R.abs().sum())): F, R, y, old, ob[h]._admm = F0, R0, y0, y0, dual; Bs, Rm, top, t = 4*Bs, 4*Rm, 4*top, 1.0          # ran away (a globe in the wrong place): back, with much smaller steps
                 if r: c = -float(((F - F0).conj()*(R - R0)).real.sum())/max(float(((F - F0).abs()**2*(Bs + Rm)).sum()), 1e-300); c = c if math.isfinite(c) else 10.
                 if r and c > 1: Bs = Bs*1.2*c; Rm = Rm*1.2*c; top *= 1.2*c; t = 1.0          # the operator is stronger here than the limit found: smaller steps from now on
                 if r and c > 2:          # much stronger (few frames, noisy): the last step went much too far.  Back to where it began, with a limit that is certain
@@ -146,26 +152,35 @@ class Solve:
             self.slotAB = getattr(self, 'slotAB', {}); self.stats = getattr(self, 'stats', {})
             for k, s in enumerate(self.S[h]): self.keepslots(self.slotAB, (h, k), s, fb, g_, None if self.caps[k].get('Kmean') is None else (*self.pin(h, s.n, k=k), s.part))
         self.x[h] = xo; self.settle(its=8, lam=lam, hs=(h,), even=True); (AB.__setitem__(h, self.AB[h]) if AB is not None else None); return self.x[h]
+    @memory.again
     def shows(self, ch, lam):         # is the turning globe right for this colour too?  The same test, everything else alike.  Faults of the blur are larger here than in green: these pixels had no part in the wavefronts
         c = self.col[ch]; o = {}; t0 = time.time(); duals = [b._admm for b in c['ob']]
         for f in (1, 0, -1): q = dict(c, x=[v.clone() for v in c['x']], stats={}, moves=[m.paced(f) for m in c['moves']]); [setattr(b, '_admm', w) for b, w in zip(c['ob'], duals)]; (self.settle(q, its=24, lam=lam, law=c['x'], even=True) if f != 1 else None); o[f] = self.agree(q['x'], q['moves'], c['slots'], c['sig2'])
         [setattr(b, '_admm', w) for b, w in zip(c['ob'], duals)]
         a_, a = [u - v for u, v in zip(o[1], o[0])]; b_, b = [u - v for u, v in zip(o[-1], o[0])]; ok = self.turns(a, b, a_, b_); self.log(f'channel {ch}: the frames not used agree better by {a:+.0f} with the turning globe than with one that stands still ({b:+.0f} for the wrong sense), the frames used by {a_:+.0f} ({b_:+.0f}) -> ' + ('used' if ok else 'faults of the blur are larger than the rotation here: this colour is made with a globe that stands still') + f'   [{time.time() - t0:.0f}s]'); return ok
     def colmoved(self, h, x, sl, ob, sg, mv, lam): c = dict(x=[x, x], stats={}, slots=sl, moves=[mv, mv], ob=ob, sig2=sg); self.settle(c, its=8, lam=lam, hs=(h,), even=True); return c['x'][h]
+    @memory.again
     def agree(self, X, mv, D, sg):    # log-likelihood of the pictures X, up to a constant (nats): for the half of the frames each was made from, for the other half
         g = self.g; return [sum(float(mv[h].gain(X[h], *D[(h if own else 1 - h, k)][:2], range(c['slots'][0], sum(c['slots']))).sum()) for h in (0, 1) for k, c in enumerate(self.caps))*2/(g.Hf*g.Wf)/sg for own in (True, False)]
     @staticmethod
     def turns(a, b, a_, b_): return a > max(0., b) and a_ > 0 > b_          # does the globe turn?  a, b: gain against a globe that stands still, right and wrong sense, on the frames NOT used: the right sense must predict them best (any motion helps a little here: it averages noise).  a_, b_: the same on the frames used: the wrong sense must fit them worse than no motion at all; where it helps even there, the motion only imitates faults of the blur
-    ALIKE = 2e-3                     # share of the rotation's own evidence that faults of the blur can pretend: mirrored needs more than this over upright (Jupiter, axis inclined by 1.4 degrees: .0003 for the truth with the final blur, the other way round with the first one)
+    ALIKE = .05                      # share of the rotation's own evidence that faults of the blur can pretend: mirrored needs more than this over upright.  Axis inclined by B: truth and mirror picture differ by about (2 sin B)^2, .0024 for a Jupiter with B = 1.4 degrees; a wrong 'mirrored' won there with .03 (the Great Red Spot and Europa showed it).  Both turn the clouds alike, only satellites need to know
     LEAST = .67                      # lambda/D: a motion of this length widens the finest detail by a tenth
     turned0 = ()                     # what the settings say about the orientation
+    def sized(self):                 # the globe as large as it is in the sharp picture, not as large as the image scale says
+        if not int(E.get('SIZED', 1)): return
+        q = self.cfg['derotate']; z = self.geo_.measured(((self.x[0] + self.x[1])/2).double().cpu().numpy()) if self.geo_ is not None else None
+        if z is None or abs(z[0] - 1) < max(.0015, 3*z[1]) or abs(z[0] - 1) > .04: return
+        q['size'] = float((q.get('size') or 1.)*z[0]); p = self.cfg['telescope']['pix']; self.log(f'   size of the globe on the sharp picture: {100*(q["size"] - 1):+.2f} % (+-{100*z[1]:.2f}) against the image scale of the settings; {p/q["size"]:.5g} arcsec per px would fit.  Used for the globe'); self.turning(); self.settle(its=24, lam=getattr(self, 'lamo', None), even=True)
+    @memory.again
     def sense(self, lam):               # does the rotation of the disk show in these frames?  It is used only if the half of the frames that was not used for the picture agrees better with it than with a disk that stands still AND than with one that turns the wrong way (this last one tells how much the faults of the blur alone can pretend)
         geo = getattr(self, 'geo_', None)
         if geo is None or not geo.rate: return
         move = geo.fastest()*float(np.ptp(self.times)); least = self.LEAST*5.24*fm.UNIT
         if not geo.known and not geo.shows and move < least:          # direction unknown and hardly any motion: slow changes of the blur would be taken for it (Uranus, 200 ms: a wrong direction won clearly), and there is nothing to gain
             self.cfg['derotate'] = dict(self.cfg['derotate'], rate=0.); self.turning(); self.log(f'   rotation of the disk: at most {move:.1f} px during these captures, less than the picture can show ({least:.1f} px), and the direction of the planet is not known: treated as standing still (--north would allow a trial)'); return
-        import derotate; self.asked = dict(self.cfg['derotate']); self.doubt = False; self.turned0 = tuple(k for k in ('tilt', 'north') if self.cfg['derotate'].get(k) is not None)
+        import derotate; self.sized(); geo = self.geo_; self.asked = dict(self.cfg['derotate']); self.doubt = False; self.turned0 = tuple(k for k in ('tilt', 'north') if self.cfg['derotate'].get(k) is not None)
+        memory.quiet()
         g = self.g; q = self.cfg['derotate'] = dict(self.cfg['derotate']); X = [v.double().clone() for v in self.x]; G = torch.exp(-2*(math.pi*5/2.3548)**2*(torch.fft.fftfreq(g.Hf, device=dev)[:, None]**2 + torch.fft.rfftfreq(g.Wf, device=dev)[None]**2)); soft = [torch.fft.irfft2(torch.fft.rfft2(v)*G, s=v.shape).clamp(min=0) for v in X]; log, self.log = self.log, lambda *a: None; R0 = derotate.RATE[geo.planet] if q.get('rate') is None else q['rate']*geo.mirror; L = {}; own = {}; t0 = time.time(); duals = [b._admm for b in self.ob]          # all start from the same picture without fine detail; how strong detail may be (expected) is read from the picture as it is, or true detail is held down and the rotation cannot win
         def test(t, m, f):
             k = (round(t, 2), m, f)
@@ -191,7 +206,8 @@ class Solve:
         still = test(t, m, 0); own0 = own[(round(t, 2), m, 0)]; a, b = test(t, m, 1) - still, test(t, m, -1) - still; a_, b_ = [own[(round(t, 2), m, f)] - own0 for f in (1, -1)]; ok = self.turns(a, b, a_, b_) and (geo.known or geo.shows or a > max(10., 2*b)); self.doubt = not ok and a > max(0., b); q.update(tilt=t if ok or geo.known or geo.shows else None, mirror=m, rate=R0*m if ok else 0.); [q.pop(k) for k in ('tilt',) if q[k] is None or geo.known and not 'tilt' in self.turned0]; self.x = X; self.turning(); [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, even=True); self.log = log; g_ = self.geo_
         if not geo.known and (ok or why == 'seen on the picture'): self.log(f'   orientation of the picture ({why}, {len(L)} trials, {time.time() - t0:.0f}s): north pole of {geo.planet} {wr(t):+.1f} degrees clockwise from up, celestial north {wr(t + m*geo.g["pole_PA"]):+.1f} degrees' + (', picture mirrored' if m < 0 else '') + (' (or upside down to this and mirrored: the axis is too little inclined to tell, and for the derotation it is the same)' if alike else ''))
         elif not geo.known: self.log(f'   orientation of the picture: not found from the frames (the target shows neither its axis nor a motion): give --north if you need it')
-        self.log(f'   rotation of the disk: the frames that were not used agree better by {a:+.0f} than with a disk that stands still ({b:+.0f} for the wrong sense), the frames used by {a_:+.0f} ({b_:+.0f}) -> ' + ('used' if ok else 'does not show in this capture, the disk is treated as standing still'))
+        self.log(f'   rotation of the disk: the frames that were not used agree better by {a:+.0f} than with a disk that stands still ({b:+.0f} for the wrong sense), the frames used by {a_:+.0f} ({b_:+.0f}) -> ' + ('used' if ok else 'does not show in this capture, the disk is treated as standing still')); self.sized() if ok else None          # once more: only now it is certain on which side the Sun is
+    @memory.again
     def addmoons(self, lam):            # satellites in the window: found in the slots' statistics, then part of the motion
         if not self.cfg['derotate'].get('satellites', True): return
         import satellites, derotate; ST = [[torch.cat([self.slotAB[(h, k)][i] for k in range(len(self.caps))]) for i in (0, 1)] for h in (0, 1)]; t0 = time.time(); torch.cuda.empty_cache(); L = satellites.find(self.g, self.geo_, self.moves[0], self.x, ST, self.times, log=self.log); torch.cuda.empty_cache(); self.log(f'   search for satellites {time.time() - t0:.0f}s, GPU memory peak {memory.peak()/1e9:.1f} GB')
@@ -321,10 +337,12 @@ class Solve:
         if long: v = (c.setdefault('r0x', tt.r0*v**(-3/5))/tt.r0)**(-5/3)          # long exposure: seeing fitted to the frames (halo), the strengths of the averaged wavefronts give the start value only
         elif c.get('r0x') is not None: v = (c['r0x']/tt.r0)**(-5/3)          # target that fills the window: blur common to all frames fitted to them, too
         tot = k2*v if long else (s2/g_)**g_*(k2*v)**(1 - g_); fa = np.sqrt(np.maximum(tot - s2, 0)); fa[:2] = 0; return tt.r0*v**(-3/5), torch.as_tensor(fa, device=dev, dtype=f32)
+    @memory.again
     def smoothing(self, AB=None, keep=1/6, verbose=True):
         """strength of the edge-preserving smoothness rule, found from the frames themselves: the image made from one half of the frames must predict the other half best.  It belongs to the target
         (how much neighbours resemble each other, compared with the noise of a frame), not to the number of frames.  The solver works with the fraction `keep` of it: what the rule flattens in
         the image would otherwise be taken over by the PSFs"""
+        memory.quiet()
         import image; g = self.g; AB = self.AB if AB is None else AB; s2 = self.sig2; A = torch.stack([a for a, _ in AB])[:, None].to(torch.complex128); B = torch.stack([b for _, b in AB])[:, None].double(); ky = torch.fft.fftfreq(g.Hf, device=dev, dtype=torch.float64)[:, None]; kx = torch.fft.rfftfreq(g.Wf, device=dev, dtype=torch.float64)[None]; w = torch.full((g.Wf//2 + 1,), 2.0, device=dev, dtype=torch.float64); w[0] = w[-1] = 1
         q = torch.conj(torch.fft.rfft2(self.x[0].double()))*A[1, 0]*w*(ky**2 + kx**2 < 0.08**2); d = torch.zeros(2, dtype=torch.float64, device=dev)          # position of the second half relative to the first
         for _ in range(8):
@@ -435,21 +453,23 @@ class Solve:
             if not first: [setattr(self.S[h][k], a, c[b]) for h in (0, 1) for a, b in (('tr', 'tr'), ('o', 'oe'))]
             if verbose: q = lambda f: float(C[(self.g.kr - f).abs() < .003].real.mean()); self.log(f'   {c["tag"]}: r0 {c["r0"]*100:.2f} cm; static loss at k .05 .1 .15: {q(.05):.2f} {q(.1):.2f} {q(.15):.2f}; {c['oe'].nm} pupil pattern(s) for {getattr(c['oe'], 'var', 0.0):.2f} rad^2 of change; blur (px^2): vibration y {c["motion"]["curv"][0]:.2f} x {c["motion"]["curv"][1]:.2f}' + (' on average (frames: ' + ' '.join(f'{v:.2f}' for v in self.S[0][k].L[:, 2:].mean(0)) + ')' if c['motion'].get('vib') and not first else '') + f', layer motion {vb:.2f}; layer r0 {self.gp.r0(c["av"])*100 if layer else 0:.1f} cm')
         if verbose and layer: self.log(f'   distant layer: r0 {self.r0h*100:.1f} cm, wind {self.wind:.1f} m/s' + ('; coherence time (ms) by order ' + ' '.join(f'{q}:{v:.0f}' for q, v in self.tau.items()) if self.tau else ''))
+    @memory.again
     def mean_transfer(self, k, s, n=1024, also=()):
         """transfer of the mean frame of capture k: random wavefronts of the measured strength, motion drawn from its statistics, common blur, and every frame moved to the position that the
         registration gave it.  This last step matters: a registered frame is not at its mean wavefront slope but where it agrees best with the others, which makes the coarse details of the mean
         frame up to a third stronger"""
         g = self.g; c = self.caps[k]; gen = torch.Generator(device=dev); gen.manual_seed(7); r = lambda *q: torch.randn(*q, device=dev, generator=gen); d = r(n//2, self.o.np_)*c.get('sd', self.sd); d[:, :2] = 0; d = torch.cat([d, -d]); ix = torch.linspace(0, s.n - 1, n).long().to(dev) if s.n > 1 else torch.zeros(n, dtype=torch.long, device=dev)
-        if s.L0 is not None: L = s.L0[ix] + r(n, 2)*s.Lsd; L = torch.cat([L, torch.exp((s.vib[0] + r(n, 2)*s.vib[1]).clamp(max=6.0))], 1) if s.vib is not None else L; mt = fm.motion_tr(g.ky[None], g.kx[None], L)
-        else: mt = 1.0
-        through = lambda o, tr: torch.cat([g.otf(o.psf(d[a:a + 256] + self.stat)) for a in range(0, n, 256)])*mt*tr
-        H = through(s.o, s.tr); W = (s.stack_q.abs()**2*(g.kr < 0.10)).to(f32); W = W/W.max(); ky, kx = 2*math.pi*g.ky.expand_as(g.kr), 2*math.pi*g.kx.expand_as(g.kr); p = torch.zeros(n, 2, device=dev)
-        for it in range(5):
-            F = H*torch.exp(1j*(p[:, 0, None, None]*ky + p[:, 1, None, None]*kx)); K = F.mean(0); C = W*K.conj()/(K.abs()**2 + 0.01**2)
-            if it == 4: return K if not also else [K] + [(through(o, tr)*torch.exp(1j*(p[:, 0, None, None]*ky + p[:, 1, None, None]*kx))).mean(0) for o, tr in also]
+        L = None
+        if s.L0 is not None: L = s.L0[ix] + r(n, 2)*s.Lsd; L = torch.cat([L, torch.exp((s.vib[0] + r(n, 2)*s.vib[1]).clamp(max=6.0))], 1) if s.vib is not None else L
+        kr = g.kr.expand(s.stack_q.shape); step = memory.portion(256, 24*kr.numel()*(2 + 2*self.o.nm), .3, 8); part = lambda o, a: g.otf(o.psf(d[a:a + step] + self.stat))*(1.0 if L is None else fm.motion_tr(g.ky[None], g.kx[None], L[a:a + step]))          # in portions: 1024 transfers of a large window do not fit on the card
+        W = (s.stack_q.abs()**2*(kr < 0.10)).to(f32); W = W/W.max(); ky, kx = 2*math.pi*g.ky.expand_as(kr), 2*math.pi*g.kx.expand_as(kr); p = torch.zeros(n, 2, device=dev); iy, ix_ = [torch.nonzero((kr < .10).any(q))[:, 0] for q in (1, 0)]; low = lambda v: v[..., iy, :][..., ix_]          # the position depends on the coarse details alone
+        turn = lambda p, ky, kx: torch.exp(1j*(p[:, 0, None, None]*ky + p[:, 1, None, None]*kx)); H = torch.cat([low(part(s.o, a)*s.tr) for a in range(0, n, step)]); W, qy, qx = low(W), low(ky), low(kx)
+        for it in range(4):
+            F = H*turn(p, qy, qx); K = F.mean(0); C = W*K.conj()/(K.abs()**2 + 0.01**2)
             for _ in range(4):
-                q = F*C; u, v = q.imag, q.real; g1 = torch.stack([-(u*ky).sum((1, 2)), -(u*kx).sum((1, 2))], 1); a, b, e = -(v*ky**2).sum((1, 2)), -(v*ky*kx).sum((1, 2)), -(v*kx**2).sum((1, 2)); t = a*e - b*b; ok = (a < 0) & (t > 0)
-                st = -torch.stack([(e*g1[:, 0] - b*g1[:, 1])/t, (a*g1[:, 1] - b*g1[:, 0])/t], 1); st = torch.where(ok[:, None], st, 0.3*g1/(g1.norm(dim=1, keepdim=True) + 1e-12)).clamp(-1.5, 1.5); p = p + st; F = F*torch.exp(1j*(st[:, 0, None, None]*ky + st[:, 1, None, None]*kx))
+                q = F*C; u, v = q.imag, q.real; g1 = torch.stack([-(u*qy).sum((1, 2)), -(u*qx).sum((1, 2))], 1); a, b, e = -(v*qy**2).sum((1, 2)), -(v*qy*qx).sum((1, 2)), -(v*qx**2).sum((1, 2)); t = a*e - b*b; ok = (a < 0) & (t > 0)
+                st = -torch.stack([(e*g1[:, 0] - b*g1[:, 1])/t, (a*g1[:, 1] - b*g1[:, 0])/t], 1); st = torch.where(ok[:, None], st, 0.3*g1/(g1.norm(dim=1, keepdim=True) + 1e-12)).clamp(-1.5, 1.5); p = p + st; F = F*turn(st, qy, qx)
+        del H, F; mean = lambda o, tr: sum((part(o, a)*turn(p[a:a + step], ky, kx)).sum(0) for a in range(0, n, step))/n*tr; K = mean(s.o, s.tr); return K if not also else [K] + [mean(o, tr) for o, tr in also]
     def halo_mean(self, S, others=()):
         """the same for the start, from the mean frame alone, for a range of seeing values (moved along if the best one is at its end)"""
         import image; g = self.g; w = torch.full((g.Wf//2 + 1,), 2.0, device=dev, dtype=torch.float64); w[0] = w[-1] = 1; F = (0.64, 0.72, 0.8, 0.9, 1.0, 1.12, 1.26, 1.42, 1.6, 1.8, 2.05); l = np.log(F)
@@ -475,7 +495,7 @@ class Solve:
         for k, c in enumerate(self.caps):
             if c.get('r0x') is None or c.get('known'): continue
             r = c['r0x']; s0 = self.S[0][k]; ix = torch.linspace(0, s0.n - 1, min(512, s0.n)).long().to(dev); tr = self.totals()[k]; q = []; R = []
-            for f in F: c['r0x'] = r*f; c['r0'], c['fast'] = self.budget(c, self.S[0][k].sdm); c['slow'] = self.S[0][k].sdm; t = g.otf(c['o'].exposed(self.vary(c)).psf(s0.c[ix])).mean(0)*self.transfer(self.o, k); R.append(g.fromq(self.ratio(t, tr, 20).to(torch.complex128)))
+            for f in F: c['r0x'] = r*f; c['r0'], c['fast'] = self.budget(c, self.S[0][k].sdm); c['slow'] = self.S[0][k].sdm; t = g.mean_otf(c['o'].exposed(self.vary(c)), s0.c[ix])*self.transfer(self.o, k); R.append(g.fromq(self.ratio(t, tr, 20).to(torch.complex128)))
             A = []; B = []; X0 = []
             for h in (0, 1):
                 a, b = self.S[h][k].ABr; u = AB[h][1].sum()/sum(s.ABr[1] for s in self.S[h]).sum(); ua = u.sqrt()          # the running statistics carry the flux scale of the object
@@ -542,6 +562,7 @@ class Solve:
             c = self.caps[k]; c['airerr'] = airerror.transfer(self, k) if c.get('airerr') is None else c['airerr']; q = airerror.ratio(self, k, s, self.x[h].float())*boost; s.ge = (1/torch.sqrt(1 + q)).to(f32); w = self.g.kr**2*s.stack_q.abs()**2*(self.g.kr < .2); s.sure = float((w*s.ge**2).sum()/w.sum())          # sure: the same for the displacements (information of the frames' gradients)
             if show and h == 0: self.log(f'      {self.caps[k]["tag"]}: change of the air within a frame / camera noise at 60 40 28 19 13 10 8 px: ' + ' '.join(f'{float(q[(self.g.kr - 1/p).abs() < .004].mean()):.2f}' for p in (60, 40, 28, 19, 13, 10, 8)))
     EASY = float(E.get('EASY', 30))          # the start: the error counts more at first, so that the wavefronts follow only what is certain while the picture is still poor; 1 from round 8 on
+    @memory.again
     def misfit(self, h, show=False, boost=1.0):          # power of what the frames show and one wavefront per frame cannot describe (fmfbd.Solver.model_error): one curve per capture, halves together
         if not self.MERR: return
         if self.known_error: return self.changing(h, show=show, boost=boost)
@@ -607,6 +628,7 @@ class Solve:
         return self
     @staticmethod
     def keepslots(D, key, s, fb, w, pin=None): q = (s.w*s.ABs[0]/fb, s.w*s.ABs[1]/fb**2); p = D.get(key, q); D[key] = (p[0]*(1 - w) + w*q[0], p[1]*(1 - w) + w*q[1], s.n, pin)
+    @memory.again
     def memory(self, nf=1024, rounds=10, far=6):       # how far the draws of consecutive rounds are from independent ones, measured on a few segments of every capture (half 0)
         """the red and blue images need the product of independent draws, <conj(H_a) H_b>, but consecutive draws of the chain still remember each other a little.  A longer chain on nf frames
         per capture gives, for every colour, the ratio  <distance >= far> / <pairs used by mean_H>  and the spread of the differential displacements between independent draws"""
@@ -640,7 +662,7 @@ class Solve:
         g = self.g; t0 = time.time(); lg = self.lamo if lam is None else lam; T_ = self.cfg['telescope']; self.col = {}; mem = self.memory() if len(getattr(self.S[0][0], 'draws', None) or []) > 1 else None
         for q in self.S:
             for s in q: s.fr.D = None; s.kept = None
-        torch.cuda.empty_cache(); nt = sum(s.n for q in self.S for s in q); work = memory.need('round', 64)
+        memory.quiet(); nt = sum(s.n for q in self.S for s in q); work = memory.need('round', 64)
         for ch in chs:
             zero.now = [ch]; memory.SHARE[0] = memory.plan(nt, len(fm.lattices(ch))*g.H*g.W/4, getattr(self, 'per', 0.), 'round')[1]
             o0 = fm.Optics(D=T_['D'], eps=T_['eps'], pix=T_['pix'], band=tuple(T_.get('bands', {}).get(str(ch), self.BANDS[ch])), lams=self.cfg.get('lams', 3), J=self.J, basis=self.cfg.get('basis', 'turbulence')); o0.ch = ch; SC = [[None]*len(self.caps) for _ in (0, 1)]; ob = [types.SimpleNamespace(Hg=g.Hf, Wg=g.Wf, _admm=None, sig2=None) for _ in (0, 1)]
@@ -656,7 +678,7 @@ class Solve:
             for turns in (True, False):
                 X = []; st = {}; sl = {}; mv_ = []; [(setattr(s, 'U0', u.clone()), setattr(s, 'lf', l.clone()), setattr(s, 'dlf', f), setattr(s, 'wander', None)) for s, u, l, f in as0]
                 for h in (0, 1):
-                    sol = fm.Solver(SC[h], self.sd, static=self.stat); (setattr(sol, 'move', copy.copy(self.moves[h])), [self.slot(s, c) for s, c in zip(SC[h], self.caps)]) if getattr(self, 'moves', None) else None; s0 = SC[h][0]; b = torch.linspace(0, s0.n - 1, 512).long().to(dev); Kb = (g.otf(s0.o.psf(s0.c[b])).mean(0)*s0.tr)[None][0]; x = picture(ob[h], g.fromq(4*s0.stack_q*torch.conj(Kb))*s0.n, g.fromq(Kb.abs()**2)*s0.n, s0.mean_full, lam, 300, s0.sig2)
+                    sol = fm.Solver(SC[h], self.sd, static=self.stat); (setattr(sol, 'move', copy.copy(self.moves[h])), [self.slot(s, c) for s, c in zip(SC[h], self.caps)]) if getattr(self, 'moves', None) else None; s0 = SC[h][0]; b = torch.linspace(0, s0.n - 1, 512).long().to(dev); Kb = (g.mean_otf(s0.o, s0.c[b])*s0.tr)[None][0]; x = picture(ob[h], g.fromq(4*s0.stack_q*torch.conj(Kb))*s0.n, g.fromq(Kb.abs()**2)*s0.n, s0.mean_full, lam, 300, s0.sig2)
                     at = None; sol.move = copy.copy(mv_[0]) if mv_ and mv_[0] is not None else sol.move if turns or sol.move is None else sol.move.still()
                     for r in range(rounds):
                         memory.balance(work); At = Bt = 0; msg = []; use = SC[h][:1] if r == 0 else SC[h]; part = 8 if r < rounds - 2 else 1; nu = 0          # registration and flux on every 8th frame, the last two rounds on all frames
@@ -672,9 +694,9 @@ class Solve:
             del SC, as0; torch.cuda.empty_cache()
         zero.now = [1]; memory.SHARE[0] = None; self.log(f'colour stage {time.time() - t0:.0f}s'); return self
     def dump(self, path):           # full solver state (per-frame parameters included), to restart experiments without the search
-        torch.save(dict(lamo=getattr(self, 'lamo', None), basis=self.o.B, x=self.x, stat=self.stat, r0=self.r0, caps=[{k: v for k, v in dict(c, exposed=True).items() if k in ('lamt', 'av', 'lfm', 'stat', 'U0', 'r0', 'tr', 'blur', 'fast', 'slow', 'r0h', 'eps', 'r0x', 'r0x0', 'exposed', 'known', 'sd', 'sd0', 'motion', 'Kmean', 'Ymean', 'C', 'err', 'errp', 'airerr')} for c in self.caps], part=self.part, small=self.small, tau=self.tau, moments=self.MOMENTS, S=[[dict(idx=s.fr.idx, c=s.c, lf=s.lf, a=s.a, L=s.L, eps=getattr(s, 'eps', 0.3)) for s in S] for S in self.S], inputs=prov.record(self.before)), path); self.log(f'state -> {path}')
+        torch.save(dict(need=memory.NEED, lamo=getattr(self, 'lamo', None), basis=self.o.B, x=self.x, stat=self.stat, r0=self.r0, caps=[{k: v for k, v in dict(c, exposed=True).items() if k in ('lamt', 'av', 'lfm', 'stat', 'U0', 'r0', 'tr', 'blur', 'fast', 'slow', 'r0h', 'eps', 'r0x', 'r0x0', 'exposed', 'known', 'sd', 'sd0', 'motion', 'Kmean', 'Ymean', 'C', 'err', 'errp', 'airerr')} for c in self.caps], part=self.part, small=self.small, tau=self.tau, moments=self.MOMENTS, S=[[dict(idx=s.fr.idx, c=s.c, lf=s.lf, a=s.a, L=s.L, eps=getattr(s, 'eps', 0.3)) for s in S] for S in self.S], inputs=prov.record(self.before)), path); self.log(f'state -> {path}')
     def restore(self, path):
-        z = torch.load(path, weights_only=False); self.MOMENTS = z.get('moments', 0); q = z.get('inputs'); self.before = [q] if q else None; self.log(f'state {path}: ' + (q['kind'] if q else 'NO RECORD of its origin: experiments only, not for a result')); self.x = z['x']; self.resumed = True; self.lamo = z.get('lamo'); ob, nb = z.get('basis'), self.o.B; q = lambda c: self.o.enc(c if ob is None else c @ ob.to(dev).T) if (ob is None) != (nb is None) else c; z['stat'] = q(z['stat']); [c.__setitem__('stat', q(c['stat'])) for c in z['caps'] if 'stat' in c]; [p.__setitem__('c', q(p['c'])) for h in z['S'] for p in h]; self.stat = z['stat']; self.r0 = z['r0']; self.part, self.small, self.tau = z.get('part', self.part), z.get('small', self.small), z.get('tau', self.tau); self.set_turb(); self.tt0 = self.tt; self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev); keep = {c['tag']: i for i, c in enumerate(self.cfg0)}; self.S = [[], []]
+        z = torch.load(path, weights_only=False); self.MOMENTS = z.get('moments', 0); memory.NEED.update(z.get('need', {})); q = z.get('inputs'); self.before = [q] if q else None; self.log(f'state {path}: ' + (q['kind'] if q else 'NO RECORD of its origin: experiments only, not for a result')); self.x = z['x']; self.resumed = True; self.lamo = z.get('lamo'); ob, nb = z.get('basis'), self.o.B; q = lambda c: self.o.enc(c if ob is None else c @ ob.to(dev).T) if (ob is None) != (nb is None) else c; z['stat'] = q(z['stat']); [c.__setitem__('stat', q(c['stat'])) for c in z['caps'] if 'stat' in c]; [p.__setitem__('c', q(p['c'])) for h in z['S'] for p in h]; self.stat = z['stat']; self.r0 = z['r0']; self.part, self.small, self.tau = z.get('part', self.part), z.get('small', self.small), z.get('tau', self.tau); self.set_turb(); self.tt0 = self.tt; self.free = torch.tensor([j > 3 and fm.noll_nm(j)[0] <= 7 for j in range(2, self.J + 1)], device=dev); keep = {c['tag']: i for i, c in enumerate(self.cfg0)}; self.S = [[], []]
         for h in (0, 1):
             for c in self.caps:
                 k = keep[c['tag']]; q = z['S'][h][k]; [c.__setitem__(a, b) for a, b in z['caps'][k].items()]; c['oe'] = c['o'].exposed(self.vary(c)) if c.get('exposed') else c['o']; s = self.session(c, q['idx'].reshape(-1, c['T']), h); assert np.array_equal(s.fr.idx, q['idx'])
@@ -693,7 +715,7 @@ class Solve:
         if hasattr(self, 'stats'): d.update({f'A_{h}_{k}': v[0].cpu().numpy() for (h, k), v in self.stats.items()}, **{f'B_{h}_{k}': v[1].cpu().numpy() for (h, k), v in self.stats.items()}, n=np.array([[self.stats[(h, k)][2] for k in range(len(self.caps))] for h in (0, 1)]))
         for ch, q in getattr(self, 'col', {}).items(): d.update({f'x{ch}': torch.stack(q['x']).cpu().numpy(), f'sig2_{ch}': q['sig2']}, **{f'A{ch}_{h}_{k}': v[0].cpu().numpy() for (h, k), v in q['stats'].items()}, **{f'B{ch}_{h}_{k}': v[1].cpu().numpy() for (h, k), v in q['stats'].items()})
         for k, c in enumerate(self.caps): d[f'stat_{k}'] = self.o.dec(c.get('stat', self.stat)).cpu().numpy(); d[f'r0_{k}'] = c.get('r0', self.r0); d[f'av_{k}'] = c['av'].cpu().numpy() if 'av' in c else np.zeros(1); d[f'lamt_{k}'] = c['lamt'].cpu().numpy(); d[f'U0_{k}'] = torch.stack(c['U0']).cpu().numpy() if 'U0' in c else np.zeros(1)
-        d.update({f'mean_{k}': c['maps']['mean_full'].float().cpu().numpy() for k, c in enumerate(self.caps) if self.g.open and 'maps' in c}); d.update({f'stack_{k}': c['maps']['mean_full'].float().cpu().numpy() for k, c in enumerate(self.caps) if not self.g.open and 'maps' in c}); d['tau_ms'] = np.array([[q, v] for q, v in (self.tau or {}).items()]); d['wind'] = self.wind or 0.0; T_ = self.cfg['telescope']; d.update(D=T_['D'], eps=T_['eps'], lam=1e-9*self.o.band[0], zoom=self.zoom, bands=json.dumps({str(k): list(T_.get('bands', {}).get(str(k), self.BANDS[k])) if k != 1 else list(self.o.band) for k in (0, 1, 2)}), crop_sensor=np.array(self.crop), mono=self.mono); d['blurerr'] = max(c.get('err', 0.0) for c in self.caps); d['pix'] = self.cfg['telescope']['pix']; d.update(self.advice_()); d['dark'] = np.array([zero.LEVEL.get(ch, 0.0) for ch in (1, 0, 2)]); d.update({'white': np.array(self.cfg['white'], float)} if self.cfg.get('white') else {})
+        d.update({f'mean_{k}': c['maps']['mean_full'].float().cpu().numpy() for k, c in enumerate(self.caps) if self.g.open and 'maps' in c}); d.update({f'stack_{k}': c['maps']['mean_full'].float().cpu().numpy() for k, c in enumerate(self.caps) if not self.g.open and 'maps' in c}); d['tau_ms'] = np.array([[q, v] for q, v in (self.tau or {}).items()]); d['wind'] = self.wind or 0.0; T_ = self.cfg['telescope']; d.update(D=T_['D'], eps=T_['eps'], lam=1e-9*self.o.band[0], zoom=self.zoom, bands=json.dumps({str(k): list(T_.get('bands', {}).get(str(k), self.BANDS[k])) if k != 1 else list(self.o.band) for k in (0, 1, 2)}), crop_sensor=np.array(self.crop), mono=self.mono); d['blurerr'] = max(c.get('err', 0.0) for c in self.caps); d['pix'] = self.cfg['telescope']['pix']/((self.cfg.get('derotate') or {}).get('size') or 1.); d.update(self.advice_()); d['dark'] = np.array([zero.LEVEL.get(ch, 0.0) for ch in (1, 0, 2)]); d.update({'white': np.array(self.cfg['white'], float)} if self.cfg.get('white') else {})
         if getattr(self, 'slotAB', None):          # the slots themselves, for tests of the motion without the frames (derotate.py)
             geo = self.geo_; d['motion'] = json.dumps(dict(self.cfg['derotate'], tref=self.tref, sats=[dict(y=q.y, x=q.x, vy=q.vy, vx=q.vx, kepler=q.geo is not None, flux=q.flux, z=q.z, reach=q.reach) for q in getattr(self, 'sats', [])], **({} if geo is None else dict(centre=[float(v) for v in geo.p], tilt=float(geo.tilt) if geo.known or geo.shows else None, mirror=geo.mirror, radius=geo.R)))); d['times'] = self.times; o = dict(lamo=np.array([float(v) for v in np.atleast_1d(np.asarray(self.lamo if getattr(self, 'lamo', None) else 0.))]), cfg=json.dumps(dict(self.cfg, crop=self.pack), default=lambda v: None))
             for p_, D in [('', self.slotAB)] + [(str(ch), q['slots']) for ch, q in getattr(self, 'col', {}).items()]:
@@ -705,14 +727,18 @@ class Solve:
 if __name__ == '__main__':
     if int(E.get('ZERO', 0)): zero.install()          # ZERO=0: 0 is the darkest brightness allowed, as before
     t0 = time.time(); memory.limit()
-    cf = sys.argv[1]; cfg = json.load(open(cf)); files, syn = prov.captures(cfg['captures'], cf, cfg.get('seeing_capture')); prov.guard(files, cfg, syn); cfg = json.load(open(cf)); label = ('twin_' if syn and not sys.argv[2].startswith('tw') else '') + sys.argv[2]; print('inputs: ' + prov.S['kind']); P = Solve(cfg, log=lambda *a: print(*a, flush=True)); P.startup(); (P.contest() if (P.g.open or getattr(P, 'unsure', False)) and getattr(P, 'own', None) and int(E.get('CONTEST', 1)) else None); P.learn(int(E.get('SUB', 512)), int(E.get('ROUNDS', 3)), hold=True)
-    if int(E.get('POST', 20)): P.sample(int(E.get('POST', 20)), int(E.get('BURN', 1000)), float(E['LAMS']) if E.get('LAMS') else None)
+    cf = sys.argv[1]; cfg = json.load(open(cf)); files, syn = prov.captures(cfg['captures'], cf, cfg.get('seeing_capture')); prov.guard(files, cfg, syn); cfg = json.load(open(cf)); label = ('twin_' if syn and not sys.argv[2].startswith('tw') else '') + sys.argv[2]; print('inputs: ' + prov.S['kind']); P = Solve(cfg, log=lambda *a: print(*a, flush=True)); half = f'data/state_{label}.pt'; back = bool(int(E.get('RESUME', 0))) and os.path.exists(half)          # RESUME=1: a run that was interrupted after the sampling stage goes on from there
+    if back: prov.guard({half: 'state of this run after the sampling stage'}, json.load(open(cf)), syn); P.restore(half)
+    else: P.startup(); (P.contest() if (P.g.open or getattr(P, 'unsure', False)) and getattr(P, 'own', None) and int(E.get('CONTEST', 1)) else None); P.learn(int(E.get('SUB', 512)), int(E.get('ROUNDS', 3)), hold=True)
+    if int(E.get('POST', 20)) and not back: P.sample(int(E.get('POST', 20)), int(E.get('BURN', 1000)), float(E['LAMS']) if E.get('LAMS') else None); P.dump(half)
     if int(E.get('FULL', 1)):
         fm.Solver.timing = bool(int(E.get('TIMING', 0))); P.whole(lam=float(E['LAMS']) if E.get('LAMS') else None, nmax=int(E['NMAX']) if E.get('NMAX') else None)
         if int(E.get('COLOUR', 1)) and not P.mono: P.colours(lam=float(E['LAMS']) if E.get('LAMS') else None)
     if E.get('DUMP'): P.dump(E['DUMP'])
     P.save(label)
-    if not P.g.open and int(E.get('ADVICE', 1)):
+    whole_ = P.g.open; del P; import gc; gc.collect(); memory.quiet()          # what follows reads the file: the card is free for it
+    if not whole_ and int(E.get('ADVICE', 1)):
         try: import advise; advise.run(label, json.load(open(cf)), log=lambda *a: print(*a, flush=True))
         except Exception as e: print(f'no advice: {type(e).__name__}: {e}')
     print('\n'.join(prov.lines(prov.record()))); print(f'total {time.time() - t0:.0f}s, GPU memory peak {memory.peak()/1e9:.1f} GB')
+    if os.path.exists(half): os.remove(half)          # last: the record above names it

@@ -7,6 +7,7 @@ q: Fourier transform of the slope estimator over the annulus.  No tuning: telesc
 import math, numpy as np, torch
 import fmfbd as fm
 from scipy.special import jv
+from scipy.interpolate import RectBivariateSpline
 dev = 'cuda'; TILT = 'Z'
 def slope(k, R, a):              # Fourier transform of the slope estimator over the annulus a < r < R, -> 2 pi k for k -> 0
     if TILT == 'G': return 2*(R*jv(1, 2*math.pi*k*R) - a*jv(1, 2*math.pi*k*a))/(R*R - a*a)
@@ -22,8 +23,11 @@ class LayerWarp:
     """displacement field of every frame for the engine (same interface as fmfbd.Warp): image motion of the whole field (free, sg px) + the differential field of one turbulent
     layer at distance h.  Vector modes (u_y and u_x together: the field is nearly curl-free), prior variances av = r0^(-5/3) for the layer, 1 for the common shift"""
     def __init__(self, g, D, eps, pix, h=5000.0, sg=3.0, L0=20.0, tol=1.5e-3, cell=16):
-        self.g, self.h, self.sg = g, h, sg; self.prad = math.radians(pix/3600); self.Cy, self.Cx = g.H//cell + 1 + (g.H % cell > 0), g.W//cell + 1 + (g.W % cell > 0); y, x = [q.reshape(-1).astype(float)*cell for q in np.meshgrid(np.arange(self.Cy), np.arange(self.Cx), indexing='ij')]; n = len(y); self.layer = Layer(D, eps, pix, h, L0, smax=math.hypot(g.H, g.W) + 40); K = self.layer.matrix(y, x)
-        c = np.zeros((2*n, 2)); c[:n, 0] = c[n:, 1] = 1/math.sqrt(n); Q = np.eye(2*n) - c @ c.T; w, V = np.linalg.eigh(Q @ K @ Q); o = np.argsort(-w); w, V = w[o], V[:, o]; k = int((w > tol*w[0]).sum()); B = np.concatenate([(c*math.sqrt(n)*sg).T, (V[:, :k]*np.sqrt(w[:k])).T]); self.lost = float((w[k:].clip(min=0).sum())/w.clip(min=0).sum()); self.K = k + 2; self.nc = 2
+        self.g, self.h, self.sg = g, h, sg; self.prad = math.radians(pix/3600); self.Cy, self.Cx = g.H//cell + 1 + (g.H % cell > 0), g.W//cell + 1 + (g.W % cell > 0); st = int(np.clip(.2*D/h/self.prad/cell, 1, 6))          # the field is smooth over D/h (seen from the telescope): a large telescope or fine pixels need only every st-th node (memory and time grow with the 2nd and 3rd power of their number), the others follow by cubic splines
+        cy, cx = [q if st == 1 else -(-(q - 1)//st) + 1 for q in (self.Cy, self.Cx)]; y, x = [q.reshape(-1).astype(float)*cell*st for q in np.meshgrid(np.arange(cy), np.arange(cx), indexing='ij')]; n = len(y); self.layer = Layer(D, eps, pix, h, L0, smax=math.hypot(g.H, g.W) + 40 + 2*cell*st); K = self.layer.matrix(y, x)
+        c = np.zeros((2*n, 2)); c[:n, 0] = c[n:, 1] = 1/math.sqrt(n); Q = np.eye(2*n) - c @ c.T; w, V = np.linalg.eigh(Q @ K @ Q); o = np.argsort(-w); w, V = w[o], V[:, o]; k = int((w > tol*w[0]).sum()); B = np.concatenate([(c*math.sqrt(n)*sg).T, (V[:, :k]*np.sqrt(w[:k])).T]);
+        if st > 1: q = [np.arange(v)*cell*st for v in (cy, cx)]; f = [np.arange(v)*cell for v in (self.Cy, self.Cx)]; B = np.stack([np.concatenate([RectBivariateSpline(*q, v.reshape(cy, cx), kx=min(3, cy - 1), ky=min(3, cx - 1))(*f).reshape(-1) for v in (b[:n], b[n:])]) for b in B])
+        self.lost = float((w[k:].clip(min=0).sum())/w.clip(min=0).sum()); self.K = k + 2; self.nc = 2
         self.B = torch.as_tensor(B, device=dev, dtype=torch.float32).contiguous(); b = self.B.view(self.K, 2, self.Cy, self.Cx); mid = (b[:, :, 1:, 1:] + b[:, :, :-1, 1:] + b[:, :, 1:, :-1] + b[:, :, :-1, :-1])/4; self.Fy, self.Fx = mid[:, 0].reshape(self.K, -1), mid[:, 1].reshape(self.K, -1); self.iu = torch.triu_indices(self.K, self.K, device=dev); i, j = self.iu; pr = lambda a, b_: (a[i]*b_[j]).T.contiguous()
         self.Pyy, self.Pyx, self.Pxx = pr(self.Fy, self.Fy), pr(self.Fy, self.Fx) + pr(self.Fx, self.Fy), pr(self.Fx, self.Fx); self.sum2 = (self.B[2:].view(k, 2, -1)**2).mean((1, 2)); self.cell, self.sep = cell, 80.0
     def apart(self, img, orders, D, L0=20.0, n=6000):

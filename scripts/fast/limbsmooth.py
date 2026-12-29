@@ -32,6 +32,7 @@ class Globe:                      # what is seen where: bare sunlit globe, sky, 
         w = v/s.pol; q = np if isinstance(u, np.ndarray) or np.isscalar(u) else __import__('torch')
         if not .5 < s.cos < 1 - 1e-6: return 1 - q.hypot(u, w)
         a, b = u*s.to_sun[0] + w*s.to_sun[1], w*s.to_sun[0] - u*s.to_sun[1]; return 1 - q.hypot(q.where(a < 0, a/s.cos, a), b)
+    def phase(s): return float(np.arccos(np.clip(np.cos(s.B)*np.cos(s.Bs)*np.cos(s.dl) + np.sin(s.B)*np.sin(s.Bs), -1, 1)))          # angle between Sun and observer, radians
     def sun(s, u, v):             # cosine of the Sun's distance from the zenith at the point of the globe seen at u, v
         x, y, z, ok = s.body(u, v); q = 1/(1 - s.f)**2; n = np.sqrt(x*x + y*y + (z*q)**2); return np.where(ok, (x*np.cos(s.Bs)*np.cos(s.dl) + y*np.cos(s.Bs)*np.sin(s.dl) + z*q*np.sin(s.Bs))/np.maximum(n, 1e-9), 0.)
     def ringzone(s, u, v, m=0.):  # inside the outline of the rings on the sky (m: margin in radii)

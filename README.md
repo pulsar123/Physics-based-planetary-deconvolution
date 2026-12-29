@@ -14,7 +14,7 @@ the raw frames instead. It estimates the blur of every single frame from a physi
 the mount and the camera, and solves for the one object that explains all frames at once (multi-frame blind
 deconvolution).
 
-- **Only one choice is left to the user:** how much noise the picture may have. 0.44 % of the peak brightness is a good value.
+- **Only one choice is left to the user:** how much noise the picture may have. 0.44 % of the peak brightness is a good value. A short capture at a very fine scale can look better with 0.7 %.
 - **No invented detail.** There is no picture of the planet and no trained network in the solver. A guard
   (`provenance.py`) stops the program if it opens anything but the raw captures, and every result lists the files it was made from.
   Detail beyond the telescope's resolution limit can only come from the two rules of the image step (see below), not from the frames.
@@ -28,7 +28,7 @@ deconvolution).
 | | Needed | Tested |
 |---|---|---|
 | GPU | NVIDIA, Turing generation (2018) or newer: GTX 16, RTX 20, 30, 40, 50 and the workstation cards of the same generations | **only an RTX 4060 Laptop (Ada, RTX 40)**. For the others it was only checked that the CUDA code compiles and that PyTorch supports them |
-| GPU memory | 8 GB recommended. The program measures what is free and moves frames that do not fit to main memory or disk | 8 GB. With a limit of 5.2 GB a Jupiter run of 1000 frames passed. A small planet (Neptune, 600 frames) needed 1.9 GB. The post-processing window needs about 2.5 GB for Saturn |
+| GPU memory | 8 GB recommended. The program measures what is free, works in portions that fit, and moves frames that do not fit to main memory or disk. A step that fails all the same is repeated in smaller portions | 8 GB. With a limit of 5.2 GB a Jupiter run of 1000 frames passed. A small planet (Neptune, 600 frames) needed 1.9 GB. The post-processing window needs about 2.5 GB for Saturn |
 | Main memory | 8 GB | 8 GB |
 | Disk | 15 GB for the software (PyTorch 7 GB, CUDA toolkit 6 GB), plus the captures (95 000 frames of Saturn: 43 GB). Folders of single frames are converted once and then take the space twice; 16-bit captures get an 8-bit copy, half their size. Frames that fit nowhere else go to temporary files | |
 | System | Linux on x86-64, or Windows 11 with WSL2 | Ubuntu 26.04 in WSL2. Native Linux should work but was not tried |
@@ -93,12 +93,14 @@ TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 Results: step 2 writes `data/fast_RUN.npz` and `out/advice_RUN.txt` (what to do better next time), step 4 `out/s15/PICTURE_n0.44_asinh.png` and the contrast plot, step 5 `out/final_jupiter_PICTURE_n0.44_asinh.png`,
 step 6 `out/physics_RUN.md`. Without step 3, use `RUN` instead of `RUN_c` in step 4.
 
+If step 2 is interrupted after its sampling stage, the same command with `RESUME=1` in front goes on from there (`data/state_RUN.pt`, removed when the run is complete).
+
 Options of step 1:
 
 | Option | Meaning |
 |---|---|
 | `--D`, `--eps` | aperture in m, and central obstruction as a fraction of it (0 for a refractor). Always needed |
-| `--pix` | image scale in arcsec per pixel (206265 x pixel size / focal length). **Needed for Saturn, Uranus, Neptune and the Moon.** For the other planets it is measured on the disk if it is left out |
+| `--pix` | image scale in arcsec per pixel (206265 x pixel size / focal length). **Needed for Saturn, Uranus, Neptune and the Moon.** For the other planets it is measured on the disk if it is left out, and the globe is measured again on the sharp picture during step 2 |
 | `--planet` | name of the planet; `--planet jupiter@2026-03-05T01:04:38` if the capture has no start time (UTC) |
 | `--texp`, `--dt` | exposure and time between two frames in ms. Read from the capture program's text file (SharpCap, FireCapture; same name as the capture) and from the time stamps. Without a text file, give `--texp` |
 | `--filter` | mono cameras: the filter (`L`, `R`, `IR685`, `CH4` ... or centre,width in nm) |
@@ -159,7 +161,7 @@ It works for planets in three colours. For the Moon use the terminal (below).
 | **Open...** (Ctrl+O) | | choose another picture |
 | **Contrast boost** | 0-1, 1 | puts back contrast that the smoothing of the solver took away. It comes from the frames, and only for detail that is clearly stronger than the noise. 0: off, 1: all that was lost |
 | **Remove ringing** | 0-1, 1 | takes out faint waves that run beside the outline of globe and rings. Cleans the sky; on the disk it does little |
-| **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Does nothing where the law does not fit (Jupiter) |
+| **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Where the wide correction does not hold (Jupiter), it only takes out a narrow bright rim just inside the sunlit limb, if there is one. Does nothing where the law does not fit the limb |
 | **Color** (list) | as in the finished picture | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
 | **Saturation** | 0-3, 1 | strength of the colours; brightness stays. 0: grey, 1: unchanged |
 | **Color noise allowed** | 0.1-2, 1 | how much colour noise may remain, compared with the finished picture. Lower: smoother colours. Matters most with strong saturation |
@@ -190,6 +192,26 @@ It works for planets in three colours. For the Moon use the terminal (below).
 The steps are those of the window: `contrast`, `ringing`, `limb`, `color` (`to=published`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
 `gamma` (`value`), `dither` (`amount`, `size`). `image` is `png16`, `png8` or `jpg`. Without a value: saturation 1.25, satellites x 10, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
 The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain.py`. Besides picture and recipe, this writes a plot of the measured contrast before and after.
+
+## Faint satellites
+
+Step 2 finds satellites near the planet by itself, on tracks it does not know (signal/noise 8 needed). `faint.py` goes deeper: it looks only where the known satellites must be.
+
+```bash
+# near the planet, after a run with derotation; --wide also searches the whole sensor in the raw frames
+.venv/bin/python scripts/fast/faint.py RUN --wide
+# without derotation: whole sensor only
+.venv/bin/python scripts/fast/faint.py RUN --settings scripts/fast/TARGET.json
+```
+
+- All frames are added along the predicted way of each satellite. Nothing has to be visible in a single frame. Signal/noise 5 in the sum, in both halves of the frames, counts as found.
+- For every satellite the program prints its magnitude in the tables, the measured one, and the **limit**: the faintest satellite that would have been found at that place.
+- It needs the internet once per capture: the places come from [JPL Horizons](https://ssd.jpl.nasa.gov/horizons/). Only the satellite's number and the time are sent. The answers are kept in `data/moons_*.json`.
+- It needs the direction of north: from the settings, from the derotation, or `--north ANGLE` (`--mirror` for a mirrored picture). With `--wide` it warns if another direction fits better. That happens when the telescope was turned over at the meridian.
+- A bright satellite beside its predicted place shows an error of the capture computer's clock. `--clock SECONDS` corrects it.
+- `--inject MAGNITUDE` tests the search: artificial moons are added to the data in memory and looked for. No picture is changed.
+
+Results: a table, `out/faint_RUN.png` (every predicted place, in units of the noise) and `data/faint_RUN.json`.
 
 ## Reproducing the results
 
@@ -322,11 +344,13 @@ To keep in mind:
   On simulated Neptune frames of 25 ms with a raised black level, the code finds blur and aberrations from the planet alone.
 - **Moon.** Detail is reliable to about 0.7" (simulated Moon with known truth), not to the telescope's limit of 0.55". Below 1.0" the picture has about 80 % of
   the contrast of BXT followed by Shake Reduction, above that more.
-- **Generality.** Two telescopes and cameras so far. Exposures of 60 ms and more make the finest detail too strong, and below about 20 photons per pixel contrast is lost.
+- **Generality.** Three telescopes and cameras so far. Exposures of 60 ms and more make the finest detail too strong, and below about 20 photons per pixel contrast is lost.
   From a single focus position the sign of the spherical aberration can stay open.
 - **Speed.** With derotation the solution takes 27 minutes for Saturn (95 000 frames) and 37 for Jupiter (11 500 frames, larger disk) on the laptop GPU.
-- **Derotation.** On three minutes of Jupiter it hardly shows. On Saturn the rotation is recognised in green only; red and blue are solved without it.
-- **Jupiter's limb.** A faint glow stays just outside one limb.
+- **Derotation.** On three minutes of Jupiter the picture without derotation looks a little stronger in contrast. On simulated frames with known truth that extra contrast
+  is not real: without derotation the blur comes out too large and the finest detail is boosted. With derotation the picture is nearer to the truth. On Saturn the rotation is recognised in green only; red and blue are solved without it.
+- **Jupiter's limb.** A faint glow can stay just outside one limb. With the globe measured on the sharp picture it is about half as bright (simulation). A capture from a 600 mm telescope also shows a bright rim, about
+  4 camera pixels wide, just inside the sunlit limb. Its cause is not known. The step `limb` takes it out of the picture, not out of the solution.
 
 ## Acknowledgements
 
