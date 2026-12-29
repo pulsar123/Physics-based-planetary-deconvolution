@@ -53,6 +53,7 @@ Then, in the main folder of the repository:
 
 ```bash
 uv venv --python 3.12 .venv
+source .venv/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install -r requirements.txt
 export PATH=$PATH:/usr/local/cuda/bin
@@ -60,8 +61,8 @@ bash scripts/fast/build.sh
 mkdir -p data/scratch_s15 data/scratch_s16 out/s15
 ```
 
-`uv venv` downloads Python 3.12 if it is missing; Tk for the post-processing window is part of it. The two `uv pip` lines use the folder `.venv` made by the first line, so run them all
-in the main folder. If they still report an old Python, `.venv` was made with it: make it again with `uv venv --clear --python 3.12 .venv`. (With the Python of the system instead, 3.12 or
+`uv venv` downloads Python 3.12 if it is missing; Tk for the post-processing window is part of it. `source` makes the two `uv pip` lines install into it. Run them all in the main folder and
+keep the name `.venv`, with the dot: the commands below use it. If they still report an old Python, `.venv` was made with it: make it again with `uv venv --clear --python 3.12 .venv`. (With the Python of the system instead, 3.12 or
 newer, use `--python /usr/bin/python3` and install `python3-tk` with `apt`.) `build.sh` compiles for the GPU in the computer; for another one
 set for example `CUDA_ARCH=sm_86`. WSL2 shows the window by itself on Windows 11. On another computer without a screen, use the browser page (see below).
 
