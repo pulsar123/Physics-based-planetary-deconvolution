@@ -70,6 +70,7 @@ class Turbulence:
         (its image displacement is modelled per frame, the rest enters C as a loss).  fast: sd (um OPD) of every mode's evolution within one exposure; (moments, modes, modes): roots of the covariance of the change at several moments of it (Solve.changes).
         part: share of the distant turbulence that differs over the target, by mode (small targets: little); its mean stands for the orders beyond the modes
         ratio: strength of every mode in the mean wavefront of an exposure relative to the instantaneous one (the frames' wavefronts, for which C is made)"""
+        import memory; bs = 2*memory.portion(bs//2, 2*56*M*M, .85, 2)          # screens at once (measured: some 12 MB each); only a nearly full card changes the number
         g = torch.Generator(device=dev); g.manual_seed(seed); J1 = o.J1; D, eps = o.D, o.eps; prad = math.radians(o.pix/3600)/o.scale; NS, DS = 256, 0.0025; self.r0, self.L0 = r0, L0; assert D < 0.55*NS*DS or True
         if D > 0.4*NS*DS: DS = D/(0.4*NS)
         # Zernike projection on the screen grid

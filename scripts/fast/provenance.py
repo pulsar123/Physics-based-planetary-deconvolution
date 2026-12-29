@@ -17,6 +17,7 @@ OUTSIDE = {'socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname', 'sock
            'webbrowser.open', 'subprocess.Popen', 'os.system', 'os.exec', 'os.posix_spawn', 'os.fork', 'os.forkpty', 'pty.spawn', 'shutil.copyfile', 'os.link', 'os.symlink', 'os.rename'}          # network, other programs, renaming of files
 def _hook(ev, args):
     if not S['on']: return
+    if ev == 'os.exec' and os.fsdecode(args[0]) == sys.executable and [os.fsdecode(v) for v in args[1]] == [sys.executable, *sys.orig_argv[1:]]: return          # the same program with the same words once more, in smaller portions (memory.restart): it sets up this guard again
     if ev in OUTSIDE: raise RuntimeError(f'provenance guard: a result must not use the network, start other programs or rename files ({ev})')
     if ev != 'open' or not isinstance(args[0], (str, bytes)): return
     p = os.path.realpath(os.fsdecode(args[0])); mode, flags = args[1], args[2]

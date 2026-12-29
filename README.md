@@ -74,7 +74,7 @@ In the commands, replace the words in capitals: `TARGET` (name of the settings f
 
 ```bash
 # 1. settings file, camera, and the position of the target in every frame
-.venv/bin/python scripts/fast/newtarget.py TARGET --planet jupiter --D 0.2794 --eps 0.34 TAG=CAPTURE
+.venv/bin/python scripts/fast/newtarget.py TARGET --planet jupiter --D 0.2794 --eps 0.34 --mirrored no TAG=CAPTURE
 # 2. solve: wavefronts of all frames and the object, turned back to one moment (derotation); writes advice for the next night
 .venv/bin/python scripts/fast/solve.py scripts/fast/TARGET.json RUN
 # 3. large planets: what is left of the telescope's aberrations, from the ringing beside the limb; refuses if it would not help
@@ -104,16 +104,18 @@ Options of step 1:
 | `--planet` | name of the planet; `--planet jupiter@2026-03-05T01:04:38` if the capture has no start time (UTC) |
 | `--texp`, `--dt` | exposure and time between two frames in ms. Read from the capture program's text file (SharpCap, FireCapture; same name as the capture) and from the time stamps. Without a text file, give `--texp` |
 | `--filter` | mono cameras: the filter (`L`, `R`, `IR685`, `CH4` ... or centre,width in nm) |
-| `--north` | direction of north in the picture, degrees clockwise from up. Only if the program asks for it |
+| `--mirrored yes` or `no` | **always needed with `--planet`**. `no`: Newton, or SCT and refractor without a diagonal. `yes`: an odd number of mirrors (SCT or refractor with a star diagonal), or a picture that was flipped. The frames cannot tell this safely |
+| `--north` | rough direction of celestial north in the picture, degrees clockwise from up (0 up, 90 right, 180 down). **Only if the program asks for it.** 30 degrees are good enough, step 2 tunes it |
 | `--hotfilter off` | the hot-pixel removal of the camera was off |
 
-`newtarget.py --help` lists all of them. The program prints which text file and which numbers it used: check them.
+`newtarget.py --help` lists all of them. At the end, step 1 prints a short list, `PLEASE CHECK`: every number the result rests on, where it came from, and what looks odd. Text files beside a capture can be wrong.
 
 Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only).
 
-**Orientation for the derotation.** No satellite and no rings are needed. The program uses `--north ANGLE` if it is given, then the shape of the disk, rings
-and shadows, then the motion of the planet's own detail between the frames. The rotation is used only if it predicts frames that were
-not used better than a planet that stands still. If nothing shows, a message asks for `--north`.
+**Orientation for the derotation.** No satellite and no rings are needed. Step 1 finds the rough direction of the planet's north pole (`orient.py`): from the drift of the
+planet's own detail (its speed must fit the known rotation), from the rings or the flattened disk, and, if these are not clear, from bright satellites on the sensor (this asks JPL Horizons once,
+sending only the bodies' numbers and the time). If nothing is clear and the planet turns enough to matter, the program stops and asks for `--north`. Step 2 then fine-tunes the
+direction on frames that were not used for the picture, and warns if they prefer the opposite of `--mirrored`. The rotation is used only if it predicts those frames better than a planet that stands still.
 
 **Measured contrast** (`contrast.py`, last output of step 4). For every size of detail in arcsec: the share of the true contrast that the picture
 shows, the same for a plain stack and for a perfect telescope, and the real detail against the noise. The true contrast comes from the product of
@@ -129,7 +131,7 @@ network and with nothing but the raw frames in sight: `RENDER="0.44 PICTURE" bas
   brightness in the bright areas and less in dark ones (any other number works too). An enlarged picture has no texture below the telescope's limit, and without grain it can look painted.
   The grain is made by the computer and carries no information.
 - **Natural colours:** `white.py` measures the colour of moonlight in a Moon capture (only 8-bit captures of the SVBONY SV705C). Put its two numbers into the settings file as `"white"`.
-- **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --north ANGLE --pix SCALE` in step 1. The
+- **Small planets with slow exposures** (Uranus, Neptune at 200 ms): add `--planet uranus --mirrored no --pix SCALE` in step 1 (and `--north ANGLE` if you know it). The
   blur is then calibrated on the known apparent size of the planet. Leave out step 3. The way the picture ends at the finest scales (`FADE=1`)
   did not help these two: write `FADE=0` in front of step 4.
 - **Targets larger than the sensor** (Moon): `moonchain.py NAME --D 0.2 --eps 0.465 --pix 0.105 [ref=data/fast_EARLIER.npz] TAG=CAPTURE ...` (with your telescope's numbers) goes from the raw frames to the finished picture of
@@ -233,7 +235,7 @@ The method can be tried on any raw planetary capture. What it needs:
 | `captures`: `tag`, `path`, `frames`, `bayer` | name, file, number of frames, colour pattern (`MMMM`: mono) |
 | `captures`: `texp`, `dt`, `start`, `middle` | exposure and frame interval (ms), start in seconds of the UTC day, middle of the capture (UTC). Several captures of a planet all need `start` |
 | `captures`: `cam`, or `setting`, `wb`, `wbs` | camera as measured on the frames, or gain setting and white-balance factors (SV705C) |
-| `derotate`: `planet`, `utc`, `north` | derotation; leave the entry out to switch it off |
+| `derotate`: `planet`, `utc`, `mirror`, `tilt`, `about` | derotation: mirrored (-1) or not (1), direction of the planet's north pole and how far it may be off (degrees; 0: exact, not tuned). Leave the entry out to switch it off |
 | `disk`, `night` | small planets: computed size of the disk; numbers from another capture of the same night |
 | `white` | colour of a white source in this camera: red/green, blue/green |
 | `J`, `r0`, `extended` | wavefront modes per frame, first guess of the seeing (m), object larger than the sensor |

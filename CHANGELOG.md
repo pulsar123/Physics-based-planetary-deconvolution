@@ -1,5 +1,27 @@
 # Change log
 
+## 2026-12-29, lessons of three captures from other observers
+
+### Changed (needs your attention)
+- **`--mirrored yes` or `no` must now be given with `--planet`.** Whether a picture is mirrored was guessed from the frames before. The evidence is too weak, and it was once wrong.
+  Settings files written earlier still work; they count as not mirrored.
+
+### Added
+- **North is estimated before the solution** (`orient.py`, under a minute): from the drift of the planet's detail, checked against the known speed of the rotation, from rings or the flattened disk, and from bright satellites.
+  If nothing is clear and it matters, step 1 stops and asks for a rough `--north`. Step 2 tunes the direction on frames that were not used for the picture, and warns if they contradict `--mirrored`.
+- **`PLEASE CHECK` list** at the end of step 1: all numbers the result rests on, where they came from, and what looks odd.
+- **Main memory is planned like the graphics memory.** Portions of raw frames follow what is free in the computer. Every program prints its highest use of both at the end.
+- **A program that still runs out of memory starts itself again with half the portions** (steps 1 and 3 to 7). Step 2 does so once its sampling stage is saved, and goes on from there.
+
+### Fixed
+- Out of memory while registering frames of large sensors (12 megapixels on an 8 GB card, full HD on a small one). The positions are unchanged.
+- Fixed batch sizes in the search for satellites, the refraction measurement, the camera model and `faint.py --wide`.
+- `render.py` says so when the card is too small to draw the picture at double size.
+- The direction of north from the raw frames now leads. The solution could prefer a wrong one: on a capture of Mars it was 27 degrees off (the picture hardly changed, the stated north did).
+- The set-up of 12-megapixel captures needed more than 4 GB of graphics memory in the camera measurement.
+- The turbulence model follows the free graphics memory.
+- The guard against foreign inputs no longer blocks a program that starts itself again after running out of memory. It allows exactly that and nothing else.
+
 ## 2026-12-29, Mars with a wide camera range and 8-bit files
 
 Tested on a Mars capture from another telescope and camera (280 mm, disk of 112 pixels, 32 000 frames, 8 bit).

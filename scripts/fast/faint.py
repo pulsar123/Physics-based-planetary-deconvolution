@@ -79,7 +79,7 @@ class Wide:
     def __init__(s, caps, tref, zoom, minutes=2., log=print):
         import rawio; from concurrent.futures import ThreadPoolExecutor; s.B = []; P = 40; t0 = time.time(); s.caps = caps
         for c in caps:
-            A = rawio.open_raw(c.get('path') or f'data/{c["tag"]}.npy'); N, H, W = A.shape; r = np.load(f'data/reg_{c["tag"]}.npz')['shift'].mean(1)[:N]; ce = r.mean(0); d = np.round(r - ce).astype(int); nb = int(np.clip(round(N*c['dt']/6e4/minutes), 2, 12)); e = np.linspace(0, N, 2*nb + 1).astype(int)
+            A = rawio.open_raw(c.get('path') or f'data/{c["tag"]}.npy'); N, H, W = A.shape; r = np.load(f'data/reg_{c["tag"]}.npz')['shift'].mean(1)[:N]; ce = r.mean(0); d = np.round(r - ce).astype(int); import memory; nb = int(np.clip(round(N*c['dt']/6e4/minutes), 2, np.clip(.5*memory.main()/len(caps)/(56*(H + 2*P)*(W + 2*P)), 2, 12))); e = np.linspace(0, N, 2*nb + 1).astype(int)
             def one(b):
                 a = np.zeros((H + 2*P, W + 2*P), np.float32); w = np.zeros_like(a)
                 for i in range(e[b], e[b + 1]):

@@ -4,13 +4,13 @@ frame-to-frame fluctuations and many random starts alone.
   find(caps, ...)      sources outside the target that are seen in (nearly) all time slices of a capture on a straight track: position and velocity in the target's frame
   Source(c, src, ...)  mean raw image around the source in registered frames; misfit(p, a, ...) compares it with the PSFs of a model through the camera's response"""
 import math, numpy as np, torch
-import fmfbd as fm
+import fmfbd as fm, memory
 dev = 'cuda'; f32, f64 = torch.float32, torch.float64
 def slices(c, nt=12, n=8192, ch=1):       # mean raw frame of one colour in nt time slices, registered on the target -> light, one value per Bayer cell (2 px); whole sensor
-    N, FH, FW = fm.rawio.open_raw(c['path']).shape; sh = np.abs(c['reg'] - c['ref']); m = 2*int(np.ceil(np.quantile(sh, 0.95)/2)) + 2; m = min(m, FH//8*2, FW//8*2); crop = (m, m, FH - 2*m, FW - 2*m); idx = np.unique(np.linspace(0, N - 1, min(n, N)).astype(int)); ed = np.linspace(0, N, nt + 1); st = max(1, int(2.0e9/(FH*FW/2))); out = []; tm = []; S = [0.0]*nt; q = [0]*nt; ts = [0.0]*nt
+    N, FH, FW = fm.rawio.open_raw(c['path']).shape; sh = np.abs(c['reg'] - c['ref']); m = 2*int(np.ceil(np.quantile(sh, 0.95)/2)) + 2; m = min(m, FH//8*2, FW//8*2); crop = (m, m, FH - 2*m, FW - 2*m); idx = np.unique(np.linspace(0, N - 1, min(n, N)).astype(int)); ed = np.linspace(0, N, nt + 1); st = max(16, int(min(2.0e9, .3*memory.room())/(FH*FW/2))); out = []; tm = []; S = [0.0]*nt; q = [0]*nt; ts = [0.0]*nt
     for a in range(0, len(idx), st):
         fr = fm.Frames(c['path'], c['reg'], idx[a:a + st], crop, ch, ref=c['ref'], chunk=max(16, int(4e8/(FH*FW)))); k = np.searchsorted(ed, fr.idx, side='right') - 1
-        for i in np.unique(k): j = np.nonzero(k == i)[0]; S[i] = S[i] + sum(c['det'].lin(fr.D[b[0]:b[-1] + 1]).sum(0) for b in np.array_split(j, max(1, len(j)//256))); q[i] += len(j); ts[i] += float(fr.idx[j].sum())
+        for i in np.unique(k): j = np.nonzero(k == i)[0]; S[i] = S[i] + sum(c['det'].lin(fr.D[b[0]:b[-1] + 1]).sum(0) for b in np.array_split(j, -(-len(j)//memory.portion(256, 16*fr.D[0].numel(), .3)))); q[i] += len(j); ts[i] += float(fr.idx[j].sum())
         sub = fr.sub; del fr
     I = torch.stack([sum(c['det'].even((S[i][k]/q[i]).contiguous()) for k in range(len(sub)))/len(sub) for i in range(nt)]); return I, np.array(ts)/np.array(q), m + sum(y for y, _ in sub)/len(sub), m + sum(x for _, x in sub)/len(sub)
 def matched(I, fwhm, R=9, deg=3):         # amplitude and signal/noise of a point source on a cubic background at every place (window of radius R cells); fwhm in px
@@ -19,6 +19,7 @@ def matched(I, fwhm, R=9, deg=3):         # amplitude and signal/noise of a poin
 def sharpen(I, psf, fwhm=7.5, eps=3e-4):     # removes the glare of the target: deconvolution of the mean frames with the mean PSF (64, 64: 2-px grid) down to a Gaussian of fwhm px
     n, h, w = I.shape; H, W = h + 64, w + 64; b = torch.zeros(H, W, device=dev); q = psf/psf.sum(); b[:32, :32], b[:32, -32:], b[-32:, :32], b[-32:, -32:] = q[:32, :32], q[:32, 32:], q[32:, :32], q[32:, 32:]; P = torch.fft.rfft2(b); ky = torch.fft.fftfreq(H, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(W, device=dev)[None]/2; G = torch.exp(-2*(math.pi*fwhm/2.355)**2*(ky**2 + kx**2)); X = torch.nn.functional.pad(I[:, None], (32,)*4, mode='replicate')[:, 0]
     return torch.fft.irfft2(torch.fft.rfft2(X)*G*torch.conj(P)/(P.abs()**2 + eps), s=(H, W))[:, 32:-32, 32:-32]
+@memory.again
 def find(caps, psf, log=print, ch=1, fwhm=7.5, zmin=8.0, vmax=1.6, nt=12, n=8192):
     """synthetic tracking: everything that is fixed to the target is removed from the sharpened mean frames of many time slices, then the rest is summed along every possible straight drift.
     psf: approximate mean PSF (any reasonable seeing: it only removes the glare of the target).  Captures with a known start time ('start', s) are searched together.

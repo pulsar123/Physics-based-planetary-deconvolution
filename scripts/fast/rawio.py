@@ -102,7 +102,8 @@ def track(path, i0, n=1024, q=4, jump=10, threads=8):          # coarse position
         return torch.fft.rfft2((v - v.mean((1, 2), keepdim=True))*t)*bp
     R = spec([i0])[0]
     def go(ix):
-        for a in range(0, len(ix), 64): C = torch.fft.irfft2(spec(ix[a:a + 64])*torch.conj(R), s=(h, w)).flatten(1).argmax(1).cpu().numpy(); pos.update({int(i): (((c//w + h//2) % h - h//2)*q, ((c % w + w//2) % w - w//2)*q) for i, c in zip(ix[a:a + 64], C)})
+        import memory; m_ = memory.lots(64, 40*h*w, 8*FH*FW/64 + 5*h*w, least=4)
+        for a in range(0, len(ix), m_): C = torch.fft.irfft2(spec(ix[a:a + m_])*torch.conj(R), s=(h, w)).flatten(1).argmax(1).cpu().numpy(); pos.update({int(i): (((c//w + h//2) % h - h//2)*q, ((c % w + w//2) % w - w//2)*q) for i, c in zip(ix[a:a + m_], C)})
     go(np.unique(np.linspace(0, N - 1, min(n, N)).astype(int)))
     k = np.array(sorted(pos)); p = np.array([pos[i] for i in k]); more = [np.arange(a + 1, b) for a, b, d in zip(k[:-1], k[1:], np.abs(np.diff(p, axis=0)).max(1)) if d > jump and b > a + 1]
     if more: go(np.concatenate(more))
@@ -113,7 +114,7 @@ def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4,
     dev = 'cuda'; t0 = time.time(); A = open_raw(path); N, FH, FW = A.shape; assert A.dtype == np.uint8, f'{path}: 8-bit codes expected (newtarget.py makes them)'; b_ = bayer or pattern(path); G = [(i//2, i % 2) for i, c in enumerate(b_) if c == 'G'] or [(0, 0), (1, 1)]; y0, x0, H, W = crop or (0, 0, FH, FW); y0, x0, H, W = [2*(v//2) for v in (y0, x0, H, W)]; h, w = H//2, W//2
     ky = torch.fft.fftfreq(h, device=dev)[:, None]/2; kx = torch.fft.rfftfreq(w, device=dev)[None]/2; kr = torch.sqrt(ky**2 + kx**2); sel = torch.nonzero((kr < kmax) & (kr > 0.7/min(H, W))); iy, ix = sel[:, 0], sel[:, 1]; KY, KX = ky[iy, 0], kx[0, ix]; wt = torch.where(ix > 0, 2.0, 1.0)
     ty = torch.hann_window(h//4*2, periodic=False, device=dev); tx = torch.hann_window(w//4*2, periodic=False, device=dev); wy = torch.ones(h, device=dev); wx = torch.ones(w, device=dev); wy[:h//4], wy[-(h//4):] = ty[:h//4], ty[-(h//4):]; wx[:w//4], wx[-(w//4):] = tx[:w//4], tx[-(w//4):]
-    fd = os.open(path, os.O_RDONLY); off = A.offset
+    import memory; K_ = len(iy); one = 48*h*w + 60*K_; fd = os.open(path, os.O_RDONLY); off = A.offset          # one: bytes on the card per frame, spectra included
     def load(idx, sh=None):                 # spectra (n, 2, K) of both green lattices at the low frequencies; sh: even integer window offsets (n, 2: y, x) already known
         n = len(idx); buf = np.empty((n, H, FW), np.uint8); oy = np.zeros(n, int) if sh is None else np.clip(sh[:, 0], -(y0//2*2), (FH - H - y0)//2*2).astype(int); ox = np.zeros(n, int) if sh is None else np.clip(sh[:, 1], -(x0//2*2), (FW - W - x0)//2*2).astype(int)
         def rd(j): fill(fd, buf[j], off + (int(idx[j])*FH + y0 + int(oy[j]))*FW)
@@ -130,13 +131,15 @@ def register(path, out=None, crop=None, bayer=None, nref=1024, kmax=0.10, its=4,
             j = torch.as_tensor(b[k:k + 256], device=dev); u = torch.as_tensor(m[b[k:k + 256]], device=dev, dtype=torch.float32) - (o[j] if torch.is_tensor(o) else o); y = 2*((torch.arange(h, device=dev) + h//2) % h - h//2)[None] - u[:, :1]; x = 2*((torch.arange(w, device=dev) + w//2) % w - w//2)[None] - u[:, 1:]; H_, W_ = 2*h, 2*w
             y, x = (y + H_//2) % H_ - H_//2, (x + W_//2) % W_ - W_//2; d[j] = g(torch.where((y.abs() < lim)[:, :, None] & (x.abs() < lim)[:, None], c[j], torch.full_like(c[j], -1e30)))
         return d, len(b)
-    def match(F, R, d=None, coarse=True):   # shift d (n, 2: y, x) that maximises the correlation of the frames with the reference spectrum R
+    def match(F, R, d=None, coarse=True):   # in portions that fit
+        m = memory.lots(len(F), 24*h*w + 60*K_); return torch.cat([match_(F[a:a + m], R, None if d is None else d[a:a + m], coarse) for a in range(0, len(F), m)])
+    def match_(F, R, d, coarse):            # shift d (n, 2: y, x) that maximises the correlation of the frames with the reference spectrum R
         C = F*torch.conj(R)*wt
         if coarse: q = torch.zeros(len(C), h, w//2 + 1, dtype=torch.complex64, device=dev); q[:, iy, ix] = C; c = torch.fft.irfft2(q, s=(h, w)).flatten(1).argmax(1); d = torch.stack([(c//w + h//2) % h - h//2, (c % w + w//2) % w - w//2], 1).float()*2
         for _ in range(6):
             p = C*torch.exp(2j*math.pi*(d[:, :1]*KY + d[:, 1:]*KX)); u, v = p.imag, p.real; gy, gx = -(u*KY).sum(1), -(u*KX).sum(1); a, b, c = -(v*KY**2).sum(1), -(v*KY*KX).sum(1), -(v*KX**2).sum(1); det = a*c - b*b; s = torch.stack([-(c*gy - b*gx)/det, -(a*gx - b*gy)/det], 1)/(2*math.pi); ok = (a < 0) & (det > 0); d = d + torch.where(ok[:, None], s, torch.zeros_like(s)).clamp(-1, 1)
         return d
-    bs = max(16, int(4e8/(H*FW))); ir = np.unique(np.linspace(0, N - 1, min(nref, N)).astype(int)); R = None; d = None
+    bs = memory.lots(N, one + H*FW, 2.2*H*FW, most=4e8/(H*FW), least=4); nref = memory.lots(nref, 8*K_, share=.2, least=48); ir = np.unique(np.linspace(0, N - 1, min(nref, N)).astype(int)); R = None; d = None
     far = None
     if crop is not None: far, k_ = track(path, int(ir[len(ir)//2])); log(f'coarse track from {k_} whole frames: y {far[:, 0].min():+.0f} to {far[:, 0].max():+.0f}, x {far[:, 1].min():+.0f} to {far[:, 1].max():+.0f} px   [{time.time() - t0:.0f}s]')
     parts = [load(ir[a:a + bs], None if far is None else 2*np.round(far[ir[a:a + bs]]/2))[0].mean(1) for a in range(0, len(ir), bs)]; F = torch.cat(parts); R = F[len(F)//2]

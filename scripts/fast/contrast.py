@@ -11,7 +11,7 @@ Size of a detail: one bright and one dark line together (period).
   detail, noise     rms brightness variation of this size in the picture relative to the brightness around: what both halves show, and half their difference
 Everything on the inside of the target, 3.5 periods from its outline (the step at the limb would drown all detail); targets too small for that: outline included.  Errors: from blocks of the area (jackknife).
 Limits: an error of the blur that is the same in both halves (wrong diameter of the telescope, vibration nobody modelled) changes the true contrast and is not seen here."""
-import sys, os, json, math, csv, numpy as np, torch; from scipy import ndimage as ndi; from astropy.io import fits
+import sys, os, json, math, csv, numpy as np, torch; sys.path[:0] = [p for p in ('scripts/fast', 'scripts') if p not in sys.path]; import memory; from scipy import ndimage as ndi; from astropy.io import fits
 STEP, WIDE = 1.10, .10          # spacing of the sizes; width of one size class (sd of the logarithm)
 RISE = 1.3               # where the halves agree by less than .3, the true contrast may not grow by more than this from one size to the next finer one
 INSET, CELLS = 3.5, 30          # distance from the outline (periods); smallest area (periods squared) for a measurement

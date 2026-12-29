@@ -63,7 +63,7 @@ class Detector:
         def zeros(q): i = torch.bucketize(torch.nn.functional.conv2d(q[:, None], k)[:, 0], ed).reshape(-1); w = torch.bincount(i, minlength=10).double()[1:9]; return torch.bincount(i, weights=(q[:, 1:-1, 1:-1] == 0).double().reshape(-1), minlength=10)[1:9]/w.clamp(min=1), w          # share of zeros in bins of the mean level of the eight neighbours
         z, w = zeros(F)
         def miss(be):
-            self.b = float(be*g1); self.tail(); gen = torch.Generator(device=dev); gen.manual_seed(4); L = self.light(M); q = torch.cat([self.simulate(L.expand(min(256, n - a), -1, -1).contiguous(), gen).float() if self.edges is None else self.val[self.simulate(L.expand(min(256, n - a), -1, -1).contiguous(), gen).long()] - self.val[0] for a in range(0, n, 256)]); y, v = zeros(q); ok = (w > 500) & (v > 500) & (z > 0.005); return float(((y - z)*w)[ok].sum()/w[ok].sum()) if bool(ok.any()) else None
+            self.b = float(be*g1); self.tail(); gen = torch.Generator(device=dev); gen.manual_seed(4); L = self.light(M); p_ = max(4, min(256, int(5e8/(16*L.numel())))); q = torch.cat([self.simulate(L.expand(min(p_, n - a), -1, -1).contiguous(), gen).float() if self.edges is None else self.val[self.simulate(L.expand(min(p_, n - a), -1, -1).contiguous(), gen).long()] - self.val[0] for a in range(0, n, p_)]); y, v = zeros(q); ok = (w > 500) & (v > 500) & (z > 0.005); return float(((y - z)*w)[ok].sum()/w[ok].sum()) if bool(ok.any()) else None
         a, b = (B_E - .5, B_E + .3) if start is None else (start - .4, start + .4); fa, fb = miss(a), miss(b)
         if fa is None or fb is None: return None if start is not None else b
         for _ in range(2):

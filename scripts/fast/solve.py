@@ -93,7 +93,8 @@ class Solve:
         segs = segs[self.inside(c, segs).all(1)]
         s = fm.Session(c['tag'], segs.reshape(-1), self.crop, c['det'], c.get('oe', c['o']), self.g, c['reg'], c['path'], [54, 232, 409], ref=c['ref'], stats=c.get('maps')); s.set_gp(self.gp, c.get('av', self.gp.av0(0.22) if hasattr(self.gp, 'av0') else None)); u = c.get('U0', torch.zeros(self.gp.Cy, self.gp.Cx, 2, device=dev)); s.U0 = (u[h] if isinstance(u, list) else u).clone(); s.nseg = len(segs); self.slot(s, c); s.set_smear(c['motion']['L'], c['motion']['var'], c['motion'].get('vib')); s.known = bool(c.get('known')); return s
     # ---- a target that moves while the captures run: rotation of a globe, tracks of satellites (derotate.py, satellites.py).  Settings: "derotate": {"planet": name, "utc": time of the geometry (default: middle of the first
-    #      capture), "north": direction of north in the picture, degrees from the vertical towards +x (not needed when rings show the axis), "rate": degrees per day (default: the planet's), "step": px a cloud may move within a slot}
+    #      capture), "north": rough direction of north in the picture, degrees from the vertical towards +x, or "tilt": the same for the planet's north pole; "about": how far it may be off (0: exact, not tuned),
+    #      "mirror": -1 for a mirrored picture (always an input), "rate": degrees per day (default: the planet's), "step": px a cloud may move within a slot}
     def turning(self):               # (re)builds the motion from the picture as it is; one operator per half (they share the maps)
         q = self.cfg.get('derotate')
         if not q: return
@@ -165,9 +166,9 @@ class Solve:
         g = self.g; return [sum(float(mv[h].gain(X[h], *D[(h if own else 1 - h, k)][:2], range(c['slots'][0], sum(c['slots']))).sum()) for h in (0, 1) for k, c in enumerate(self.caps))*2/(g.Hf*g.Wf)/sg for own in (True, False)]
     @staticmethod
     def turns(a, b, a_, b_): return a > max(0., b) and a_ > 0 > b_          # does the globe turn?  a, b: gain against a globe that stands still, right and wrong sense, on the frames NOT used: the right sense must predict them best (any motion helps a little here: it averages noise).  a_, b_: the same on the frames used: the wrong sense must fit them worse than no motion at all; where it helps even there, the motion only imitates faults of the blur
-    ALIKE = .05                      # share of the rotation's own evidence that faults of the blur can pretend: mirrored needs more than this over upright.  Axis inclined by B: truth and mirror picture differ by about (2 sin B)^2, .0024 for a Jupiter with B = 1.4 degrees; a wrong 'mirrored' won there with .03 (the Great Red Spot and Europa showed it).  Both turn the clouds alike, only satellites need to know
+    ALIKE = .2                       # a warning 'mirrored?' needs the mirrored globe to be better by this share of the rotation's own evidence.  Whether a picture is mirrored is an input (newtarget.py --mirrored): both turn the clouds almost alike, and a wrong 'mirrored' won once with .03 (the Great Red Spot and Europa showed it)
+    ABOUT, FINE = 12., .04           # degrees: how far a direction of north may be off that comes without its error (observers know it roughly); lambda/D: a direction is fine enough when its error moves no cloud by more than this at the ends of the capture
     LEAST = .67                      # lambda/D: a motion of this length widens the finest detail by a tenth
-    turned0 = ()                     # what the settings say about the orientation
     def sized(self, lam=None, soft=None, X=None, duals=None):
         """the globe as large as it is in the sharp picture, not as large as the image scale says.  The edge of the picture only proposes: how far the steepest place lies inside the true limb depends on the planet (Jupiter 1.25 px; on Mars, with a brighter
         limb, that rule made the globe .65 % too small).  As soon as the rotation is known (soft: pictures without fine detail, X: with it), the frames that were not used decide between this size and the one of the settings"""
@@ -192,33 +193,38 @@ class Solve:
         move = geo.fastest()*float(np.ptp(self.times)); least = self.LEAST*5.24*fm.UNIT
         if not geo.known and not geo.shows and move < least:          # direction unknown and hardly any motion: slow changes of the blur would be taken for it (Uranus, 200 ms: a wrong direction won clearly), and there is nothing to gain
             self.cfg['derotate'] = dict(self.cfg['derotate'], rate=0.); self.turning(); self.log(f'   rotation of the disk: at most {move:.1f} px during these captures, less than the picture can show ({least:.1f} px), and the direction of the planet is not known: treated as standing still (--north would allow a trial)'); return
-        import derotate; self.sized(); geo = self.geo_; self.asked = dict(self.cfg['derotate']); self.doubt = False; self.turned0 = tuple(k for k in ('tilt', 'north') if self.cfg['derotate'].get(k) is not None)
+        import derotate; self.sized(); geo = self.geo_; self.asked = dict(self.cfg['derotate']); self.doubt = False
         memory.quiet()
         g = self.g; q = self.cfg['derotate'] = dict(self.cfg['derotate']); X = [v.double().clone() for v in self.x]; G = torch.exp(-2*(math.pi*5/2.3548)**2*(torch.fft.fftfreq(g.Hf, device=dev)[:, None]**2 + torch.fft.rfftfreq(g.Wf, device=dev)[None]**2)); soft = [torch.fft.irfft2(torch.fft.rfft2(v)*G, s=v.shape).clamp(min=0) for v in X]; log, self.log = self.log, lambda *a: None; R0 = derotate.RATE[geo.planet] if q.get('rate') is None else q['rate']*geo.mirror; L = {}; own = {}; t0 = time.time(); duals = [b._admm for b in self.ob]          # all start from the same picture without fine detail; how strong detail may be (expected) is read from the picture as it is, or true detail is held down and the rotation cannot win
         def test(t, m, f):
             k = (round(t, 2), m, f)
             if k not in L: q.update(tilt=t, mirror=m, rate=R0*m*(f or 1)); self.x = X; self.turning(); self.moves = self.moves if f else [v.paced(0) for v in self.moves]; self.x = [v.clone() for v in soft]; [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, law=X, even=True); own[k], L[k] = self.agree(self.x, self.moves, self.slotAB, self.sig2)
             return L[k]
-        t, m = geo.tilt, geo.mirror; still = test(t, m, 0); own0 = own[(round(t, 2), m, 0)]; why = 'known'; alike = False; wr = lambda a: (a + 180) % 360 - 180
-        if not geo.known:                # turned or mirrored camera: nothing is assumed.  First what can be seen at once (rings in front, their shadow, night side), then the motion itself
-            P = ((X[0] + X[1])/2).cpu().numpy(); C = [(wr(a), b) for a in (t, t + 180) for b in (1, -1)]
+        t, m = geo.tilt, geo.mirror; still = test(t, m, 0); own0 = own[(round(t, 2), m, 0)]; why = 'given'; wr = lambda a: (a + 180) % 360 - 180
+        fine = float(np.clip(math.degrees(self.FINE*5.24*fm.UNIT/max(.5*move, 1e-3)), 1., 15.))
+        def tune(t, h):          # best direction near t: steps h, half of it, ... on the unused frames.  As long as the best one lies at the end the search goes on that way, so a poor start is no harm
+            h = max(h, fine)
+            while True:
+                far = 0
+                while (b := max((wr(t - h), wr(t), wr(t + h)), key=lambda a: test(a, m, 1))) != wr(t) and far < 360: t = b; far += h
+                if h <= fine: break
+                h = max(h/2, fine)
+            l_, c_, r_ = [test(wr(t + d), m, 1) for d in (-h, 0., h)]; return wr(t + h*min(.5, max(-.5, .5*(r_ - l_)/max(2*c_ - l_ - r_, 1e-9))))          # top of the parabola through the last three
+        if geo.known and geo.gl.rings:          # the outline of the rings is far more exact than any motion
+            import limbsmooth as ls; u = ls.axis(((X[0] + X[1])/2).cpu().numpy()); t = wr(u if abs(wr(u - t)) < 90 else u + 180) if q.get('about', 1) else t; why = 'axis of the rings, end as given'
+        elif geo.known: t0_, a_ = t, float(q.get('about') or self.ABOUT); t = tune(t, float(q.get('about') or self.ABOUT)) if q.get('about', 1) else t; why = 'fine-tuned from ' + str(q.get('source') or 'the direction given'); far_ = abs(wr(t - t0_)) > max(2*a_, 1.5*fine)          # "about": 0: exact, do not touch
+        else:                # nothing is known.  First what can be seen at once (rings in front, their shadow, night side), then the motion itself.  Mirrored or not is known (settings)
+            P = ((X[0] + X[1])/2).cpu().numpy(); C = [wr(a) for a in ((t, t + 180) if geo.shows else np.arange(-180, 180, 30.))]
             if geo.shows or geo.gl.phased:
-                C = [(wr(a), b) for a in ((t, t + 180) if geo.shows else np.arange(-180, 180, 15.)) for b in (1, -1)]; v = [geo.turned(*c, P).rough(P) for c in C]; C = [c for c, e in zip(C, v) if e < 1.25*min(v)]; why = 'seen on the picture'
-            if not geo.shows: C = [(float(a), 1) for a in np.arange(-180, 180, 30.)] if not geo.gl.phased else C[::max(1, len(C)//12)]
-            C = sorted(C, key=(lambda c: test(*c, -1) - test(*c, 1)) if len(C) <= 4 else (lambda c: -test(*c, 1)))          # right against wrong sense of the SAME globe: a slightly different outline (night side on the other limb) is worth as much as a small rotation, and must not decide (Saturn once came out mirrored)
-            if not geo.shows: C = sorted(C + [(wr(a + 180), -b) for a, b in C[:4]], key=lambda c: -test(*c, 1))          # a mirrored picture moves almost the same way, but its latitudes are bent the other way
-            t, m = C[0]
-            if len(C) > 1: why = 'found from the motion'
-            if not geo.shows:
-                for d in (15., 7.5): t = max((t - d, t, t + d), key=lambda a: test(wr(a), m, 1)); t = wr(t)
-                if test(wr(t + 180), -m, 1) > test(t, m, 1) + 10: t, m = wr(t + 180), -m
-                l_, c_, r_ = [test(wr(t + d), m, 1) for d in (-7.5, 0., 7.5)]; t = wr(t + 7.5*min(.5, max(-.5, .5*(r_ - l_)/max(2*c_ - l_ - r_, 1e-9))))          # top of the parabola through the last three
-            o = (wr(t + 180), -m); test(*o, 1) if m == -1 and not geo.shows else None        # the same motion in the picture; only the direction of the axis (small for most planets) tells them apart: upright is the rule
-            if o in C or m == -1 and not geo.shows:
-                sure = max(10., self.ALIKE*(test(t, m, 1) - test(t, m, 0))); d = m*(test(t, m, 1) - test(*o, 1)); alike = d > -sure and d < sure; t, m = (t, m) if (m == 1) == (d > -sure) else o          # d: upright better than mirrored by so much
-        still = test(t, m, 0); own0 = own[(round(t, 2), m, 0)]; a, b = test(t, m, 1) - still, test(t, m, -1) - still; a_, b_ = [own[(round(t, 2), m, f)] - own0 for f in (1, -1)]; ok = self.turns(a, b, a_, b_) and (geo.known or geo.shows or a > max(10., 2*b)); self.doubt = not ok and a > max(0., b); q.update(tilt=t if ok or geo.known or geo.shows else None, mirror=m, rate=R0*m if ok else 0.); [q.pop(k) for k in ('tilt',) if q[k] is None or geo.known and not 'tilt' in self.turned0]; self.x = X; self.turning(); [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, even=True); self.log = log; g_ = self.geo_
-        if not geo.known and (ok or why == 'seen on the picture'): self.log(f'   orientation of the picture ({why}, {len(L)} trials, {time.time() - t0:.0f}s): north pole of {geo.planet} {wr(t):+.1f} degrees clockwise from up, celestial north {wr(t + m*geo.g["pole_PA"]):+.1f} degrees' + (', picture mirrored' if m < 0 else '') + (' (or upside down to this and mirrored: the axis is too little inclined to tell, and for the derotation it is the same)' if alike else ''))
-        elif not geo.known: self.log(f'   orientation of the picture: not found from the frames (the target shows neither its axis nor a motion): give --north if you need it')
+                C = C if geo.shows else [wr(a) for a in np.arange(-180, 180, 15.)]; v = [geo.turned(a, m, P).rough(P) for a in C]; C = [a for a, e in zip(C, v) if e < 1.25*min(v)]; why = 'seen on the picture'; C = C if geo.shows else C[::max(1, len(C)//12)]
+            if len(C) > 1: why = 'found from the motion'; C = sorted(C, key=(lambda a: test(a, m, -1) - test(a, m, 1)) if len(C) <= 4 else (lambda a: -test(a, m, 1)))          # right against wrong sense of the SAME globe: a slightly different outline (night side on the other limb) is worth as much as a small rotation, and must not decide (Saturn once came out mirrored)
+            t = C[0] if geo.shows else tune(C[0], 15.)
+        if geo.known and not geo.gl.rings and far_ and 'source' in q:          # the wavefronts were found with a picture that stood still and have taken up part of the motion: these frames prefer wrong directions too (Mars: -28 and -37 degrees instead of -55, as its map shows).  orient.py looks at the raw frames, which know nothing of that: it leads
+            log(f'   direction of the north pole: the wavefronts of the frames prefer {t:+.0f} degrees, more than twice the error away from {t0_:+.0f} +- {a_:.0f} ({q["source"]}): the start is kept'); t = t0_; why = str(q['source'])
+        still = test(t, m, 0); own0 = own[(round(t, 2), m, 0)]; a, b = test(t, m, 1) - still, test(t, m, -1) - still; a_, b_ = [own[(round(t, 2), m, f)] - own0 for f in (1, -1)]; ok = self.turns(a, b, a_, b_) and (geo.known or geo.shows or a > max(10., 2*b)); mirrored = test(wr(t + 180), -m, 1) - test(t, m, 1) if ok and not geo.shows else 0.; self.doubt = not ok and a > max(0., b); t = t if ok or not geo.known else geo.tilt; [q.pop(k, None) for k in ('tilt', 'north', 'about')]; q.update(mirror=m, rate=R0*m if ok else 0., **({} if not (ok or geo.known or geo.shows) else dict(tilt=t, about=0))); self.x = X; self.turning(); [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, even=True); self.log = log; g_ = self.geo_
+        if ok or why == 'seen on the picture': self.log(f'   orientation of the picture ({why}, {len(L)} trials, {time.time() - t0:.0f}s): north pole of {geo.planet} {wr(t):+.1f} degrees clockwise from up' + (f' ({wr(t - geo.tilt):+.1f} against the start)' if geo.known else '') + f', celestial north {wr(t + m*geo.g["pole_PA"]):+.1f} degrees; +-{fine:.0f} degrees change nothing in the picture; it is taken as ' + ('mirrored' if m < 0 else 'not mirrored') + ' (settings)')
+        elif not geo.known: self.log(f'   orientation of the picture: not found from the frames (the target shows neither its axis nor a motion): give a rough --north if you need it')
+        if ok and mirrored > max(10., self.ALIKE*a): self.log(f'   WARNING: is the picture really {"mirrored" if m < 0 else "not mirrored"}?  The unused frames prefer the opposite by {mirrored:.0f} ({100*mirrored/a:.0f} % of the evidence for the rotation): check --mirrored')
         self.log(f'   rotation of the disk: the frames that were not used agree better by {a:+.0f} than with a disk that stands still ({b:+.0f} for the wrong sense), the frames used by {a_:+.0f} ({b_:+.0f}) -> ' + ('used' if ok else 'does not show in this capture, the disk is treated as standing still')); self.sized(lam, soft, X, duals) if ok else None          # once more: only now the rotation can tell
     @memory.again
     def addmoons(self, lam):            # satellites in the window: found in the slots' statistics, then part of the motion
@@ -744,6 +750,7 @@ if __name__ == '__main__':
     if back: prov.guard({half: 'state of this run after the sampling stage'}, json.load(open(cf)), syn); P.restore(half)
     else: P.startup(); (P.contest() if (P.g.open or getattr(P, 'unsure', False)) and getattr(P, 'own', None) and int(E.get('CONTEST', 1)) else None); P.learn(int(E.get('SUB', 512)), int(E.get('ROUNDS', 3)), hold=True)
     if int(E.get('POST', 20)) and not back: P.sample(int(E.get('POST', 20)), int(E.get('BURN', 1000)), float(E['LAMS']) if E.get('LAMS') else None); P.dump(half)
+    memory.GOON[0] = True          # from here on a run that does not fit goes on by itself from the saved state
     if int(E.get('FULL', 1)):
         fm.Solver.timing = bool(int(E.get('TIMING', 0))); P.whole(lam=float(E['LAMS']) if E.get('LAMS') else None, nmax=int(E['NMAX']) if E.get('NMAX') else None)
         if int(E.get('COLOUR', 1)) and not P.mono: P.colours(lam=float(E['LAMS']) if E.get('LAMS') else None)

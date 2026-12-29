@@ -17,7 +17,7 @@ GM = dict(mercury=2.2032e13, venus=3.2486e14, mars=4.2828e13, jupiter=1.26687e17
 RKM = dict(mercury=2440.5, venus=6051.8, mars=3396.2, jupiter=71492., saturn=60268., uranus=25559., neptune=24764.)
 class Geometry:
     """where the globe is in the picture and how it turns.  tilt: direction of the equator in the picture (degrees, down to the right), p: centre y, x and equatorial radius (px, full grid).  mirror: -1 if the picture is
-    mirrored (odd number of mirrors, e.g. a star diagonal).  Neither has to be known: axis from the shape (rings or flattening), the rest from the frames (solve.sense)"""
+    mirrored (odd number of mirrors, e.g. a star diagonal): an input.  The direction: roughly from orient.py or the user, or from the shape and the frames, then fine-tuned (solve.sense)"""
     def __init__(s, planet, utc, pix, tilt=None, north=None, rate=None, p=None, mirror=1, size=1.):
         import edgering; s.planet, s.utc, s.pix = planet, utc, pix; s.mirror = mirror; s.gl, s.g = edgering.globe_of(planet, utc, mirror=mirror); s.size = size; s.R = float(s.g['ang_radius_arcsec']/pix*size); s.tilt = tilt if tilt is not None else north - mirror*s.g['pole_PA'] if north is not None else None; s.p = p; s.rate = mirror*RATE[planet] if rate is None else rate; s.shows = bool(s.gl.rings) or s.R*(1 - s.gl.pol) > 2.; s.known = s.tilt is not None          # shows: the outline tells the direction of the axis
         if s.tilt is not None: s.tilt = (s.tilt + 180) % 360 - 180
