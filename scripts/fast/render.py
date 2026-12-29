@@ -89,7 +89,7 @@ def gain(ns, mu):                 # weight of every spatial frequency on the fin
     q = 1/(1 + (mu*ns)**SOFT); h = g.Hf//2; o = torch.zeros(g.Hf*F, g.Wf*F//2 + 1, device=dev, dtype=f64); o[:h, :g.Wf//2 + 1] = q[:h]; o[-h:, :g.Wf//2 + 1] = q[-h:]; return o*gauss(FMIN, k2)
 FILT = int(E.get('FILT', 1)); SOFT = float(E.get('SOFT', 0.5));          # SOFT < 1: gentler fall-off than signal/(signal + noise), which would draw a thin bright line along sharp edges
 RULE = float(E.get('RULE', 1.0)); BM = [round(FMIN*1.12**i, 3) for i in range(20)]          # allowed strength of the rule relative to the best for prediction (0: no limit, always the finest beam); beams tried
-def curve(beta):                  # noise (%), score of the blurred and of the plain image for a range of lambda
+def curve(beta, LG):                  # noise (%), score of the blurred and of the plain image for a range of lambda
     ix = [i for l in LG for i in (1, 2)]; Y, _ = solver(A[ix][:, :1], B[ix][:, :1], s2[:1], [l/2 for l in LG for i in (1, 2)], beta, X0[None, :1].expand(len(ix), -1, -1, -1), iters=1200); R = blur(Y, TB, 1); m = mask(torch.as_tensor(lo_[0]), 1); h1 = hp(1); o = []
     for j in range(len(LG)): d = crop(blur(Y[2*j, 0] - Y[2*j + 1, 0], TB*h1, 1), 1)/2; o.append((100*float(d[m].std())/peak, (misfit(R[2*j, 0], 2) + misfit(R[2*j + 1, 0], 1))/2, (misfit(Y[2*j, 0], 2) + misfit(Y[2*j + 1, 0], 1))/2, *[100*float((crop(blur(Y[2*j, 0] - Y[2*j + 1, 0], gauss(b, KY**2 + KX**2)*h1, 1), 1)/2)[m].std())/peak for b in BM]))
     return np.array(o)
@@ -101,6 +101,14 @@ def halves(Y):                    # agreement of the two halves, band by band, i
     f = torch.sqrt(k2); a, b = [torch.fft.rfft2(Y[i, 0].double()) for i in (1, 2)]; m = torch.zeros(g.Hf*F, g.Wf*F, dtype=torch.bool, device=dev); crop(m, F)[...] = torch.as_tensor(ndi.binary_dilation(mask(None, F).cpu().numpy(), iterations=8*F), device=dev); o = []
     for l, h in ((.10, .13), (.13, .16), (.16, .19), (.19, .22), (.22, .26), (.26, .32)): w = torch.sigmoid((f - l)/.003)*torch.sigmoid((h - f)/.003); p, r = [torch.fft.irfft2(z*w, s=(g.Hf*F, g.Wf*F))[m] for z in (a, b)]; o.append(f'{pix/l:.2f}-{pix/h:.2f}": {float((p*r).mean()/(p.std()*r.std())):.2f}')
     return '  '.join(o)
+def trusted(FD):                  # -> share of the detail of every size that may be put back: agreement r of the two halves inside the target, for all frames together 2 r/(1 + r); never rising again towards finer sizes
+    Y = FD.back([0.]*len(CH), FMIN); f = torch.sqrt(k2); m = torch.zeros(g.Hf*F, g.Wf*F, dtype=torch.bool, device=dev); crop(m, F)[...] = torch.as_tensor(ndi.binary_erosion(mask(None, F).cpu().numpy(), iterations=max(1, int(lod*F))), device=dev); o = []; e = [.02*1.13**i for i in range(26)]; c_ = [math.sqrt(a*b) for a, b in zip(e, e[1:])]
+    if int(m.sum()) < 40*(lod*F)**2: return None          # too small a target to tell
+    for c in range(len(CH)):
+        a, b = [torch.fft.rfft2(Y[i, c].double()) for i in (1, 2)]; r = []
+        for l, h in zip(e, e[1:]): w = torch.sigmoid((f - l)/.002)*torch.sigmoid((h - f)/.002); p, q_ = [torch.fft.irfft2(z*w, s=(g.Hf*F, g.Wf*F))[m] for z in (a, b)]; r.append(float((p*q_).mean()/(p.std()*q_.std()).clamp(min=1e-30)))
+        r = np.clip(r, 0, 1); r = np.minimum.accumulate(2*r/(1 + r)); say(f'   {NAME[CH[c]]}: put back at most ' + '  '.join(f'{pix/k_:.2f}": {100*v:.0f}%' for k_, v in zip(c_, r) if .5 < k_*lod < 1.3)); o.append(torch.as_tensor(np.interp(torch.sqrt(FD.K2).cpu().numpy(), c_, r), device=dev, dtype=f64))
+    return torch.stack(o)
 rec = prov.record([before] if before else None); clean = bool(before) and prov.check(rec); u16 = lambda v, wp: (np.clip(v/wp, 0, 1)*65535 + .5).astype(np.uint16)
 FADE = int(E.get('FADE', 0 if g.open else 1)) and TGT == 'auto'; RING = float(E.get('RING', 0.7)); QUIET = float(E.get('QUIET', 0.6)); BEYOND = float(E.get('BEYOND', 0.5)); FD = None          # FADE=1: a picture of the rule as weak as the budget allows, what it took away is put back up to the budget (fade.py); 0: a budget is met by the rule and a filter (older pictures; still the default for targets that fill the window: on a Moon tile with few frames FADE=1 is softer at .44 %, better at 1 %)
 CUR = None; GRAIN = float(E.get('GRAIN', 0))          # GRAIN=1: a second picture for the eye with fine grain made by the computer (show.dither), rms in % of full brightness; no data file is touched
@@ -110,10 +118,11 @@ def rule_picture(N, old=None):   # the rule at the strength that predicts unseen
     global eps, beta, lam, lamc, om, CUR
     if CUR is None: Ef = torch.where(B > 1e-9*B.amax((2, 3), keepdim=True), A/B.clamp(min=1e-300), 0); nf = noise(torch.fft.irfft2(image.finer(Ef, F)*F**2, s=(g.Hf*F, g.Wf*F)), gauss(.67*lod, k2)*(k2 < lod**-2))[0]; eps = 2*nf/100*peak if E.get('EPS', 'auto') == 'auto' else float(E['EPS']); 
     if CUR is None:
-        for _ in range(4):          # strengths of the rule tried: moved on while the best one lies at an end
-            CU = {b: curve(b) for b in BE}; beta = min(CU, key=lambda b: CU[b][:, 2].min()); i_ = int(np.argmin(CU[beta][:, 2]))
+        CU, old_ = {}, []
+        for _ in range(4):          # strengths of the rule tried: more of them while the best one lies at an end (the list grows; when it was moved instead, the strength that the noise budget needs fell out of it)
+            new = [l for l in LG if l not in old_]; add = {b: curve(b, new) for b in BE}; CU = {b: np.concatenate([CU[b], add[b]]) if CU else add[b] for b in BE}; CU = {b: v[np.argsort(old_ + new)] for b, v in CU.items()}; LG[:] = old_ = sorted(old_ + new); beta = min(CU, key=lambda b: CU[b][:, 2].min()); i_ = int(np.argmin(CU[beta][:, 2]))
             if 0 < i_ < len(LG) - 1: break
-            LG[:] = [l*2.2**(-8 if i_ == 0 else 8) for l in LG]; say(f'best strength of the rule at the end of the list: now {LG[0]:.2g} ... {LG[-1]:.2g}')
+            LG[:] = [LG[0]*2.2**-i for i in range(8, 0, -1)] + LG if i_ == 0 else LG + [LG[-1]*2.2**i for i in range(1, 9)]; say(f'best strength of the rule at the end of the list: now {LG[0]:.2g} ... {LG[-1]:.2g}')
         CUR = (CU, nf)
     CU, nf = CUR; lamc = LG[int(np.argmin(CU[beta][:, 2]))]/2; ib = int(np.argmin(np.abs(np.array(BM) - max(FMIN, .5*lod)))); lq = math.exp(at(np.log(CU[beta][:, 3 + ib]), np.log(LG), math.log(QUIET*N))); new = max(RULE*lamc, lq)
     if old is not None and abs(math.log(new/lam)) < .05: return old
@@ -126,7 +135,7 @@ def rule_picture(N, old=None):   # the rule at the strength that predicts unseen
         if not hot or t == 3: break
         for c in hot: om[c] = min(om[c]*(n[c]/(.9*max(N, n[0])))**3.5, 50.0)
         Y = run(lam, om, 1500, run.state)
-    run.state = None; fd = fade.Fade(A, B, Y, F, KY, KX, k2, gauss, noise, crop, lod, peak, BN); fd.test(lambda a, b: solver(a, b, s2[:1], [lam]*3, beta, X0[None, :1].expand(3, -1, -1, -1), F=F, iters=ITO//2)[0]); say('noise of the picture of the rule ' + ' '.join(f'{NAME[c]} {v:.2f}' for c, v in zip(CH, noise(Y, gauss(max(FMIN, .5*lod), k2)))) + f' % at {max(FMIN, .5*lod):.1f} px' + (f'; extra smoothing R {om[1]:.2f} B {om[2]:.2f}' if len(CH) == 3 else '')); return fd
+    run.state = None; fd = fade.Fade(A, B, Y, F, KY, KX, k2, gauss, noise, crop, lod, peak, BN); fd.trust = trusted(fd) if int(E.get('TRUST', 1)) else None; fd.test(lambda a, b: solver(a, b, s2[:1], [lam]*3, beta, X0[None, :1].expand(3, -1, -1, -1), F=F, iters=ITO//2)[0]); say('noise of the picture of the rule ' + ' '.join(f'{NAME[c]} {v:.2f}' for c, v in zip(CH, noise(Y, gauss(max(FMIN, .5*lod), k2)))) + f' % at {max(FMIN, .5*lod):.1f} px' + (f'; extra smoothing R {om[1]:.2f} B {om[2]:.2f}' if len(CH) == 3 else '')); return fd
 for N in BUD:
     Y = R = S = Pw = ST = None; torch.cuda.empty_cache(); fb = FMIN; T = gauss(fb, k2) if TGT == 'auto' else torch.as_tensor(pm.target_otf(TGT, torch.sqrt(k2).cpu().numpy(), 1, (torch.sinc(ky)*torch.sinc(kx)).cpu().numpy(), eps=OBS), device=dev)
     if FADE:
@@ -134,7 +143,7 @@ for N in BUD:
         if E.get('SHOWFADE'): print('   beam, noise of the rule alone, ringing, blur: ' + ' | '.join(' '.join(f'{v:.2f}' for v in q) for q in FD.table))
         say(f'budget {N:g} %: finest beam whose edges ring at most {RING:g} x the noise and with at most {BEYOND:g} % of detail from the rule alone: {fb:.2f} px (ringing {rg:.2f} %); noise without / with everything put back ' + ' '.join(f'{NAME[c]} {a:.2f}/{b:.2f}' for c, a, b in zip(CH, n0, n1)) + ' %; share put back at ' + ' '.join(f'{pix/k_:.2f}": {100*float(sh[(kr_ - k_).abs() < .004].median()):.0f}%' for k_ in (.10, .12, .14, .16, .17, .18, .19, .20)) + ('' if n1[0] > N else '   (the frames have no more noise to give: budget not used up)'))
     else:
-        wide = False; eps = 2*N/100*peak if E.get('EPS', 'auto') == 'auto' else float(E['EPS']); CU = {b: curve(b) for b in BE}; best = {b: LG[int(np.argmin(c[:, 2]))]/2 for b, c in CU.items()}          # (the halves were made with half of lambda: the same balance between frames and rule as in the image from all frames)
+        wide = False; eps = 2*N/100*peak if E.get('EPS', 'auto') == 'auto' else float(E['EPS']); CU = {b: curve(b, LG) for b in BE}; best = {b: LG[int(np.argmin(c[:, 2]))]/2 for b, c in CU.items()}          # (the halves were made with half of lambda: the same balance between frames and rule as in the image from all frames)
         sc = {b: at(np.log(c[:, 0]), c[:, 1], math.log(N)) for b, c in CU.items()}; beta = min(sc, key=sc.get); lamc = best[beta]; lam = math.exp(at(np.log(CU[beta][:, 0]), np.log(LG), math.log(N))); om = [1.0]*len(CH)
         if RULE and TGT == 'auto':     # the rule may not be stronger than what predicts unseen frames best: the rest of the noise is taken out by a wider beam, which flattens nothing
             lim = {b: RULE*best[b] for b in BE}; pl = {b: float(c[:, 2].min()) for b, c in CU.items()}; b_ = min(pl, key=pl.get)

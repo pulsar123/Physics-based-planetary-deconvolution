@@ -121,8 +121,9 @@ class Solve:
     def expected(self, x, B, sg):    # what a scale of the picture may cost: noise power of a mode / strength expected at that scale (power law through the scales that the frames see well), in units of B
         """the picture of a turning disk needs it (one that stands still mixes no scales, there it would only blur): turned patterns beyond the telescope's limit land partly at scales that the frames do see, and with them the fit would imitate small faults of the blur that differ from slot to slot"""
         g = self.g; N = g.Hf*g.Wf*sg; n = 48; b = (g.kr/float(g.kr.max())*(n - 1)).round().long().reshape(-1); f64 = torch.float64; one = torch.ones(len(b), device=dev, dtype=f64); c = torch.zeros(n, device=dev, dtype=f64).index_add_(0, b, one).clamp(min=1); ring = lambda v: (torch.zeros(n, device=dev, dtype=f64).index_add_(0, b, v.double().reshape(-1))/c).cpu().numpy()
-        P, I, k = ring(g.toq(torch.fft.rfft2(x.double())).abs()**2), ring(B), ring(g.kr); ok = (k > .03/fm.UNIT) & (P*I > 30*N); ok = ok if ok.sum() > 3 else (k > .015/fm.UNIT) & (P*I > 5*N); q = np.polyfit(np.log(k[ok]), np.log(P[ok]), 1) if ok.sum() > 3 else [0]; ok = ok if ok.any() else np.arange(len(k)) == 1; q = q if q[0] < -1 else [-1., np.log(P[ok]).mean() + np.log(k[ok]).mean()]; self.law = q[0]
+        P, I, k = ring(g.toq(torch.fft.rfft2(x.double())).abs()**2), ring(B), ring(g.kr); i0 = int(np.argmax(k > .03/fm.UNIT)); P[i0:] = np.minimum.accumulate(P[i0:]) if self.FALLS else P[i0:]; ok = (k > .03/fm.UNIT) & (P*I > 30*N); ok = ok if ok.sum() > 3 else (k > .015/fm.UNIT) & (P*I > 5*N); q = np.polyfit(np.log(k[ok]), np.log(P[ok]), 1) if ok.sum() > 3 else [0]; ok = ok if ok.any() else np.arange(len(k)) == 1; q = q if q[0] < -1 else [-1., np.log(P[ok]).mean() + np.log(k[ok]).mean()]; self.law = q[0]
         r = N/torch.exp(q[0]*torch.log(g.kr.double().clamp(min=.03/fm.UNIT)) + q[1]); return r*(r/B.clamp(min=1e-3*r)) if self.STEEP else r          # steep: weight 1/(1 + 1/s^2) with s = signal/noise of the scale instead of 1/(1 + 1/s): nothing is lost where the frames see well (s = 30: .1 instead of 3 %), and what they do not see is held just as well
+    FALLS = bool(int(E.get('FALLS', 1)))          # detail gets weaker towards finer scales; where it rises again it is a ripple, and the law must not take it as a reason to allow more of it (Mars in red: the ripple fed itself)
     STEEP = bool(int(E.get('STEEP', 1))); CLOUDS = bool(int(E.get('CLOUDS', 1)))          # CLOUDS: the expectation concerns the inside of the globe only (Moving.clouds): a limb or a ring edge has far more fine structure than the law of the clouds allows, and damped edges ring
     @memory.again
     def settle(self, col=None, its=30, lam=None, hs=(0, 1), tol=2e-4, law=None, even=False):      # picture step for a moving target: picture and statistics at the reference moment agree with the statistics of the slots (no frame is needed).  col: a colour's dict
@@ -167,11 +168,23 @@ class Solve:
     ALIKE = .05                      # share of the rotation's own evidence that faults of the blur can pretend: mirrored needs more than this over upright.  Axis inclined by B: truth and mirror picture differ by about (2 sin B)^2, .0024 for a Jupiter with B = 1.4 degrees; a wrong 'mirrored' won there with .03 (the Great Red Spot and Europa showed it).  Both turn the clouds alike, only satellites need to know
     LEAST = .67                      # lambda/D: a motion of this length widens the finest detail by a tenth
     turned0 = ()                     # what the settings say about the orientation
-    def sized(self):                 # the globe as large as it is in the sharp picture, not as large as the image scale says
-        if not int(E.get('SIZED', 1)): return
-        q = self.cfg['derotate']; z = self.geo_.measured(((self.x[0] + self.x[1])/2).double().cpu().numpy()) if self.geo_ is not None else None
-        if z is None or abs(z[0] - 1) < max(.0015, 3*z[1]) or abs(z[0] - 1) > .04: return
-        q['size'] = float((q.get('size') or 1.)*z[0]); p = self.cfg['telescope']['pix']; self.log(f'   size of the globe on the sharp picture: {100*(q["size"] - 1):+.2f} % (+-{100*z[1]:.2f}) against the image scale of the settings; {p/q["size"]:.5g} arcsec per px would fit.  Used for the globe'); self.turning(); self.settle(its=24, lam=getattr(self, 'lamo', None), even=True)
+    def sized(self, lam=None, soft=None, X=None, duals=None):
+        """the globe as large as it is in the sharp picture, not as large as the image scale says.  The edge of the picture only proposes: how far the steepest place lies inside the true limb depends on the planet (Jupiter 1.25 px; on Mars, with a brighter
+        limb, that rule made the globe .65 % too small).  As soon as the rotation is known (soft: pictures without fine detail, X: with it), the frames that were not used decide between this size and the one of the settings"""
+        if not int(E.get('SIZED', 1)) or self.geo_ is None: return
+        q = self.cfg['derotate']; now = float(q.get('size') or 1.); z = self.geo_.measured(((self.x[0] + self.x[1])/2).double().cpu().numpy()); p = self.cfg['telescope']['pix']; say = lambda v: f'{100*(v - 1):+.2f} % against the image scale of the settings ({p/v:.5g} arcsec per px)'
+        if z is not None and abs(z[0] - 1) > .04: self.log(f'   size of the globe: the edge of the sharp picture says {say(now*z[0])}: more than 4 %, not believed; check the image scale (--pix)'); z = None
+        new = now*z[0] if z is not None and abs(z[0] - 1) >= max(.0015, 2*z[1]) else now
+        if soft is None:
+            if new != now: q['size'] = float(new); self.log(f'   size of the globe: {say(new)} from the edge of the sharp picture, for the search of the orientation'); self.turning(); self.settle(its=24, lam=getattr(self, 'lamo', None), even=True)
+            return
+        L = {}; log, self.log = self.log, lambda *a: None
+        def test(v):
+            v = round(v, 5)
+            if v not in L: q['size'] = v; self.x = X; self.turning(); self.x = [w.clone() for w in soft]; [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, law=X, even=True); L[v] = self.agree(self.x, self.moves, self.slotAB, self.sig2)[1]
+            return L[v]
+        C = sorted({round(v, 5) for v in (1., now, new)}); c = max(C, key=test) if len(C) > 1 else C[0]; self.log = log; q['size'] = float(c); self.x = X; self.turning(); [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, even=True)          # no free search: that comes out .3 % too small on a simulated Jupiter, whose limb is dark
+        self.log(f'   size of the globe: {say(c)}, chosen by the frames that were not used (' + ', '.join(f'{100*(v - 1):+.2f} %: {L[v] - L[c]:+.0f}' for v in sorted(L)) + ')') if L else self.log(f'   size of the globe: {say(c)}; the edge of the sharp picture agrees')
     @memory.again
     def sense(self, lam):               # does the rotation of the disk show in these frames?  It is used only if the half of the frames that was not used for the picture agrees better with it than with a disk that stands still AND than with one that turns the wrong way (this last one tells how much the faults of the blur alone can pretend)
         geo = getattr(self, 'geo_', None)
@@ -206,7 +219,7 @@ class Solve:
         still = test(t, m, 0); own0 = own[(round(t, 2), m, 0)]; a, b = test(t, m, 1) - still, test(t, m, -1) - still; a_, b_ = [own[(round(t, 2), m, f)] - own0 for f in (1, -1)]; ok = self.turns(a, b, a_, b_) and (geo.known or geo.shows or a > max(10., 2*b)); self.doubt = not ok and a > max(0., b); q.update(tilt=t if ok or geo.known or geo.shows else None, mirror=m, rate=R0*m if ok else 0.); [q.pop(k) for k in ('tilt',) if q[k] is None or geo.known and not 'tilt' in self.turned0]; self.x = X; self.turning(); [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, even=True); self.log = log; g_ = self.geo_
         if not geo.known and (ok or why == 'seen on the picture'): self.log(f'   orientation of the picture ({why}, {len(L)} trials, {time.time() - t0:.0f}s): north pole of {geo.planet} {wr(t):+.1f} degrees clockwise from up, celestial north {wr(t + m*geo.g["pole_PA"]):+.1f} degrees' + (', picture mirrored' if m < 0 else '') + (' (or upside down to this and mirrored: the axis is too little inclined to tell, and for the derotation it is the same)' if alike else ''))
         elif not geo.known: self.log(f'   orientation of the picture: not found from the frames (the target shows neither its axis nor a motion): give --north if you need it')
-        self.log(f'   rotation of the disk: the frames that were not used agree better by {a:+.0f} than with a disk that stands still ({b:+.0f} for the wrong sense), the frames used by {a_:+.0f} ({b_:+.0f}) -> ' + ('used' if ok else 'does not show in this capture, the disk is treated as standing still')); self.sized() if ok else None          # once more: only now it is certain on which side the Sun is
+        self.log(f'   rotation of the disk: the frames that were not used agree better by {a:+.0f} than with a disk that stands still ({b:+.0f} for the wrong sense), the frames used by {a_:+.0f} ({b_:+.0f}) -> ' + ('used' if ok else 'does not show in this capture, the disk is treated as standing still')); self.sized(lam, soft, X, duals) if ok else None          # once more: only now the rotation can tell
     @memory.again
     def addmoons(self, lam):            # satellites in the window: found in the slots' statistics, then part of the motion
         if not self.cfg['derotate'].get('satellites', True): return

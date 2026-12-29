@@ -170,6 +170,36 @@ def edges(o, dtype, most=250):
         while e[-1] < end and len(e) < 400: e.append(e[-1] + max(1, round(f*sd(e[-1])/o['step']))*o['step'])
         if len(e) <= most: break
     e = np.ceil(np.array(e)/o['step'])*o['step']; e = np.unique(e); o['fine'] = float(f); e = e[e < min(o['sat'], end)] if o['sat'] <= 65535 else e; e = np.r_[e, o['sat']] if o['sat'] <= 65535 and o['sat'] - e[-1] < 60*sd(o['sat']) else e; k = 256 - len(e); return np.r_[e, e[-1] + o['step']*np.arange(1, k + 2)] if k > 0 else np.r_[e[:256], e[255] + o['step']]          # unused codes follow above
+def uneven(A, bayer, log=print, n=4000):
+    """8-bit files: how wide each of the 256 numbers really is, per colour.  Many cameras convert to 10 or 12 bits, multiply red and blue by the white balance and only then cut to 8 bits: a number then holds e.g. sometimes 3 and
+    sometimes 2 steps of the converter.  Taken as equal, they bend the brightness scale by some .1 % in a saw tooth, and the solver draws that as contour lines (Mars, ASI678MC).  One pair (m: converter steps per number, f: phase)
+    must explain the whole pattern of too rare and too frequent numbers in the histogram.  -> {colour: 257 borders in raw numbers}, only for the colours where it does"""
+    N, H, W = A.shape; ix = np.unique(np.linspace(0, N - 1, min(N, n)).astype(int)); L = lat(bayer); H, W = H//2*2, W//2*2; out = {}
+    def one(q):
+        h = np.zeros((2, 2, 256))
+        for i in q: f = np.asarray(A[i])[:H, :W]; [[h.__setitem__((a, b), h[a, b] + np.bincount(f[a::2, b::2].reshape(-1), minlength=256)) for b in (0, 1)] for a in (0, 1)]
+        return h
+    with ThreadPoolExecutor(8) as ex: h4 = sum(ex.map(one, np.array_split(ix, 16)))
+    for ch in ((1,) if 'M' in bayer else (0, 1, 2)):
+        h = sum(h4[a, b] for a, b in L[ch]); top = np.nonzero(h > 2000)[0]
+        if len(top) < 40: continue
+        k = np.arange(6, top.max() + 1); g = np.log(h[np.clip(np.r_[k[0] - 4:k[-1] + 5], 0, 255)] + 1.); g = np.convolve(g, np.ones(3)/3, 'same'); k = k[abs(g[8:] - g[:-8]) < 1.2]          # not where the histogram falls steeply (sky, brightest numbers)
+        if len(k) < 30: continue
+        P = np.zeros((len(k), 256))          # what a parabola through 9 neighbouring numbers leaves: the brightness of the target changes the histogram smoothly (the noise of the frames is wider than a number)
+        for i, c in enumerate(k): v = np.arange(max(c - 4, 0), min(c + 5, 256)); P[i, v] = -np.linalg.pinv(np.vander((v - c)/4., 3))[2]; P[i, c] += 1
+        hp = torch.as_tensor(P, device=dev, dtype=f64); y = hp @ torch.as_tensor(np.log(np.maximum(h, 1.)), device=dev, dtype=f64); K = torch.arange(257., device=dev, dtype=f64); cap = .15; tot = float((y.clamp(-cap, cap)**2).sum())
+        def bend(m, f): e = torch.ceil(m[:, None, None]*K - f[None, :, None]); return torch.log((e[..., 1:] - e[..., :-1]).clamp(min=.05)/m[:, None, None]) @ hp.T
+        def left(m, f): return ((y - bend(m, f)).clamp(-cap, cap)**2).sum(-1)/tot
+        best = (1., None, None); f = torch.arange(0, 1, .05, device=dev, dtype=f64)
+        for m in torch.arange(.5, 16., 4e-4, device=dev, dtype=f64).split(400): r = left(m, f); i = int(r.argmin()); best = min(best, (float(r.reshape(-1)[i]), float(m[i//len(f)]), float(f[i % len(f)])), key=lambda v: v[0])
+        if best[0] > .7: continue
+        m = best[1] + torch.arange(-5e-4, 5.01e-4, 2e-5, device=dev, dtype=f64); f = best[2] + torch.arange(-.15, .151, .01, device=dev, dtype=f64); r = left(m, f); q = torch.nonzero(r <= r.min() + 1e-9).double().mean(0); m = float(m[0] + 2e-5*q[0]); f = float(f[0] + .01*q[1])
+        b = bend(*[torch.tensor([v], device=dev, dtype=f64) for v in (m, f)])[0, 0]; w = np.diff(np.ceil(m*np.arange(257) - f))[k]; odd = np.nonzero(w != np.median(w))[0]; z = y.clamp(-1, 1)
+        fit = [float((z[q] @ b[q])/(b[q] @ b[q]).clamp(min=1e-9)) for q in torch.arange(len(k), device=dev).chunk(3)]          # strength of the pattern, thirds of the brightness range by themselves: 1 if it is real
+        if float(r.min()) > .4 or len(odd) < 4 or min(fit) < .6 or max(fit) > 1.5: continue
+        e = np.ceil(m*np.arange(257) - f)/m; e = e - (e[:k[-1]] - np.arange(k[-1])).mean(); e[0] = 0.; out[ch] = np.maximum.accumulate(e)
+        log(f'   the numbers of the file are not equally wide ({("red", "green", "blue")[ch] if "M" not in bayer else "all pixels"}): {m:.4f} steps of the converter each, so {math.floor(m)} or {math.ceil(m)} (explains {100*(1 - float(r.min())):.0f} % of the pattern in the histogram): taken into account')
+    return out
 def prepare(path, tag, bayer=None, log=print):
     A = rawio.open_raw(path); b = pattern(A, bayer, log); o = measure(A, b, log=log); e = edges(o, A.dtype); u = PEAK/max(o['peak'], 1e-6); out = path
     if A.dtype != np.uint8:
@@ -179,7 +209,7 @@ def prepare(path, tag, bayer=None, log=print):
             with ThreadPoolExecutor(12) as ex: list(ex.map(f, range(0, len(A), 32)))
             Z.flush(); del Z
         log(f'   {A.dtype} -> 256 codes, steps of {o["fine"]:.2f} x the noise: {out}')
-    r5 = lambda v: float(f'{v:.5g}'); s = lambda q: {str(k): r5(v*u) for k, v in q.items()}; return out, b, dict(unit=r5(u), gain=s(o['gain']), b=s(o['b']), read_e={str(k): r5(v) for k, v in o['read_e'].items()}, thr={str(k): r5(v*u) if v >= 0 else -1.0 for k, v in o['thr'].items()}, clipped=bool(o['clipped']), edges=[r5(v*u) for v in e])
-def detector(cam, ch): k = str(ch); return Detector(cam['gain'][k], cam['read_e'][k], cam['b'][k], cam['thr'][k], 1.0, edges=cam['edges'])
+    r5 = lambda v: float(f'{v:.5g}'); s = lambda q: {str(k): r5(v*u) for k, v in q.items()}; return out, b, dict(unit=r5(u), gain=s(o['gain']), b=s(o['b']), read_e={str(k): r5(v) for k, v in o['read_e'].items()}, thr={str(k): r5(v*u) if v >= 0 else -1.0 for k, v in o['thr'].items()}, clipped=bool(o['clipped']), edges=[r5(v*u) for v in e], **({'edges_ch': {str(k): [float(f'{x*u:.7g}') for x in v] for k, v in w.items()}} if A.dtype == np.uint8 and (w := uneven(A, b, log)) else {}))
+def detector(cam, ch): k = str(ch); return Detector(cam['gain'][k], cam['read_e'][k], cam['b'][k], cam['thr'][k], 1.0, edges=cam.get('edges_ch', {}).get(k, cam['edges']))          # edges_ch: 8-bit files whose numbers are not equally wide (uneven)
 if __name__ == '__main__':
     A = rawio.open_raw(sys.argv[1]); b = pattern(A, sys.argv[2] if len(sys.argv) > 2 else rawio.pattern(sys.argv[1], None)); print(f'{sys.argv[1]}: {A.shape} {A.dtype}, pattern {b}'); measure(A, b)

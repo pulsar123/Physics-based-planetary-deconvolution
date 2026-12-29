@@ -142,11 +142,16 @@ def step_ringing(P, amount=1.):          # leftover waves beside hard edges: wav
     import waves; T = []; e = hard(P.v[P.cols.index('G')], P.lod, STEEP/100*P.top); g = P.I['bands']['G'][0]
     if P.dist is None: return 'left unchanged: no dark sky beside the target, so ringing cannot be told from detail'
     n = ndi.label((P.v.amax(0) > .1*P.top).cpu().numpy()); k = np.bincount(n[0].ravel()); k[0] = 0; o_ = torch.as_tensor((n[0] > 0) & (n[0] != k.argmax()), device=dev); sky = (P.dist <= 0) & (pool(o_.to(f64), 1.5*P.lod) < .5)          # satellites and their surroundings are no sky
+    ls = [P.lod*P.I['bands'][c][0]/g for c in P.cols]; first = P.v.clone(); own = [0.]*len(ls)
+    if len(ls) > 1:          # waves whose length goes with the wavelength, counted from the outline
+        eo = e & (pool(sky.to(f64), 1.2*P.lod) > .5); proof = waves.prove([waves.remove(P.v[i], l, eo, sky, spread, pool, scan=True) for i, l in enumerate(ls)], ls, spread)
+        for i, l in enumerate(ls):
+            if proof[i] is not None: d, o = waves.remove(P.v[i], l, eo, sky, spread, pool, proof=proof[i]); d = float(amount)*d; P.v[i] = torch.where(P.v[i] >= 0, (P.v[i] + d).clamp(min=0), P.v[i] + d); own[i] = o['disk']
     for i, c in enumerate(P.cols):
-        top = P.top*float(P.v[i][P.quiet].median()/P.v[P.cols.index('G')][P.quiet].median()); d, o = waves.remove(P.v[i], P.lod*P.I["bands"][c][0]/g, e, sky, spread, pool)
-        if not o['n']: T.append(f'{c}: no hard edges'); continue
-        old = P.v[i].clone(); P.v[i] = old + float(amount)*d; P.v[i] = torch.where(old >= 0, P.v[i].clamp(min=0), P.v[i]); P.half[:, i] += P.v[i] - old
-        T.append(f'{c}: waves parallel to hard edges taken out: {100*o["sky"]/top:.2f} % in the sky beside the target, {100*o["disk"]/top:.2f} % on the target (rms; strongest {100*o["top"]/top:.1f} %)')
+        top = P.top*float(P.v[i][P.quiet].median()/P.v[P.cols.index('G')][P.quiet].median()); d, o = waves.remove(P.v[i], ls[i], e, sky, spread, pool)
+        if not o['n']: P.half[:, i] += P.v[i] - first[i]; T.append(f'{c}: no hard edges'); continue
+        old = P.v[i].clone(); P.v[i] = old + float(amount)*d; P.v[i] = torch.where(old >= 0, P.v[i].clamp(min=0), P.v[i]); P.half[:, i] += P.v[i] - first[i]
+        T.append(f'{c}: waves parallel to hard edges taken out: {100*o["sky"]/top:.2f} % in the sky beside the target, {100*o["disk"]/top:.2f} % on the target (rms; strongest {100*o["top"]/top:.1f} %)' + (f'; before that {100*own[i]/top:.2f} % whose length goes with the wavelength' if own[i] else ''))
     return '\n   '.join(T)
 def compare(P, T, I, out, title, asked=None):          # contrast and noise against the size of the detail, before and after
     import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt, matplotlib.ticker as tk; ink, soft, line, blue, orange, gray = '#1f1f1d', '#6b6a64', '#e4e3dc', '#2a78d6', '#d9591c', '#8a8982'; plt.rcParams.update({'font.size': 10, 'text.color': ink, 'axes.edgecolor': line, 'axes.labelcolor': soft, 'xtick.color': soft, 'ytick.color': soft, 'font.family': 'DejaVu Sans'})

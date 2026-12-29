@@ -71,22 +71,29 @@ class Detector:
             c = float(np.clip(b - fb*(b - a)/(fb - fa), LO, HI)); fc = miss(c) or 0.0; a, fa, b, fb = (b, fb, c, fc) if abs(fb) < abs(fa) else (a, fa, c, fc)
         return (b if abs(fb) <= abs(fa) else a)
     def var(self, s): return self.g*s.clamp(min=0) + (self.g*self.r)**2 + self.q2(s)           # of one original pixel
+    def steps(self, nn, nm, most=4e7):          # numbers of electrons for the sums of `tables`: a fifth of the photon noise apart, but never coarser than the read noise.  Coarser steps beat against the borders of the raw numbers: false light of 1.5 % at some brightnesses, drawn as contour lines (Mars, red: 1.4 e read noise, 14 e per raw number)
+        f = max(1., self.r, nn*nm/most); n = [float(v) for v in range(400)]          # most: table size (memory); where the steps have to be wider than the read noise they are smoothed over their own width
+        while n[-1] < nn: n.append(n[-1] + max(1., min(round(.2*math.sqrt(n[-1])), math.floor(f))))
+        return np.array(n)
     def tables(self, du=0.125):    # exact log probabilities on a grid of light levels: (512, nm, 4): rows 0..255 the original value d, rows 256.. "original > v + thr"
         if getattr(self, '_t', None) is not None: return self._t
         dd = torch.float64; g, b = self.g, self.b; v0 = (g*self.r)**2 + (1/12 if self.edges is None else float(np.diff(self.edges)[:8].mean())**2/12) + 0.02*g*g; us = 2/g/du; u0 = us*math.sqrt(v0); E = self.edges; mx = 1.3*(256 + b if E is None else self.top + b); nm = int(us*math.sqrt(g*mx + v0) - u0) + 2; u = torch.arange(nm, device=dev, dtype=dd); mu = (((u + u0)/us)**2 - v0)/g; lam = (mu/g).clamp(min=1e-12); nn = int(mx/g + 8*math.sqrt(mx/g) + 12)
         wide = nn > 5000             # many electrons: neighbouring numbers of electrons are equally likely, steps of a fifth of the photon noise are enough
-        n = torch.arange(nn + 1, device=dev, dtype=dd) if not wide else torch.as_tensor(np.unique(np.r_[np.arange(400), np.round((20 + np.arange(0, 10*(math.sqrt(nn) - 20) + 1)/10)**2)]), device=dev, dtype=dd); n0 = n[:-1]; lp = n0*torch.log(lam)[:, None] - lam[:, None] - torch.lgamma(n0 + 1) + (torch.log(n[1:] - n0) if wide else 0.0); parts = [(math.log(w), math.sqrt((g*r)**2 + (1/12 if E is None else 0.0))) for w, r in self.parts]                                      # log Poisson (nm, nn)
+        n = torch.arange(nn + 1, device=dev, dtype=dd) if not wide else torch.as_tensor(self.steps(nn, nm), device=dev, dtype=dd); n0 = n[:-1]; soft = (torch.where(n.diff(append=n[-1:]) > max(1.01, self.r), .6*g*n.diff(append=n[-1:]), 0.) if wide else 0.)**2; lp = n0*torch.log(lam)[:, None] - lam[:, None] - torch.lgamma(n0 + 1) + (torch.log(n[1:] - n0) if wide else 0.0); parts = [(math.log(w), torch.sqrt((g*r)**2 + (1/12 if E is None else 0.0) + soft) if wide else math.sqrt((g*r)**2 + (1/12 if E is None else 0.0))) for w, r in self.parts]                                      # log Poisson (nm, nn)
         ln = torch.special.log_ndtr
         def interval(lo, hi): f = lo > 0; a, c = torch.where(f, -hi, lo), torch.where(f, -lo, hi); return ln(c) + torch.log1p(-torch.exp((ln(a) - ln(c)).clamp(max=-1e-13)))                                    # log(Phi(hi) - Phi(lo))
-        out = []; ed = np.arange(257.) if E is None else E; mid = (ed[1:] + ed[:-1])/2
+        nn_ = n0.cpu().numpy(); out = []; ed = np.arange(257.) if E is None else E; mid = (ed[1:] + ed[:-1])/2
         for k in range(512):
-            def camera(n):           # log probability of the raw value k (k < 256), or of anything above k - 256 + threshold, for n electrons
+            def camera(n, c=slice(None)):           # log probability of the raw value k (k < 256), or of anything above k - 256 + threshold, for n electrons
                 lc = []
                 for lw, sr in parts:
+                    sr = sr[c] if wide else sr
                     if k < 256: lo, hi = (float(ed[k]) + b - g*n)/sr, (float(ed[k + 1]) + b - g*n)/sr; lc.append(lw + (ln(hi) if k == 0 else ln(-lo) if k == 255 else interval(lo, hi)))
                     else: lc.append(lw + ln(-(float(mid[k - 256]) + max(self.thr, 0) + b - g*n)/sr))
                 return lc[0] if len(lc) == 1 else torch.logaddexp(*lc)
-            if wide: l0, l1, l2 = [torch.logsumexp(lp + camera(n0 + j), 1) for j in (0, 1, 2)]
+            if wide and k >= 256 and self.thr < 0: out.append(torch.zeros(nm, 4, device=dev, dtype=dd)); continue          # the hot-pixel rows are not read
+            if wide:          # only the electrons that can give this number (14 read noises on both sides): the rest adds nothing
+                far = 14*max(float(q.max()) for _, q in parts); v = (np.array([float(ed[k % 256]) - far, (float(ed[k + 1]) if k < 255 else 1e30) + far]) + b)/g; i0, i1 = np.searchsorted(nn_, v) if k < 256 else (max(0, np.searchsorted(nn_, v[0])), len(nn_)); i0 = 0 if k == 0 else min(int(i0), len(nn_) - 1); c = slice(i0, max(int(i1), i0 + 1)); l0, l1, l2 = [torch.logsumexp(lp[:, c] + camera(n0[c] + j, c), 1) for j in (0, 1, 2)]
             else: lc = camera(n); l0 = torch.logsumexp(lp + lc[:-1], 1); l1 = torch.logsumexp(lp + lc[1:], 1); l2 = torch.logsumexp(lp[:, :-1] + lc[2:], 1)
             r1, r2 = torch.exp((l1 - l0).clamp(max=60)), torch.exp((l2 - l0).clamp(max=60)); s = (r1 - 1)/g; c = s*s - (r2 - 2*r1 + 1)/g**2
             sd = torch.sqrt(g*mu + v0); out.append(torch.stack([l0.clamp(min=-60), torch.minimum(torch.maximum(s, -8/sd), 8/sd), torch.minimum(c.clamp(min=0), 1.5/sd**2), torch.zeros_like(s)], 1))

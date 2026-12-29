@@ -23,7 +23,9 @@ class Fade:
         s.F, s.k2, s.gauss, s.noise, s.crop, s.lod, s.peak = F, k2, gauss, noise, crop, lod, peak; s.K2 = KY**2 + KX**2; s.B = B; s.shape = Y.shape[-2:]; b = (B if BN is None else BN)[0].double(); m = b.amax((1, 2), keepdim=True); s.v = torch.where(b > 1e-9*m, m/b.clamp(min=1e-300), inf)
         s.E = s.frames(A, B); s.X = torch.fft.rfft2(Y.double()); s.D = s.E - fold(s.X, F)
     def frames(s, A, B): return torch.where(B > 1e-9*s.B[0].double().amax((1, 2), keepdim=True)*.5, A/B.clamp(min=1e-300), 0)
-    def share(s, mu, b): return torch.stack([torch.where(torch.isfinite(v), (1/((m*v).sqrt()*s.gauss(b, s.K2)).clamp(min=1e-30)).clamp(max=1), 0) if m < inf else torch.zeros_like(v) for v, m in zip(s.v, mu)])
+    trust = None          # (colours, H, W/2+1): how far the two halves of the frames agree at every size (render.py: trusted); what they do not agree on is not put back: at the telescope's limit that is ringing of the limb and noise
+    def share(s, mu, b): q = s.share_(mu, b); return q if s.trust is None else torch.minimum(q, s.trust[:len(q)])
+    def share_(s, mu, b): return torch.stack([torch.where(torch.isfinite(v), (1/((m*v).sqrt()*s.gauss(b, s.K2)).clamp(min=1e-30)).clamp(max=1), 0) if m < inf else torch.zeros_like(v) for v, m in zip(s.v, mu)])
     def back(s, mu, b, X=None, D=None): X, D = (s.X, s.D) if X is None else (X, D); return torch.fft.irfft2(X + image.finer((s.share(mu, b)[:X.shape[1]]*D).to(torch.complex128), s.F)*s.F**2, s=s.shape)          # picture before the beam
     def level(s, N, b):           # share of every colour for this noise; None: the rule's picture alone is noisier than allowed
         T = s.gauss(b, s.k2); nc = len(s.v); n0, n1 = s.noise(s.back([inf]*nc, b), T), s.noise(s.back([0.]*nc, b), T); lo, hi = np.full(nc, -40.), np.full(nc, 12.)
