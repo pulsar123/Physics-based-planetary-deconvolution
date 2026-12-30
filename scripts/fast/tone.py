@@ -6,7 +6,7 @@
               that the colour noise is at most noise x what it was before (default 1: never more; .5: half, also useful with amount=1)
   satellites  boost = 1 as they are ... 100: satellites found beside the target, that much brighter against it (points.py)
   gamma       value = .5 dark parts darker still, 1 linear ... 3 dark parts very bright; brightness^(1/value).  Without this step: the asinh curve
-  dither      amount = rms of fine grain in % of full brightness, size (px)"""
+  dither      amount = rms of fine grain in the bright parts, in % of full brightness, less in darker ones; size (px)"""
 import math, numpy as np, torch; from scipy import ndimage as ndi
 SPARE = .3
 DARK = .12          # share of full brightness (linear) below which colour differences are raised less: in dark gaps of the rings the colour is mostly the unequal sharpness of the three colours
@@ -82,7 +82,7 @@ def shown(P):          # -> factor and total light of every satellite: those in 
     if not f: return [], []
     m, top = scale_(P); a, b = .5*m, math.asinh(top/(.5*m)); k = int(np.argmax(f)); d = math.asinh(p[k]/a)/b; first = max(a*math.sinh(min(d*(getattr(P, 'lift', None) or 1.), .85)*b)/p[k], 1.) if d > 0 else 1.; return points.gains(f, p, getattr(P, 'boost', None) or 0., first, top), f
     return f'{len(t)} found ({", ".join(f"{z:.2g} %" for *_, z in t)} of the brightness of the target), shown x {float(boost):g}' if t else 'none found beside the target'
-def step_dither(P, amount=.8, size=.45): P.grain_ = (float(amount), float(size)); return f'{float(amount):g} % grain'          # fine grain made by the computer
+def step_dither(P, amount=.8, size=.45): P.grain_ = (float(amount), float(size)); return f'{float(amount):g} % grain in the bright parts, less in darker ones'          # fine grain made by the computer
 def gained(P, V): return V*V.new_tensor(P.gain)[:, None, None]
 def saturate(P, amount, most):          # changes P.v and P.half (kept in the colours of the camera, P.gain comes on top)
     V = gained(P, P.v); w = V.new_tensor(LUM)[:, None, None]; e = .03*P.top; Q = []; f32 = torch.float32; torch.cuda.empty_cache() if V.is_cuda else None          # the plans of the FFT need memory of their own
@@ -102,11 +102,12 @@ def saturate(P, amount, most):          # changes P.v and P.half (kept in the co
         else: P.half[i - 1] = n_
     return a, sd(f), p
 def curve(P, v, m, top): import show; p = show.curve(v, m, top, soft=.5) if not getattr(P, 'gamma', None) else np.clip(np.asarray(v)/top, 0, 1)**(1/P.gamma); k = getattr(P, 'deep', None) or 1.; return p if k == 1 else p*((p*p + SPARE**2)/(1 + SPARE**2))**((k - 1)/2)          # k: darker middle tones of step detail, about p^k; the darkest ones (Saturn's C ring) are spared
-def grained(P, p):          # p: finished picture 0..1 (H, W, colour); the same grain everywhere on the target, none on the dark sky
+def grained(P, p):          # p: finished picture 0..1 (H, W, colour); grain in proportion to the brightness of the place, full strength in the bright parts of the target (brightest quarter), so it fades towards the shaded edge and there is none on the dark sky
     if not getattr(P, 'grain_', None) or P.grain_[0] == 0: return p
     a, sz = P.grain_; q = getattr(P, 'noise_', None)
     if q is None or q[0] != (sz, p.shape[:2]): n = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(p.shape[:2]), sz); q = P.noise_ = ((sz, p.shape[:2]), n/n.std())
-    return np.clip(p + (q[1]*a/100*np.clip(p.mean(-1)/.25, 0, 1))[..., None], 0, 1)
+    m = p.mean(-1); L = np.minimum(m, ndi.gaussian_filter(m, 3)); t = m[::2, ::2]; full = np.percentile(t[t > .25*np.percentile(t, 99.9)], 75)
+    return np.clip(p + (q[1]*a/100*np.clip(L/full, 0, 1))[..., None], 0, 1)
 def scale(P, v0): v = np.moveaxis(v0, 0, -1); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)          # brightness curve from the picture before all steps: before and after can be compared
 def lit(P):          # colours set, satellites beside the target made brighter
     import points; V = gained(P, P.v)

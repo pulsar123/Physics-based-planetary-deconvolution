@@ -8,6 +8,7 @@
 ### Changed
 - **The planet's own published color is now the default of the post-processing**, in the Finish tab and in `post.py`. `color:to=start` gives the colors of the finished picture. Saved results open as they were saved.
 - The blind search for satellites goes much deeper: it no longer drops everything below 50 electrons per frame. With planted moons in that Jupiter capture, all of magnitude 12.5 are found (before: about 9.4 was the limit).
+- Grain follows the brightness, so it fades towards the shaded edge of a planet.
 - Satellites get a picture of their own from 500 electrons per frame on (before: 2000).
 
 ### Fixed

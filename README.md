@@ -217,7 +217,7 @@ It works for planets in three colours. For the Moon use the Picture tab or the t
 | **Brightness, evened out** (satellites) | 0-1, 0 | 0: satellites beside the planet have their measured ratios (contrast makes them all brighter by one factor). To the right they get brighter and their ratios smaller. 1: the brightest is just below white and the others come close (one of 1 % of its light is shown at 63 %). Each satellite is multiplied by one number; its picture is not bent. Grey if none was found |
 | **Brightness** (list) | asinh curve | how brightness is shown. *Asinh curve*: lifts dark areas and keeps bright ones from burning out. *Gamma*: the usual power law |
 | **Gamma** | 0.5-4, 2.2 | only with *Gamma*: shown brightness = brightness^(1/gamma). 1: linear, higher: dark areas brighter |
-| **Grain, %** | 0-3, 0 | fine random grain made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information |
+| **Grain, %** | 0-3, 0 | fine random grain made by the computer: full strength in the bright parts, less in darker ones, none on the sky. 1.6 suits a strongly enlarged Jupiter. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information |
 | **Grain size, px** | 0.3-1.5, 0.45 | width of the grains |
 | **Compare** | off | divider in the picture: before on the left, after on the right. Drag it |
 | **Hold: before** | | shows the picture without any step while held |
