@@ -18,8 +18,18 @@ writes out/s15/{name}_n{budget}_{G,R,B}.fits (planes all, even, odd; camera pixe
        _view.png (enlarged, linear brightness), _natural.png (the same with the settings' white reference).  All others are linear in brightness unless GAMMA is set (display only; default 1)
 white balance: _rgb, _fine, _view: red and blue scaled so that the target is grey on average;  _natural: red and blue divided by the colour of a white source in this camera ("white": [R/G, B/G] in the settings,
        e.g. measured on moonlight), nothing assumed about the target"""
-import sys, os, time, json, math, numpy as np, torch, cv2
+import sys, os
 if len(sys.argv) < 3 and __name__ == '__main__': sys.exit(__doc__)
+if __name__ == '__main__' and int(os.environ.get('SATS', 1)):          # satellites that have a window of their own (beside.py): the same for each of them, then all into the file of the planet's picture
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import beside; L, J = beside.of(sys.argv[1])
+    if L:
+        import subprocess; env = dict(os.environ, SATS='0'); me = [sys.executable, '-u', sys.argv[0]]; name = sys.argv[3] if len(sys.argv) > 3 else sys.argv[1]; r = subprocess.call([*me, *sys.argv[1:]], env=env)
+        if r: sys.exit(r)
+        bad = [o for o in L if subprocess.call([*me, o['label'], sys.argv[2], f'{name}-{o["label"]}'], env=dict(env, CONTRAST='0'), stdout=open(f'data/{o["label"]}_render.log', 'w'))]; good = [o for o in L if o not in bad]
+        for o in bad: print(f'WARNING: the picture of {o.get("name") or "a satellite"} failed, see data/{o["label"]}_render.log')
+        for b in sys.argv[2].split(',') if good else []: print(f'{beside.join(name, float(b), good, J)}: with {", ".join(o.get("name") or "an unnamed satellite" for o in good)}')
+        sys.exit(0)
+import time, json, math, numpy as np, torch, cv2
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
 from scipy import ndimage as ndi
 from astropy.io import fits
@@ -193,6 +203,8 @@ for N in BUD:
     for tag, a in (('rgb', Rn[0]), ('fine', Rf[0])):
         G_ = a[0].astype(float); f = F if tag == 'fine' else 1; m = ndi.binary_erosion(ndi.gaussian_filter(G_, 3*f) > .5*np.percentile(G_, 99.5), iterations=5*f); m = m if m.sum() > 50 else G_ > .5*np.percentile(G_, 99.5); wb = [np.median(G_[m])/np.median(a[i][m]) for i in order]; rgb = np.stack([a[i]*w for i, w in zip(order, wb)], -1).astype(float)
         fits.writeto(f'out/s15/{pre}_{tag}.fits', np.stack([a[i] for i in order]).astype(np.float32), hd, overwrite=True); v = u16(rgb, 1.05*np.percentile(rgb, 99.99))[..., ::-1]; cv2.imwrite(f'out/s15/{pre}_{tag}.png', v)
+    try: import onefile; onefile.complete(name, N, label); say(f'out/s15/{pre}_fine.fits holds everything for the post-processing: it can be copied and opened anywhere')
+    except Exception as e_: print(f'WARNING: {pre}_fine.fits holds only the picture: {type(e_).__name__}: {e_}')          # the working files still serve post.py here
     show_ = lambda v, f_: cv2.imwrite(f_, (255*np.clip((b_ := cv2.resize(v.astype(np.float32), None, fx=1.7, fy=1.7, interpolation=cv2.INTER_CUBIC) if max(v.shape) < 1200 else v)/(1.03*np.percentile(b_, 99.95)), 0, 1)[..., ::-1]**(1/float(E.get('GAMMA', 1))) + .5).astype(np.uint8)); show_(rgb, f'out/s15/{pre}_view.png'); hd['WB_R'], hd['WB_B'] = round(float(wb[0]), 4), round(float(wb[2]), 4)
     cv2.imwrite(f'out/s15/{pre}_asinh.png', (65535*look(Rf[0], order, wb) + .5).astype(np.uint16)[..., ::-1]); GRAIN and cv2.imwrite(f'out/s15/{pre}_asinh_grain.png', (65535*show.dither(look(Rf[0], order, wb), GRAIN) + .5).astype(np.uint16)[..., ::-1])
     if WHITE is not None and len(CH) == 3: show_(np.stack([Rf[0][order[0]]/WHITE[0], Rf[0][order[1]], Rf[0][order[2]]/WHITE[1]], -1), f'out/s15/{pre}_natural.png')

@@ -10,7 +10,14 @@ config: written by newtarget.py; its entries are explained in the README (Settin
 Writes data/fast_{label}.npz: per half object, statistics A, B on the working grid, learned parameters."""
 import sys
 if __name__ == '__main__' and (len(sys.argv) < 3 or sys.argv[1] in ('-h', '--help')): sys.exit(__doc__)
-import os, gc, copy, contextlib, json, time, types, math, numpy as np, torch
+import os
+if __name__ == '__main__' and int(os.environ.get('SATS', 1)):          # this process only starts others: the solution, which may read nothing but the frames of the planet, then the search for satellites on the whole sensor (beside.py)
+    import subprocess; env = dict(os.environ, SATS='0'); r = subprocess.call([sys.executable, '-u', *sys.orig_argv[1:]] if '-u' not in sys.orig_argv else [sys.executable, *sys.orig_argv[1:]], env=env)
+    if r == 0:
+        import json, glob; L = next((q for q in (sys.argv[2], 'twin_' + sys.argv[2]) if os.path.exists(f'data/fast_{q}.npz')), None)
+        if L and not json.load(open(sys.argv[1])).get('extended') and subprocess.call([sys.executable, '-u', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'beside.py'), L, sys.argv[1]], env=env): print('NOTE: the search for satellites did not run to its end (see above); the solution of the planet is complete')
+    sys.exit(r)
+import gc, copy, contextlib, json, time, types, math, numpy as np, torch
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
 import memory, rawio, camera, detector, zero, mfbd, image, fmfbd as fm, turb, airerror, aniso, motion, refraction, exchange, moons, speckle, provenance as prov; from fmfbd import dev; from detector import Detector
 f32 = torch.float32; E = os.environ
@@ -423,7 +430,7 @@ class Solve:
                 if rd <= 1 and k and not hold: continue
                 l = (S[0][k].lamt + S[1][k].lamt)/2; c['lamt'] = l
                 for h in (0, 1): S[h][k].lamt = l.clone(); sols[h].upd_rho(S[h][k])
-            if rd >= 2 and not hold:                                          # static aberration: fixed point s = mean(c), accelerated
+            if rd >= 2 and not hold and not self.cfg.get('same'):                                          # static aberration: fixed point s = mean(c), accelerated
                 m = mc/nt; new = self.o.enc(torch.where(free, self.o.dec(m), self.o.dec(self.stat)))                # EM step, plus for the odd modes a Newton step of the misfit with the object eliminated (object and shared aberration move together)
                 if float(E.get('NEWT', 0.0)):
                     nw = (-GH[:, 0]/GH[:, 1].clamp(min=1e-3)).clamp(-0.02, 0.02).float()*(GH[:, 1] > 0); self.log('      shared Newton steps (nm): ' + ' '.join(f'Z{j} {float(v)*1e3:+.1f}' for j, v in zip(pj, nw)) + '   EM steps: ' + ' '.join(f'Z{j} {float((m - self.stat)[j - 2])*1e3:+.1f}' for j in pj))
@@ -458,7 +465,7 @@ class Solve:
         """fixed aberrations of the telescope: Zernike orders up to 7 follow the frames, the higher ones stay.  In exposures much longer than the coherence time the frames cannot tell an aberration
         of the telescope from a feature of the target (a comatic telescope and a target with a faint wing give almost the same frames): there everything but the focus stays as measured on the faster capture"""
         o = self.o
-        if self.g.open and self.HOLD > 1: return old
+        if self.g.open and self.HOLD > 1 or self.cfg.get('same'): return old          # same: a satellite beside its planet (beside.py), recorded in the same frames: the telescope is the one that the planet, far larger and brighter, has shown
         free = self.free if c is None or not self.held(c) else self.free & (torch.arange(2, self.J + 1, device=dev) == 4); return o.enc(torch.where(free, o.dec(m), o.dec(old)))
     def share(self, first=True):    # what belongs to a capture (both halves): turbulence and warp statistics, static aberration, mean flux, geometry
         for k, c in enumerate(self.caps):

@@ -59,7 +59,7 @@ for f, t in {[(f, t) for (_, f), t in zip(caps, tags)]!r}:
     step('windows', 'scripts/fast/mosaic.py', F, f'data/state_{N}.pt', N, f'pic={W}', f'at={j(at)}', f'area={j(A)}', 'size=192,192', 'extra=1', *[f'{k}={v}' for k, v in {**dict(share=.4, rounds=2), **opt}.items()])
     step('join', 'scripts/fast/moonfinal.py', N, N, f'base={W}', f'at={j(at)}')
     step('finish', 'scripts/fast/finish.py', f'data/scratch_s16/moon_{N}.npz', f'final_moon_full_{N}', 'budget=9', f'crop=0,0,{A[2]},{A[3]}')
-    step('contrast', 'scripts/fast/contrast.py', 'moon', N, F); say(open(f'data/chain_{N}/contrast.log').read().rstrip()); t = sum(float(l.split()[1]) for l in open(T)); say(f'all steps: {t:.0f} s = {t/60:.1f} min -> out/final_moon_full_{N}_asinh.png')
+    step('onefile', 'scripts/fast/onefile.py', 'moon', N, F); step('contrast', 'scripts/fast/contrast.py', 'moon', N, F); say(open(f'data/chain_{N}/contrast.log').read().rstrip()); t = sum(float(l.split()[1]) for l in open(T)); say(f'all steps: {t:.0f} s = {t/60:.1f} min -> out/final_moon_full_{N}_asinh.png')
 if __name__ == '__main__':
     if len(sys.argv) < 3: sys.exit(__doc__)
     try: main(sys.argv[1:])

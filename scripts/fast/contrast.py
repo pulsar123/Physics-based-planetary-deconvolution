@@ -11,7 +11,7 @@ Size of a detail: one bright and one dark line together (period).
   detail, noise     rms brightness variation of this size in the picture relative to the brightness around: what both halves show, and half their difference
 Everything on the inside of the target, 3.5 periods from its outline (the step at the limb would drown all detail); targets too small for that: outline included.  Errors: from blocks of the area (jackknife).
 Limits: an error of the blur that is the same in both halves (wrong diameter of the telescope, vibration nobody modelled) changes the true contrast and is not seen here."""
-import sys, os, json, math, csv, numpy as np, torch; sys.path[:0] = [p for p in ('scripts/fast', 'scripts') if p not in sys.path]; import memory; from scipy import ndimage as ndi; from astropy.io import fits
+import sys, os, json, math, csv, numpy as np, torch; sys.path[:0] = [p for p in ('scripts/fast', 'scripts') if p not in sys.path]; import memory, onefile; from scipy import ndimage as ndi; from astropy.io import fits
 STEP, WIDE = 1.10, .10          # spacing of the sizes; width of one size class (sd of the logarithm)
 RISE = 1.3               # where the halves agree by less than .3, the true contrast may not grow by more than this from one size to the next finer one
 INSET, CELLS = 3.5, 30          # distance from the outline (periods); smallest area (periods squared) for a measurement
@@ -68,12 +68,8 @@ def cross(x, y, level):          # size where y falls to the level, coming from 
     for i in range(1, len(x)):
         if np.isfinite(y[i]) and np.isfinite(y[i - 1]) and y[i] < level <= y[i - 1]: return float(math.exp(np.interp(level, [y[i], y[i - 1]], [math.log(x[i]), math.log(x[i - 1])])))
     return None
-def load(name, budget, label=None, pics=None):          # a finished picture (render.py; pics: {colour: all, even, odd in camera pixels} instead of its files) with the statistics behind it -> {colour: Part}, facts
-    pre = f'out/s15/{name}_n{budget:g}'; label = label or next(os.path.basename(f['file'])[5:-4] for f in json.load(open(pre + '_inputs.json'))['files'] if 'statistics' in f['role']); Z = np.load(f'data/fast_{label}.npz', allow_pickle=True); Hf, Wf = Z['x'].shape[1:]; o = {}; K = range(len(Z['tags'])); op = 'mean_0' in Z.files; n = Z['n'].sum(0) if 'n' in Z.files else np.ones(len(K))
-    for c, q in NAME.items():
-        if f'A{q}_0_0' not in Z.files or not os.path.exists(f'{pre}_{c}.fits'): continue
-        A, B = [np.stack([full(sum(Z[f'{v}{q}_{h}_{k}'] for k in K), Hf, Wf) for h in (0, 1)]) for v in 'AB']; st = [Z[f'{t}_{k}'].astype(float)*n[k] for t in ('stack', 'mean') for k in K if f'{t}_{k}' in Z.files] if c == 'G' else []; o[c] = Part(fits.getdata(f'{pre}_{c}.fits') if pics is None else pics[c], A, B, *Z['pad'], stack=sum(st)/n.sum() if len(st) == len(K) else None, open_=op)
-    mo = json.loads(str(Z['motion'])) if 'motion' in Z.files else {}; b = json.loads(str(Z['bands'])) if 'bands' in Z.files else {}; return o, dict(D=float(Z['D']) if 'D' in Z.files else .2, eps=float(Z['eps']) if 'eps' in Z.files else .465, pix=float(Z['pix']) if 'pix' in Z.files else .1054, bands={c: b.get(i, d) for c, i, d in (('R', '0', (620., 45.)), ('G', '1', (535., 45.)), ('B', '2', (465., 40.)))}, planet=mo.get('planet'), motion=mo, mono=bool(Z['mono']) if 'mono' in Z.files else False)
+def load(name, budget, label=None, pics=None):          # a finished picture (render.py; name, or place of its one file; pics: {colour: all, even, odd in camera pixels} instead of the pictures in it) with the statistics behind it (onefile.py) -> {colour: Part}, facts
+    q = onefile.read(name, budget) if label is None else onefile.working(name, budget, label); Hf, Wf = q['grid']; o = {c: Part(q['R'][c] if pics is None else pics[c], full(q['A'][c], Hf, Wf), full(q['B'][c], Hf, Wf), *q['pad'], stack=q['stack'] if c == 'G' else None, open_=q['open']) for c in q['R']}; return o, q['info']
 def table(parts, I):          # {colour: [Part, ...]} -> {colour: rows with sizes in arcsec}
     T = {}
     for c, p in parts.items():
@@ -122,13 +118,13 @@ def plot(T, I, out, title):
     for a in ax: a.axvspan(lim, lo, color='#efeee8', zorder=0); a.grid(True, which='major', color=grid, lw=.8); a.set_axisbelow(True); [a.spines[s].set_visible(False) for s in ('top', 'right')]
     ax[0].annotate(f'beyond the\ntelescope\'s\nlimit {lim:.2f}"', (math.sqrt(lim*lo), 104), ha='center', va='top', fontsize=9, color=soft)
     names_beside(fig, todo, math.log(hi), math.log(lo), ink, 10); fig.savefig(out, dpi=140, bbox_inches='tight', facecolor=fig.get_facecolor()); plt.close(fig)
-def moon(name, out=None, log=print, most=48, each=None):          # finished picture of moonfinal.py with the windows (patches.py) behind it: contrast averaged over up to `most` windows spread over the frame
-    import patches; out = out or name; res, V = patches.load(name); z = np.load(f'data/scratch_s16/moon_{out}.npz'); L = z['L']; a = [int(v) for v in V['area']]; ks = 1/np.array([40, 28, 19.2, 15, 12.9, 11, 9.9, 8.8, 7.9, 7.2]); fun = lambda k: np.interp(np.log(np.maximum(k, 1e-6)), np.log(ks), z['f']); q = [r for r in res if r['crop'][0] - a[0] >= 40 and r['crop'][1] - a[1] >= 40 and r['crop'][0] - a[0] + r['crop'][2] <= a[2] - 40 and r['crop'][1] - a[1] + r['crop'][3] <= a[3] - 40]; q = q[::max(1, -(-len(q)//most))]; P = []
+def moon(name, out=None, log=print, most=48, each=None):          # out: another picture (all, even, odd) instead of the finished one.  Finished picture of moonfinal.py with the windows (patches.py) behind it: contrast averaged over up to `most` windows spread over the frame
+    res, V, z = onefile.moonread(name); L = z['L'] if out is None else out; a = [int(v) for v in V['area']]; ks = 1/np.array([40, 28, 19.2, 15, 12.9, 11, 9.9, 8.8, 7.9, 7.2]); fun = lambda k: np.interp(np.log(np.maximum(k, 1e-6)), np.log(ks), z['f']); q = [r for r in res if r['crop'][0] - a[0] >= 40 and r['crop'][1] - a[1] >= 40 and r['crop'][0] - a[0] + r['crop'][2] <= a[2] - 40 and r['crop'][1] - a[1] + r['crop'][3] <= a[3] - 40]; q = q[::max(1, -(-len(q)//most))]; P = []
     for r in q:
         y, x, h, w = [int(v) for v in r['crop']]; y, x = y - a[0], x - a[1]; Hf, Wf = r['x'].shape[-2:]; K = sorted({k for _, k in r['stats']}); A, B = [np.stack([full(sum(r['stats'][(i, k)][j] for k in K), Hf, Wf) for i in (0, 1)]) for j in (0, 1)]; v = Part(L[:, y:y + h, x:x + w], A, B, *r['pad'], open_=True, aperture=False, factor=fun); P.append(v if each is None else each(v, y, x))          # each: what to keep of a window (post.py)
     return P, float(V['limit']) if 'limit' in V else 5.3
 def run_moon(name, D, eps, pix, band=(535., 45.), out=None, log=print):          # D in m, pix in arcsec
-    with torch.no_grad(): P, _ = moon(name, out); I = dict(D=D, eps=eps, pix=pix, bands={c: tuple(band) for c in 'RGB'}, planet=None, mono=True); T = table({'G': P}, I)
+    with torch.no_grad(): P, _ = moon(name); I = dict(D=D, eps=eps, pix=pix, bands={c: tuple(band) for c in 'RGB'}, planet=None, mono=True); T = table({'G': P}, I)
     write(T, I, f'out/contrast_{out or name}', 'Moon, green', log); return T, I
 COLS = ('arcsec', 'kept', 'kept_e', 'stack', 'stack_e', 'perfect', 'frames', 'true', 'true_e', 'detail', 'noise')
 HEAD = ('period_arcsec', 'contrast_kept_%', 'error', 'plain_stack_%', 'error', 'perfect_telescope_%', 'single_frames_rms_%', 'true_contrast_rms_%', 'error', 'picture_real_detail_rms_%', 'picture_noise_rms_%')
@@ -142,7 +138,7 @@ if __name__ == '__main__':
     if len(sys.argv) < 2: sys.exit(__doc__)
     sys.path[:0] = [q for q in ('scripts/fast', 'scripts') if q not in sys.path]
     if sys.argv[1] == 'moon':          # last step of moonchain.py: a failure here must not cost the picture
-        try: t_ = json.load(open(sys.argv[3]))['telescope']; run_moon(sys.argv[2], t_['D'], t_['eps'], t_['pix'], t_.get('band', (535., 45.)))
+        try: run_moon(sys.argv[2], *onefile.mooninfo(*sys.argv[2:4]))
         except Exception as e: print(f'no contrast plot: {type(e).__name__}: {e}')
     else: n, b = (sys.argv[1].split(':') + ['0.44'])[:2]; run(n, float(b))
 

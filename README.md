@@ -85,6 +85,7 @@ In the commands, replace the words in capitals: `TARGET` (name of the settings f
 .venv/bin/python scripts/fast/newtarget.py TARGET --planet jupiter --D 0.2794 --eps 0.34 --mirrored no TAG=CAPTURE
 # 2. solve: wavefronts of all frames and the object, turned back to one moment (derotation); writes advice for the next night
 .venv/bin/python scripts/fast/solve.py scripts/fast/TARGET.json RUN
+#    then by itself: search for satellites on the whole sensor; those outside the planet's window get a solution of their own
 # 3. large planets: what is left of the telescope's aberrations, from the ringing beside the limb; refuses if it would not help
 .venv/bin/python scripts/fast/aberr.py RUN RUN_c jupiter 2026-03-05T01:04:38
 # 4. picture for a noise budget of 0.44 % (out/s15/) and the plot of its measured contrast (out/contrast_PICTURE_n0.44.png)
@@ -128,6 +129,10 @@ direction on frames that were not used for the picture, and warns if they prefer
 **Measured contrast** (`contrast.py`, last output of step 4). For every size of detail in arcsec: the share of the true contrast that the picture
 shows, the same for a plain stack and for a perfect telescope, and the real detail against the noise. The true contrast comes from the product of
 two independent halves of the frames, in which the noise drops out. An error of the blur common to both halves cannot be seen this way.
+
+**`out/s15/PICTURE_n0.44_fine.fits` is complete in itself.** It can be copied, renamed and opened in the window on any computer: *Open...*, *Browse files...*, or `post.py FILE.fits`. Numbers (telescope, pixel scale, colours, orientation) are
+header keywords; the arrays that the sliders need are further blocks of the file, because a header can only hold numbers and texts. The first block is the plain linear picture for every other program.
+For pictures made before 2026-12-29: `.venv/bin/python scripts/fast/onefile.py out/s15/PICTURE_n0.44_fine.fits NEW.fits` (Moon: `onefile.py moon NAME SETTINGS.json NEW.fits`).
 
 Finished pictures are PNG or JPEG. The FITS files in `out/s15/` and the statistics in `data/fast_RUN*.npz` are the solver's own linear data. Post-processing
 reads them, so keep them.
@@ -226,9 +231,20 @@ The steps are those of the window: `contrast`, `ringing`, `halo` (rings around s
 `image` is `png16`, `tif16`, `png8` or `jpg`; `image=tif16+fits` also writes the linear data. Without a value: saturation 1.25, satellites x 10, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
 The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain.py`. Besides picture and recipe, this writes a plot of the measured contrast before and after.
 
-## Faint satellites
+## Satellites
 
-Step 2 finds satellites near the planet by itself, on tracks it does not know (signal/noise 8 needed). `faint.py` goes deeper: it looks only where the known satellites must be.
+**Bright ones, anywhere on the sensor.** The planet is solved in a window around it. After every solution, `beside.py` searches the whole frames (synthetic tracking: the frames are added along every possible straight way, up to
+0.4 arcsec per minute; signal/noise 8 in the sum, alike in both halves). It runs by itself in step 2 and needs no names or directions. A satellite outside the window is treated like this:
+
+- With 2000 electrons per frame or more it gets a small window of its own, registered on itself. That removes its motion beside the planet and the wobble of the air at its place, which differs from the planet's.
+- The fixed errors of the telescope (focus, coma, ...) are those that the planet has shown. Only the wavefront of every single frame is its own.
+- Step 4 draws it with the same noise budget and stores it in the planet's `_fine.fits`. Step 5 and the post-processing put it at its place for the middle of the capture; the picture grows to include it. The sky between the
+  windows is not solved; it is filled with the sky level at the edge of the planet's window. The *Detail* sliders do not act on such a satellite.
+- Fainter ones are listed with place, speed and brightness, not drawn. `SATS=0` in front of steps 2 and 4 switches all this off.
+
+If the planet is named and there is internet, the satellites get their names. The list is in `data/beside_RUN.json`.
+
+**Faint ones.** Step 2 also finds satellites inside the window by itself (signal/noise 8). `faint.py` goes deeper: it looks only where the known satellites must be. After a run with derotation it starts by itself, too:
 
 ```bash
 # near the planet, after a run with derotation; --wide also searches the whole sensor in the raw frames

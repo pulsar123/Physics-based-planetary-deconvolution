@@ -65,6 +65,9 @@ def grained(P, p):          # p: finished picture 0..1 (H, W, colour); the same 
 def scale(P, v0): v = np.moveaxis(v0, 0, -1); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)          # brightness curve from the picture before all steps: before and after can be compared
 def lit(P):
     import points; V = saturate(P); return points.boost(V, P.found_, P.boost, P.lod) if getattr(P, 'boost', None) else V
-def picture(P): v = np.moveaxis(lit(P).cpu().numpy(), 0, -1); return grained(P, curve(P, v, *scale(P, gained(P, P.first_).cpu().numpy())))
+def beyond(P, V, gain=None):          # V: (3, H, W), linear, colours set -> with the satellites that have a window of their own, each at its place (beside.py); the picture grows
+    if not getattr(P, 'far_', None) or len(V) != 3: return V
+    import beside; o, _ = beside.paste(V.cpu().numpy(), [(d, q.astype(np.float64)*np.array(gain or P.gain)[:, None, None]) for d, q in P.far_]); return torch.as_tensor(o, device=V.device)
+def picture(P): v = np.moveaxis(beyond(P, lit(P)).cpu().numpy(), 0, -1); return grained(P, curve(P, v, *scale(P, gained(P, P.first_).cpu().numpy())))
 def tag(P): return f'gamma{P.gamma:g}' if getattr(P, 'gamma', None) else 'asinh'
 STEPS = dict(color=step_color, saturation=step_saturation, satellites=step_satellites, gamma=step_gamma, dither=step_dither)

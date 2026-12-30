@@ -80,7 +80,7 @@ class Window:
         for k in s.var: on(getattr(s, 'w_' + k), have and (k != 'moons' or s.info['found']) and (k != 'gamma' or s.var['curve'].get() == 'gamma'))
         [on(b, have) for b in s.needs]; s.out['moons']['text'] = 'none found' if have and not s.info['found'] else TEXT('moons', s.var['moons'].get())
     def load(s, name, budget, recipe=None):          # recipe: a result of this window is opened again: its source, with the sliders as they were
-        src, s.want, rest = gui.sliders(recipe) if recipe else (name, None, []); s.again = (name, rest); s.E = None; s.info = None; s.img = None; s.zoom = s.mid = None; s.canvas.itemconfigure(s.item, image=''); s.head['text'] = name; s.note['text'] = f'Opening {name}...'; s.say(''); s.b_open.state(['disabled']); s.able(); s.todo.put(('open', src, budget))
+        src, s.want, rest = gui.sliders(recipe) if recipe else (name, None, []); s.again = (name, rest); s.E = None; s.info = None; s.img = None; s.zoom = s.mid = None; s.canvas.itemconfigure(s.item, image=''); s.head['text'] = os.path.basename(name); s.note['text'] = f'Opening {os.path.basename(name)}...'; s.say(''); s.b_open.state(['disabled']); s.able(); s.todo.put(('open', src, budget))
     def opened(s, E):          # picture ready: controls for it, all at their defaults
         s.E, s.info = E, E.info(); s.head['text'] = s.info['name']; s.root.title(f"Post-processing - {s.info['name']}"); s.name.set(s.info['save']); w = s.w_color; w.names = {k: COLORS[k] if k != 'published' or not s.info['rings'] else 'Published color, globe and rings' for k in s.info['colors']}; w['values'] = list(w.names.values()); s.b_open.state(['!disabled'])
         if s.want: n, rest = s.again; s.head['text'] = n; s.root.title(f"Post-processing - {n}"); s.name.set(n); s.put({k: v if k != 'color' or v in w.names else 'start' for k, v in s.want.items()}); rest and messagebox.showinfo('Settings', 'This result was made in the terminal with settings that have no slider: ' + ', '.join(rest) + '.  They are not used here.', parent=s.root)
@@ -93,11 +93,11 @@ class Window:
             i = t.selection()
             if i: a = L[int(i[0])]; close(); s.load(a[0], a[1], a[3])
         def browse():
-            f = filedialog.askopenfilename(parent=d, title='Open any file of a result', initialdir=os.path.abspath('out/s15'), filetypes=[('Finished pictures', '*_fine.fits'), ('Saved pictures', '*.png *.jpg'), ('All files', '*')])
+            f = filedialog.askopenfilename(parent=d, title='Open any file of a result', initialdir=os.path.abspath('out/s15'), filetypes=[('Linear FITS files', '*.fits *.fit'), ('Saved pictures', '*.png *.jpg *.tif'), ('All files', '*')])
             if not f: return
             a = gui.which(f)
             if a: close(); s.load(*a)
-            else: messagebox.showwarning('Cannot be opened', f'{os.path.basename(f)} does not belong to a finished picture of this program (out/s15), or the statistics of its frames are missing.', parent=d)
+            else: messagebox.showwarning('Cannot be opened', gui.refused(f), parent=d)
         def fill(*_): t.delete(*t.get_children()); w = q.get().lower().split(); [t.insert('', 'end', iid=str(i), values=(a[0], a[1], 'post-processed' if a[3] else 'finished picture', time.strftime('%Y-%m-%d %H:%M', time.localtime(a[2])))) for i, a in enumerate(L) if all(x in a[0].lower() for x in w)]; c = t.get_children(); c and (t.selection_set(c[0]), t.focus(c[0]))
         h = ttk.Frame(F); h.pack(fill='x'); ttk.Label(h, text='Search').pack(side='left', padx=(0, s.px(8))); e = ttk.Entry(h, textvariable=q); e.pack(side='left', fill='x', expand=True); b = ttk.Frame(F); b.pack(side='bottom', fill='x', pady=(s.px(10), 0)); ttk.Button(b, text='Browse files...', command=browse).pack(side='left'); ttk.Button(b, text='Open', style='Main.TButton', command=take).pack(side='right'); ttk.Button(b, text='Cancel', command=close).pack(side='right', padx=s.px(8))
         m = ttk.Frame(F); m.pack(fill='both', expand=True, pady=(s.px(10), 0)); t = ttk.Treeview(m, columns=('n', 'b', 'k', 't'), show='headings', selectmode='browse'); [(t.heading(c, text=x, anchor='w'), t.column(c, width=s.px(w), anchor='w', stretch=c == 'n')) for c, x, w in (('n', 'Name', 220), ('b', 'Noise, %', 70), ('k', 'Kind', 125), ('t', 'Made', 135))]; y = ttk.Scrollbar(m, command=t.yview); t.configure(yscrollcommand=y.set); y.pack(side='right', fill='y'); t.pack(fill='both', expand=True)

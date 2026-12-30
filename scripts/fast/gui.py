@@ -1,7 +1,7 @@
 """gui: what both slider windows of post.py share (Engine), and the one in the browser of this computer.   post.py NAME browser      (env PORT, default 8765; stop with Ctrl-C)      Desktop window: window.py
 Every slider shows its effect at once on the real picture; "Save" runs the same steps through post.py and writes the same files with a recipe, so a result can be repeated without the window.
 Only this computer can open it (127.0.0.1); nothing is sent anywhere.  The heavy steps (contrast, ringing) are calculated once at the start and only mixed in afterwards"""
-import os, json, time, threading, numpy as np, torch, cv2; from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; import tone, ringcolor
+import os, json, time, threading, numpy as np, torch, cv2; from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; import tone, ringcolor, onefile; from astropy.io import fits
 PAGE = r'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Post-processing</title><style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:#141414;color:#e6e4df;display:grid;grid-template-columns:320px 1fr;height:100vh}
 aside{padding:16px;overflow:auto;border-right:1px solid #333}h1{font-size:16px;margin:0 0 2px}h2{font-size:13px;margin:18px 0 6px;color:#e6e4df}p,output,small{color:#a9a69e;margin:0}label{display:grid;grid-template-columns:1fr auto;margin:8px 0 0}label input[type=range]{grid-column:1/3;width:100%;accent-color:#6ea8e8}
@@ -88,14 +88,25 @@ def available():          # -> [(name, budget, time, recipe or None)], newest fi
         t = which(f)
         if t: o[t[0], t[1]] = (t[0], t[1], os.path.getmtime(t[2] or f), t[2])
     return sorted(o.values(), key=lambda t: -t[2])
+def refused(f):          # why which() said no
+    try: k = onefile.ours(f)
+    except ValueError as e: return f'{e}.'
+    n = os.path.basename(f); return f'{n} was post-processed already: open the file from before the post-processing.' if k == 'done' else f'{n} is the whole-frame Moon. It has no window; in a terminal:  post.py moon {f} contrast' if k == 'moon' else f'{n} does not hold the data for the post-processing, and the working files of its run are not here. A file written by the present version of render.py holds everything; onefile.py completes an older one in the folder where it was made.'
 def which(f):          # any file of a result (out/s15/NAME_n0.44_..., out/post_NAME_n0.44_..., out/final_PLANET_NAME_n0.44_...) -> name, budget, recipe (None: finished picture); None: not one that can be opened
-    import re; m = re.fullmatch(r'(.+)_n(\d+(?:\.\d+)?)_[^/]*', os.path.basename(f))
+    import re
+    if f.lower().endswith(('.fits', '.fit')) and os.path.dirname(os.path.abspath(f)) != os.path.abspath('out/s15'):          # one file with everything in it, anywhere
+        try: return (os.path.abspath(f), f"{fits.getheader(f)['PD_NOISE']:g}", None) if onefile.ours(f) == 'planet' else None
+        except ValueError: return None
+    m = re.fullmatch(r'(.+)_n(\d+(?:\.\d+)?)_[^/]*', os.path.basename(f))
     if not m: return None
     n = m[1]
     for c in (n, re.sub(r'^post_', '', n), re.sub(r'^final_', '', n), re.sub(r'^final_[a-z]+_', '', n)):
         r = f'out/post_{c}_n{m[2]}_recipe.json'; has = os.path.exists(r)
         try:
-            p = f'out/s15/{json.load(open(r))["source"] if has else c}_n{m[2]}'
+            src = json.load(open(r))['source'] if has else c
+            if src.startswith('/') and onefile.ours(src) == 'planet': return c, m[2], r
+            p = f'out/s15/{src}_n{m[2]}'
+            if os.path.exists(p + '_fine.fits') and onefile.ours(p + '_fine.fits') == 'planet': return c, m[2], r if has else None
             if os.path.exists(p + '_fine.fits') and all(os.path.exists(q['file']) for q in json.load(open(p + '_inputs.json'))['files'] if 'statistics' in q['role']): return c, m[2], r if has else None
         except (OSError, KeyError, ValueError): pass
 def sliders(recipe):          # -> source, slider values, what has no slider

@@ -1,5 +1,17 @@
 # Change log
 
+## 2026-12-29, satellites on the whole sensor, self-contained FITS files
+
+### Added
+- **The whole sensor is searched for satellites after every solution** (`beside.py`), by synthetic tracking, without knowing where they are. Satellites outside the planet's window were only listed before, and only on request.
+  They now get a window and a solution of their own, with the telescope's errors measured on the planet, and appear in the finished picture at their place. Tested on a simulated satellite with known truth
+  (diameter right to 1 %, spots of 10 % at the right places) and on Europa beside Jupiter.
+- **The linear FITS file of a finished picture holds everything the post-processing needs** (`onefile.py`). It can be moved, renamed and opened anywhere. Files made earlier can be converted.
+- `post.py FILE.fits` and *Browse files...* in the window for such files.
+
+### Changed
+- Step `limb` (*Rebuild falloff at the limb*) is much faster on large planets, with the same result.
+
 ## 2026-12-29, rings around satellites, sharper window
 
 ### Added
