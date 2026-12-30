@@ -3,7 +3,7 @@
    post.py FILE.fits [step:key=value,...] ...                   the same from one file (planet or Moon) in any folder: NAME_nBUDGET_fine.fits, final_moon_full_NAME_linear.fits, or a copy with another name; it holds everything that is needed (onefile.py)
    post.py moon NAME SETTINGS.json [step:key=value,...] ...     Moon:   out/s15/final_moon_full_NAME_linear.fits (made before onefile.py: also data/scratch_s16/moon_NAME.npz, data/patches_NAME.npz)
    post.py: desktop window with sliders, choose the picture there (window.py; needs the Ubuntu package python3-tk);   post.py NAME[:BUDGET]: the same with this picture;   post.py NAME browser: the same as a page in the browser (gui.py)
-   Without steps but with name= or image=: contrast ringing halo;   name=NEW: name of the result (default NAME_post);   image=png16 (default), tif16, png8 or jpg (8 bit, quality 100): file of the picture to look at; image=png16+fits, tif16+fits ...: the linear data as well;   existing files are only replaced after a question, or with overwrite=1
+   Without steps but with name= or image=: detail ringing halo;   name=NEW: name of the result (default NAME_post);   image=png16 (default), tif16, png8 or jpg (8 bit, quality 100): file of the picture to look at; image=png16+fits, tif16+fits ...: the linear data as well;   existing files are only replaced after a question, or with overwrite=1
 Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.half and returns a line of text):
   contrast   most = largest noise allowed (%): the point moves to coarser sizes until it is kept (default: MOST x the budget of the picture for the three automatic points, no limit for a size in arcsec)
              to = noise (default: where real detail and noise are equally strong), half, eighty (where the picture shows 50, 80 % of the true contrast), or a size in arcsec;  amount = 0..1
@@ -16,7 +16,7 @@ Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.
   ringing    amount = 0..1: leftover waves beside the outline, found by themselves and taken out (waves.py)
   halo       amount = 0..1: false rings around satellites and around their shadows on the planet (halo.py);  at=X/Y or X/Y+X/Y...: also around these places of the picture, px from the upper left corner
   limb       amount = 0..1: brightness towards the limb rebuilt from the scattering law (falloff.py); takes out wide bands along the limb; only when asked for
-  color, saturation, satellites, gamma, dither: only for the picture to look at (tone.py)
+  color, detail, saturation, satellites, gamma, dither: only for the picture to look at (tone.py).  detail: contrast on all sizes, the slider of the window
 Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again in the window), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  linear.fits (only with image=...+fits).  The linear data before all steps stay in the files of render.py (self-contained), those after are marked: they cannot be processed twice
 Chosen by hand: GENTLE, STEEP, BESIDE, SOFT, LOCAL, AROUND, WORTH, MOST, ROLL (below)"""
 import sys, os, json, math, time, numpy as np, torch
@@ -47,7 +47,8 @@ def write(P, o, p):          # picture to look at, p: 0..1, RGB; P.image: kind o
     import cv2; e, n = IMAGES[getattr(P, 'image', 'png16').removesuffix('+fits')]; m = 2**n - 1; f = f'{o}{tone.tag(P)}.{e}'; assert cv2.imwrite(f, (np.clip(p, 0, 1)*m + .5).astype(np.uint16 if n == 16 else np.uint8)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444] if e == 'jpg' else []), f'{f} could not be written'; return f
 def linear(P, o, v):          # image=...+fits: the picture after all steps but colour, saturation, satellites' brightness, curve and grain; v: (R G B, H, W)
     if not getattr(P, 'image', '').endswith('+fits'): return
-    h = fits.Header(); h['CONTENT'] = ('linear brightness', 'no curve, colours as the camera gave them'); h['CTYPE3'] = ('RGB', 'planes: red, green, blue'); h['PIXSCALE'] = (round(float(P.pix), 6), 'arcsec per pixel'); h['PD_POST'] = (True, 'post-processing done'); fits.writeto(o + 'linear.fits', np.asarray(v, np.float32), h, overwrite=True)
+    h = fits.Header(); h['CONTENT'] = ('linear brightness', 'no curve, colours as the camera gave them')
+    if getattr(P, 'eye', None): h['PD_EYE'] = (' '.join(P.eye), 'made for the eye: do not measure on it'); h['CTYPE3'] = ('RGB', 'planes: red, green, blue'); h['PIXSCALE'] = (round(float(P.pix), 6), 'arcsec per pixel'); h['PD_POST'] = (True, 'post-processing done'); fits.writeto(o + 'linear.fits', np.asarray(v, np.float32), h, overwrite=True)
 def existing(P, name):          # -> files of an earlier result with this name.  Finished renders are never replaced
     import glob
     if isinstance(P, Moon): assert name != P.name, f'{name} is the name of a finished picture, choose another'; return sorted(f for t in ('recipe.json', 'contrast.png', 'linear.fits', 'asinh.*', 'gamma*') for f in glob.glob(f'out/post_{glob.escape(name)}_{t}'))
@@ -138,9 +139,15 @@ def step_limb(P, amount=1.):          # brightness towards the limb rebuilt from
     import falloff; mo = P.I.get('motion') or {}
     if not mo.get('utc') or mo.get('tilt') is None: return 'left unchanged: date and orientation of the planet are not known'
     if P.dist is None: return 'left unchanged: no dark sky beside the target'
-    V = P.v.cpu().numpy(); unit = P.lod/5.24; geo = falloff.globe(mo['planet'], mo['utc'], V[P.cols.index('G')], P.pix, unit, int(mo.get('mirror') or 1), float(mo['tilt'])); R = [falloff.rebuild(v, geo, unit) for v in V]; bad = next((q['why'] for _, q in R if 'why' in q), None)
+    if getattr(P, 'raised', False):          # contrast was raised for the eye: the scattering law holds only for the brightness before.  The correction is found there (its ringing taken out as well) and put on top of this picture
+        now = P.v, P.half; P.v, P.half, P.raised = P.first_.clone(), torch.stack([P.first_, P.first_]), False
+        try: step_ringing(P); mid = P.v.clone(); t = step_limb(P, amount); f = (P.v/mid.clamp(min=1e-9*P.top)).clamp(.5, 2)
+        finally: P.v, P.half = now; P.raised = True
+        P.v = P.v*f; P.half = P.half*f; return t
+    b = 2 if P.v[0].numel() > 4e6 and P.lod > 8 else 1; V = (torch.nn.functional.avg_pool2d(P.v[None], b)[0] if b > 1 else P.v).cpu().numpy(); unit = P.lod/5.24/b          # large pictures: found on half the grid (the correction is smooth), four times quicker and smaller
+    geo = falloff.globe(mo['planet'], mo['utc'], V[P.cols.index('G')], P.pix*b, unit, int(mo.get('mirror') or 1), float(mo['tilt'])); R = [falloff.rebuild(v, geo, unit) for v in V]; bad = next((q['why'] for _, q in R if 'why' in q), None)
     if bad: return 'left unchanged: ' + bad          # all colours or none: no coloured rims
-    f = 1 + float(amount)*(torch.as_tensor(np.stack([r[0] for r in R]), device=dev) - 1); P.v = P.v*f; P.half = P.half*f
+    f = torch.as_tensor(np.stack([r[0] for r in R]), device=dev); f = torch.nn.functional.interpolate(torch.nn.functional.pad(f[None], (0, 1, 0, 1), mode='replicate'), scale_factor=b, mode='bilinear', align_corners=False)[0, :, :P.v.shape[1], :P.v.shape[2]] if b > 1 else f; f = 1 + float(amount)*(f - 1); P.v = P.v*f; P.half = P.half*f
     return ('bright rim just inside the limb taken out (the wider fall-off is left alone: the law does not hold well enough); largest change ' if any(q.get('rim') for _, q in R) else 'rebuilt from the law; largest change ') + ', '.join(f'{c} {100*q["top"]:.1f} % (strength of the fall-off {q["k"].mean():.2f})' for c, (_, q) in zip(P.cols, R))
 
 def step_ringing(P, amount=1.):          # leftover waves beside hard edges: waves.py; every colour on its own (its waves have its own length), the edges from green
@@ -190,9 +197,10 @@ def step_halo(P, amount=1., at=None):          # false rings around satellites a
         T.append(f'{q} (x {x:.0f}, y {y:.0f}): strongest ring ' + ', '.join(a) + (' of the brightness there' if here else ' of the satellite'))
     old = P.v; n = torch.as_tensor(new, device=dev); n = torch.where(old >= 0, n.clamp(min=0), n); P.half = P.half + (n - old); P.v = n
     return ('taken out:' if bool((n != old).any()) else 'left unchanged:') + '\n   ' + '\n   '.join(T)
-STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'halo': step_halo, 'limb': step_limb, **tone.STEPS}
+STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'halo': step_halo, 'limb': step_limb, **tone.STEPS}; ORDER = ('color', 'contrast', 'detail', 'saturation', 'ringing', 'halo', 'limb', 'satellites', 'gamma', 'dither')
 def run(P, steps, name, log=print):          # steps: [(step, parameters)]
-    R = []
+    R = []; steps = sorted(steps, key=lambda q: ORDER.index(q[0]))          # always in this order, whatever the order of the call: first what makes the picture, then the repairs (they also remove what the first ones made visible), then the display
+    P.eye = [n for n, _ in steps if n in ('detail', 'saturation')]
     for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
     os.makedirs('out', exist_ok=True); o = P.out(name); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
@@ -218,7 +226,7 @@ if __name__ == '__main__':
     else: n, b = w[:2] if far else (a[0].split(':') + ['0.44'])[:2]; P = Planet(n, float(b))
     n = P.name if far else n
     if a[1:] == ['browser']: import gui; gui.serve(P); sys.exit()
-    st = [parse(v) for v in a[1:]] or [('contrast', {}), ('ringing', {}), ('halo', {})]; name = name or n + '_post'; P.image = opt.get('image', 'png16')
+    st = [parse(v) for v in a[1:]] or [('contrast' if isinstance(P, Moon) else 'detail', {}), ('ringing', {}), ('halo', {})]; name = name or n + '_post'; P.image = opt.get('image', 'png16')
     try: there = existing(P, name)
     except AssertionError as e: sys.exit(f'Nothing written: {e}')
     if there and opt.get('overwrite') != '1':

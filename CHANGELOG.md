@@ -1,5 +1,19 @@
 # Change log
 
+## 2026-12-30, pictures for the public: contrast on all sizes, new saturation
+
+### Added
+- **Contrast, all sizes** (`detail.py`, step `detail`), one slider from "as it is" over "like the best published pictures" (1) to stronger (1.5). It replaces *Contrast boost* in the window; that step stays in the terminal as `contrast`. The strength
+  for each size was measured on three amateur pictures and three of Hubble; nothing else of them is used.
+- **White balance over the averaged planet** (`color:to=average`).
+
+### Changed
+- **Saturation** raises the differences from the average colour of globe and rings; that average stays fixed. Before, everything moved away from grey. The slider goes to 5.
+- **Order of the steps:** color, contrast and saturation first, then the repairs (ringing, rings around satellites, limb), then the display. The order of the call no longer matters.
+- The window starts with contrast 1 and saturation 2. Results of earlier versions open, but their old *Contrast boost* is named as not used.
+- `linear.fits` after `detail` or `saturation` carries the mark `PD_EYE`: not for measuring.
+- Limb rebuilding on large pictures is about 2.5 times quicker.
+
 ## 2026-12-29, lessons of three more captures (Saturn 2022, Jupiter 2022 and 2023)
 
 ### Added

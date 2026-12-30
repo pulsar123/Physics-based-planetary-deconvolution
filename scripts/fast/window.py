@@ -1,10 +1,10 @@
 """window: desktop window with sliders for post.py.   post.py  (choose a picture in the window)   or   post.py NAME      Needs the Ubuntu package python3-tk; on Windows it is shown by WSL itself (WSLg).  Same engine as the browser page (gui.py)
 Every slider shows its effect at once on the real picture.  Double click or right click on a slider: its default.  Mouse wheel: zoom; drag: move the picture; button "Before": the picture without any step while it is held.  "Save" runs the same steps through post.py: files with a recipe, repeatable without the window
-How it stays quick: the picture is calculated in a second thread, always for the newest slider position (older ones are skipped).  Contrast, ringing and the limb need 1-5 s for the exact picture: while they move a near one is shown (Engine.quick), after REST s without a move the exact one, marked by the end of "refining..."; zoom and moving only cut out another part"""
+How it stays quick: the picture is calculated in a second thread, always for the newest slider position (older ones are skipped).  The repairs need 1-5 s for the exact picture: while a slider moves those found last are put on top (Engine.quick), after REST s without a move the exact one follows, marked by the end of "refining..."; zoom and moving only cut out another part"""
 import os, re, json, time, queue, threading, numpy as np, cv2, tkinter as tk, tkinter.font as tkfont; from tkinter import ttk, messagebox, filedialog; import gui
-SLIDERS = (('Detail', (('contrast', 'Contrast boost', 0, 1, 1), ('ringing', 'Remove ringing', 0, 1, 1), ('halo', 'Remove rings around satellites', 0, 1, 1), ('limb', 'Rebuild falloff at the limb', 0, 1, 0))),
-           ('Color', (('saturation', 'Saturation', 0, 3, 1), ('noise', 'Color noise allowed', .1, 2, 1))), ('Satellites', (('moons', 'Brightness of the satellites', 0, 2, 0),)), ('Brightness', (('gamma', 'Gamma', .5, 4, 2.2),)), ('Dithering', (('grain', 'Grain, %', 0, 3, 0), ('size', 'Grain size, px', .3, 1.5, .45))))
-COLORS = dict(start='As in the finished picture', published='Published color of the planet', camera='White of the camera'); CURVES = dict(asinh='Asinh curve', gamma='Gamma'); KINDS = {'PNG, 16 bit': 'png16', 'TIFF, 16 bit': 'tif16', 'PNG, 16 bit, and linear FITS': 'png16+fits', 'PNG, 8 bit': 'png8', 'JPEG 100 %, 8 bit': 'jpg'}
+SLIDERS = (('Contrast', (('detail', 'Contrast, all sizes', 0, 1.5, 1),)), ('Color', (('saturation', 'Saturation', 0, 5, 2), ('noise', 'Color noise allowed', .1, 2, 1))),
+           ('Repairs', (('ringing', 'Remove ringing', 0, 1, 1), ('halo', 'Remove rings around satellites', 0, 1, 1), ('limb', 'Rebuild falloff at the limb', 0, 1, 0))), ('Satellites', (('moons', 'Brightness of the satellites', 0, 2, 0),)), ('Brightness', (('gamma', 'Gamma', .5, 4, 2.2),)), ('Dithering', (('grain', 'Grain, %', 0, 3, 0), ('size', 'Grain size, px', .3, 1.5, .45))))
+COLORS = dict(start='As in the finished picture', published='Published color of the planet', average='White balance over the averaged planet', camera='White of the camera'); CURVES = dict(asinh='Asinh curve', gamma='Gamma'); KINDS = {'PNG, 16 bit': 'png16', 'TIFF, 16 bit': 'tif16', 'PNG, 16 bit, and linear FITS': 'png16+fits', 'PNG, 8 bit': 'png8', 'JPEG 100 %, 8 bit': 'jpg'}
 TEXT = lambda k, v: f'x {10**v:.3g}' if k == 'moons' else f'{v:.2f}'          # satellites: slider in powers of ten
 STEP = .05; REST = .35; BG, PANEL, FIELD, INK, DIM, BLUE = '#000000', '#1b1b1b', '#2a2a2a', '#e6e4df', '#a9a69e', '#2a5d96'
 KEEP = os.path.expanduser('~/.config/planetary_deconvolution/window.json')          # size of the text chosen with A- A+ (or Ctrl - +)
@@ -83,7 +83,7 @@ class Window:
         src, s.want, rest = gui.sliders(recipe) if recipe else (name, None, []); s.again = (name, rest); s.E = None; s.info = None; s.img = None; s.zoom = s.mid = None; s.canvas.itemconfigure(s.item, image=''); s.head['text'] = os.path.basename(name); s.note['text'] = f'Opening {os.path.basename(name)}...'; s.say(''); s.b_open.state(['disabled']); s.able(); s.todo.put(('open', src, budget))
     def opened(s, E):          # picture ready: controls for it, all at their defaults
         s.E, s.info = E, E.info(); s.head['text'] = s.info['name']; s.root.title(f"Post-processing - {s.info['name']}"); s.name.set(s.info['save']); w = s.w_color; w.names = {k: COLORS[k] if k != 'published' or not s.info['rings'] else 'Published color, globe and rings' for k in s.info['colors']}; w['values'] = list(w.names.values()); s.b_open.state(['!disabled'])
-        if s.want: n, rest = s.again; s.head['text'] = n; s.root.title(f"Post-processing - {n}"); s.name.set(n); s.put({k: v if k != 'color' or v in w.names else 'start' for k, v in s.want.items()}); rest and messagebox.showinfo('Settings', 'This result was made in the terminal with settings that have no slider: ' + ', '.join(rest) + '.  They are not used here.', parent=s.root)
+        if s.want: n, rest = s.again; s.head['text'] = n; s.root.title(f"Post-processing - {n}"); s.name.set(n); s.put({k: v if k != 'color' or v in w.names else 'start' for k, v in s.want.items()}); rest and messagebox.showinfo('Settings', 'This result was made in the terminal or with an earlier version, with steps that have no slider: ' + ', '.join(rest) + '.  They are not used here.', parent=s.root)
         else: s.reset()
     def choose(s):          # list of the finished pictures, newest first; or any file of a result
         if 'disabled' in s.b_open.state() or getattr(s, 'dialog', None) is not None: return
@@ -135,8 +135,6 @@ class Window:
                 try:
                     if E is None: continue
                     if j[0] == 'save': s.done.put(('save', 0) + E.save(*j[1:])); continue
-                    if E.ends is None:          # first picture; then what the near pictures need is prepared once
-                        s.done.put(('view', 0) + E.view(j[1])); E.view(j[1], quick=True); continue
                     if not E.ready(j[1]):          # at once a near picture, the exact one when the slider has rested
                         p, n, _ = E.view(j[1], quick=True); s.done.put(('view', 1, p, n + ' - refining...', '')); t = time.time() + REST
                         while time.time() < t and s.todo.empty(): time.sleep(.01)
