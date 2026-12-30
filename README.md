@@ -179,6 +179,7 @@ It works for planets in three colours. For the Moon use the terminal (below).
 | **Remove rings around satellites** | 0-1, 1 | takes out the false dark or bright rings (ringing at the telescope's limit) around satellites, also in front of the planet, and around their shadows on it. The spot itself and all detail that is not a ring around it stay. Does nothing if no satellite is known |
 | **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Where the wide correction does not hold (Jupiter), it only takes out a narrow bright rim just inside the sunlit limb, if there is one. Does nothing where the law does not fit the limb |
 | **Width of the zone at the limb** | 0.4-3, 1 | how far in from the limb the rebuilding reaches. Wider if a band is left inside the limb, narrower if storms close to the limb suffer |
+| **Soften the edge** | 0-2, 1 | makes the outline of the disk no sharper than its detail. The solver can place an outline against a dark sky much more sharply than it can show a cloud, which looks cut out. The width of the edge is measured at every place and only what is missing is blurred. 1: as wide as the smallest spots. Saturn's rings are left alone |
 | **Color** (list) | as in the finished picture | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White balance over the averaged planet*: the average of the whole planet, rings included, becomes neutral grey. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
 | **Saturation** | 0-5, 2 | how far the colours differ from the average colour of the planet (globe and rings). The average colour and the brightness stay exactly as they are. 0: one colour everywhere, 1: unchanged. Jupiter needs 2-3 to look like most published pictures |
 | **Color noise allowed** | 0.1-2, 1 | how much colour noise may remain, compared with the finished picture. Lower: smoother colours. Matters most with strong saturation |
@@ -224,7 +225,7 @@ It works for planets in three colours. For the Moon use the terminal (below).
 ### In the terminal
 
 ```bash
-.venv/bin/python scripts/fast/post.py PICTURE color:to=average detail saturation:amount=2 ringing halo name=NEW image=jpg
+.venv/bin/python scripts/fast/post.py PICTURE color:to=average detail saturation:amount=2 ringing halo edge name=NEW image=jpg
 .venv/bin/python scripts/fast/post.py moon NAME SETTINGS.json contrast name=NEW
 ```
 

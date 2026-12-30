@@ -215,10 +215,19 @@ def ringless(P, S, amount):
     n = torch.where(old >= 0, n.clamp(min=0), n); some = bool((n != old).any()); P.half = P.half + (n - old); P.v = n; return ('taken out:' if some else 'left unchanged:') + '\n   ' + '\n   '.join(q['text'] for q in S)
 def linked(steps):          # step detail must know how much of the rings around satellites is to go
     h = next((a for n, a in steps if n == 'halo'), None); return [(n, dict(a, rings=float(h.get('amount', 1)), **({'at': h['at']} if h.get('at') else {}))) if n == 'detail' and h is not None else (n, a) for n, a in steps]
-STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'halo': step_halo, 'limb': step_limb, **tone.STEPS}; ORDER = ('color', 'contrast', 'detail', 'saturation', 'ringing', 'halo', 'limb', 'satellites', 'gamma', 'dither')
+def step_edge(P, amount=1.):          # outline no sharper than the detail inside: edgesoft.py
+    import edgesoft
+    if P.dist is None: return 'left unchanged: no dark sky beside the target'
+    if getattr(P, 'off_', None) is None and P.planet == 'saturn':          # the globe only: its rings end sharply in truth, and are full of fine detail
+        import falloff; mo = P.I.get('motion') or {}
+        if not mo.get('utc') or mo.get('tilt') is None: return 'left unchanged: date and orientation are not known, so globe and rings cannot be told apart'
+        gl, u, v, d, p, _ = falloff.globe('saturn', mo['utc'], P.first_[P.cols.index('G')].cpu().numpy(), P.pix, P.lod/5.24, int(mo.get('mirror') or 1), float(mo['tilt'])); free = ndi.distance_transform_edt(~gl.ringzone(u, v, .02)); P.off_ = torch.as_tensor((np.abs(d) + 2*np.clip(1.2*P.lod - free, 0, None)).astype('f4'), device=dev)          # fades out towards the rings
+    if getattr(P, 'off_', None) is None: import points; on = points.globe((P.dist > 0).cpu().numpy()); P.off_ = torch.as_tensor(np.where(on, ndi.distance_transform_edt(on), ndi.distance_transform_edt(~on)).astype('f4'), device=dev)
+    P.v, h, a = edgesoft.soften(P.v, list(P.half), P.off_, P.lod, float(amount)); P.half = torch.stack(h); return f'outline made no sharper than {float(amount)*edgesoft.FINEST:.2g} x the telescope\'s limit; its sharpest tenth was ' + ', '.join(f'{c} {v:.2f}' for c, v in zip(P.cols, a))
+STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'halo': step_halo, 'limb': step_limb, 'edge': step_edge, **tone.STEPS}; ORDER = ('color', 'contrast', 'detail', 'saturation', 'ringing', 'halo', 'limb', 'edge', 'satellites', 'gamma', 'dither')
 def run(P, steps, name, log=print):          # steps: [(step, parameters)]
     R = []; steps = sorted(steps, key=lambda q: ORDER.index(q[0]))          # always in this order, whatever the order of the call: first what makes the picture, then the repairs (they also remove what the first ones made visible), then the display
-    steps = linked(steps); P.eye = [n for n, _ in steps if n in ('detail', 'saturation')]
+    steps = linked(steps); P.eye = [n for n, _ in steps if n in ('detail', 'saturation', 'edge')]
     for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
     os.makedirs('out', exist_ok=True); o = P.out(name); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
@@ -244,7 +253,7 @@ if __name__ == '__main__':
     else: n, b = w[:2] if far else (a[0].split(':') + ['0.44'])[:2]; P = Planet(n, float(b))
     n = P.name if far else n
     if a[1:] == ['browser']: import gui; gui.serve(P); sys.exit()
-    st = [parse(v) for v in a[1:]] or [('contrast' if isinstance(P, Moon) else 'detail', {}), ('ringing', {}), ('halo', {})]; name = name or n + '_post'; P.image = opt.get('image', 'png16')
+    st = [parse(v) for v in a[1:]] or [('contrast' if isinstance(P, Moon) else 'detail', {}), ('ringing', {}), ('halo', {})] + [('edge', {})]*(not isinstance(P, Moon)); name = name or n + '_post'; P.image = opt.get('image', 'png16')
     try: there = existing(P, name)
     except AssertionError as e: sys.exit(f'Nothing written: {e}')
     if there and opt.get('overwrite') != '1':

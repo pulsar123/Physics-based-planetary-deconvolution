@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-30, third part: edge of the disk
+
+### Added
+- **Soften the edge** (`edgesoft.py`, step `edge`, on by default for planets): the outline of the disk is no sharper than the detail inside.
+
 ## 2026-12-30, second part: small telescopes, satellites, limb
 
 ### Added
