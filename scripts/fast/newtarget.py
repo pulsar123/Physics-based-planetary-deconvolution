@@ -61,7 +61,7 @@ def planet_disk(name, when, pix, north=None):          # apparent size of a plan
     if north is not None: o['axis_deg'] = round((north - g['pole_PA'] + 90) % 180 - 90, 1)
     return o
 def measured(img, opt, middle):       # image scale from the size of the planet's disk -> True, written into opt
-    import disksize; sys.path.append('scripts'); import ephem; name, _, when = opt['--planet'].lower().partition('@'); when = when or middle; assert when, 'no start time found next to the capture: name it, --planet jupiter@2026-03-05T01:04:38'; g = ephem.geometry(name, when); lod = math.degrees(535e-9/float(opt['--D']))*3600
+    import disksize; sys.path.append('scripts'); import ephem; name, _, when = opt['--planet'].partition('@'); name = name.lower(); when = when or middle; assert when, 'no start time found next to the capture: name it, --planet jupiter@2026-03-05T01:04:38'; g = ephem.geometry(name, when); lod = math.degrees(535e-9/float(opt['--D']))*3600
     if name == 'saturn':          # on the rings
         import edgering, ringsize; gl, _ = edgering.globe_of(name, when, mirror=-1 if opt['--mirrored'] == 'yes' else 1); q = ringsize.scale(img, gl, print); assert q and q[2] < 3 and q[3] < 3, f'the size of the rings is not clear {q}: give --pix (arcsec per px)'
         opt['--pix'] = f'{g["ang_radius_arcsec"]/q[0]:.4g}'; um = rawio.pixel_um(opt.get('path') or '') if opt.get('path') else None; opt['from'] = 'measured on the rings, 1-3 % error: step 2 measures it again on the sharp picture'

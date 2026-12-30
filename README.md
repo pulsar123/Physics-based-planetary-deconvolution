@@ -78,13 +78,18 @@ set for example `CUDA_ARCH=sm_86`. WSL2 shows the window by itself on Windows 11
 ```
 
 Open `http://localhost:8765` in your browser. With WSL2 that is the browser of Windows; nothing has to be installed for it. Only the same computer can open the page, and nothing is sent anywhere.
-Step 1 below (the settings file) is still done in the terminal. After that:
+The tabs, from left to right:
 
+- **Captures** makes the settings file (step 1 below). Choose the captures; the page shows their mean picture, single frames, exposure, time and light level. Fill in the telescope and whether the picture is mirrored,
+  press *Prepare*, and check the list of numbers that appears.
+- **Orientation** draws the calculated planet over the mean picture: outline, night side, rings, shadow of the globe on the rings, north, and satellites. Turn it with the mouse until it fits, or let the page measure scale and axis;
+  *Save* writes both to the settings file and keeps a copy of the old one in `data/settings_old/`. Only needed if something looks wrong, or if the program could not find north.
 - **Solve** starts the steps 2 to 6 below with one button, and shows them while they run: every start of the global search with its misfit over time, all its parameters (start value and present value),
   the wavefront of the telescope, the blur of a few frames, and the picture so far. A line at the top says how many starts agree and whether the misfit is still falling. *Quick test* runs the solution with 600 frames.
 - **Finish** is the post-processing: the sliders of the window, and a divider with *before* on the left and *after* on the right.
 
 A run goes on when the page or the application is closed; start the application again to watch it. Only one run at a time, and the sliders rest while it uses the graphics card. The logs are in `data/jobs/`.
+The Moon can be prepared here, but is still solved in the terminal.
 Every step also works in the terminal, as before:
 
 ### Use

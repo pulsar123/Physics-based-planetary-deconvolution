@@ -1,5 +1,14 @@
 # Change log
 
+## 2026-12-30, fifth part: settings and orientation in the application
+
+### Added
+- Tab **Captures**: choose captures, look at them, and make the settings file without the terminal.
+- Tab **Orientation**: the calculated planet, rings, shadow and satellites over the picture. Direction, scale and "mirrored" can be corrected by hand or measured (`look.py`, runs without the graphics card).
+
+### Fixed
+- `newtarget.py --planet NAME@TIME` without `--pix` stopped with an error: the time was not understood.
+
 ## 2026-12-30, fourth part: one application
 
 ### Added

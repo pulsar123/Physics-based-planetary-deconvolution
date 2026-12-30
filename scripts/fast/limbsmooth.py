@@ -49,6 +49,8 @@ class Globe:                      # what is seen where: bare sunlit globe, sky, 
         if s.rings is not None and abs(S[2]) > 1e-4: t = -z/S[2]; r = np.hypot(x + t*S[0], y + t*S[1]); sh = (t > 0) & (r > s.rings[0] - .02) & (r < s.rings[1] + .02); ok = ok & ~(ndi.binary_dilation(sh, iterations=n) if sh.ndim == 2 else sh)
         if s.phased: ok = ok & (s.sun(u, v) > .15 + m)          # sunlit, clear of the terminator
         return ok
+def globe_of(planet, utc, north=1, mirror=1):          # everything from the ephemeris; right in the picture = pole x observer
+    import ephem; g = ephem.geometry(planet, utc); z = g['pole']; x = g['to_e'] - (g['to_e'] @ z)*z; x /= np.linalg.norm(x); y = np.cross(z, x); dl = np.degrees(np.arctan2(g['to_s'] @ y, g['to_s'] @ x)); return Globe(g['B_earth'], g['B_sun'], dl*north*mirror, g['flat'], RINGS.get(planet), north), g
 def basis(H, W, kinds):
     ky, kx = np.fft.fftfreq(H)[:, None], np.fft.rfftfreq(W)[None]; k = np.maximum(np.hypot(ky, kx), 1e-6); l = np.log(k); n = np.log(1/PER); h = []
     for i in range(len(n)): a = np.clip((l - n[i - 1])/(n[i] - n[i - 1]), 0, 1) if i else np.clip((l - n[0] + .45)/.45, 0, 1); b = np.clip((n[i + 1] - l)/(n[i + 1] - n[i]), 0, 1) if i < len(n) - 1 else np.clip((n[i] + .12 - l)/.12, 0, 1); h.append(np.where(l <= n[i], a, b))

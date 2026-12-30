@@ -21,7 +21,7 @@ def all_():          # newest first
     o = []
     for i in sorted(os.listdir(DIR) if os.path.isdir(DIR) else [], reverse=True):
         j = folder(i) and read(folder(i), 'job.json')
-        if j: o.append(dict(id=i, run=j['run'], settings=j['settings'], test=j.get('test', False), **state(i)))
+        if j: o.append(dict(id=i, run=j['run'], settings=j['settings'], kind=j.get('kind', 'solve'), test=j.get('test', False), **state(i)))
     return o
 def busy(): return next((j for j in all_()[:20] if j['status'] in ('starting', 'running')), None)
 def stop(i): open(os.path.join(folder(i), 'stop'), 'w').close()

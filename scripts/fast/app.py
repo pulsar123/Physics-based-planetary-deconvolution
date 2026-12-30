@@ -1,10 +1,10 @@
 """app: one application for all steps, as a page in the browser of this computer.          app.py [PORT]          then open http://localhost:8765
-Tabs so far: Solve (start a run, watch it) and Finish (post-processing).  This process only serves the page: runs are started through jobs.py and go on when the application is closed;
+Tabs so far: Captures (choose captures, make the settings file: newtarget.py), Orientation (calculated planet over the picture), Solve (start a run, watch it) and Finish (post-processing).  This process only serves the page: runs are started through jobs.py and go on when the application is closed;
 the pictures of the Finish tab are calculated by a second process (gui.py), which is ended before a run starts, so that the graphics card is free.
 Only this computer can open the page (127.0.0.1, and only under its own address); nothing is sent anywhere.  Standard library only"""
 import os, sys, json, time, glob, re, socket, subprocess, threading, http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; from urllib.parse import urlsplit, parse_qsl
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import jobs, params
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import jobs, params, look
 ROOT = jobs.ROOT; PLANETS = ('mercury', 'venus', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune')
 def settings():          # settings files whose captures are there
     o = []
@@ -30,6 +30,56 @@ def job(q):          # what the page asks for -> job for jobs.py
 def outputs(i):          # finished pictures of a job
     j = jobs.read(jobs.folder(i), 'job.json', {}); t = time.mktime(time.strptime(i[:15], '%Y%m%d-%H%M%S')); return [] if j.get('test') or not j else [b for b in j['budgets'] if os.path.exists(final(j, b)) and os.path.getmtime(final(j, b)) >= t]
 def final(j, b): return os.path.join(ROOT, 'out', f'final_{j["planet"] + "_" if j["planet"] else ""}{j["run"]}_n{float(b):g}_asinh.png')
+def number(q, k, what, lo, hi, need=False):          # field of the form -> text for the command line, '' if empty
+    v = str(q.get(k) if q.get(k) is not None else '').strip().replace(',', '.')
+    if not v and not need: return ''
+    try: x = float(v); assert lo <= x <= hi
+    except (ValueError, AssertionError): raise ValueError(f'{what}: a number from {lo:g} to {hi:g} is needed')
+    return f'{x:.8g}'
+def prepare(q):          # form of the Captures tab -> job that runs newtarget.py
+    name = str(q.get('name', '')).strip(); C = [look.full(str(p)) for p in q.get('captures') or []]; f = os.path.join(HERE, name + '.json')
+    if not C: raise ValueError('Choose at least one capture')
+    if len(C) > 40 or len(set(C)) < len(C): raise ValueError('A capture is in the list twice')
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,40}', name): raise ValueError('Name of the settings: letters, digits, _ and -, beginning with a letter')
+    for p in C: look.opened(p)
+    a = ['--D', f"{float(number(q, 'D', 'Aperture in mm', 20, 10000, True))/1000:.8g}", '--eps', number(q, 'eps', 'Central obstruction', 0, .9, True)]; planet = str(q.get('planet', '')).lower(); when = str(q.get('utc', '')).strip().replace(' ', 'T').rstrip('Z')
+    for k, o, w, lo, hi in (('pix', '--pix', 'Image scale', .005, 5), ('texp', '--texp', 'Exposure', .01, 60000), ('dt', '--dt', 'Time between frames', .01, 60000), ('gain', '--gain', 'Gain', 1e-4, 1e5), ('read', '--read', 'Read noise', 0, 1000)):
+        v = number(q, k, w, lo, hi); a += [o, v] if v else []
+    if planet:
+        if planet not in PLANETS: raise ValueError('Choose the planet from the list')
+        if when and not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?', when): raise ValueError('Date and time (UTC): write them like 2026-03-05 01:04:38')
+        if q.get('mirrored') not in ('yes', 'no'): raise ValueError('Is the picture mirrored? Choose yes or no: the frames cannot tell it')
+        a += ['--planet', planet + ('@' + when if when else ''), '--mirrored', q['mirrored']]; v = number(q, 'north', 'Direction of north', -360, 360); a += ['--north', v] if v else []
+        if q.get('derotate') is False: a += ['--derotate', 'off']
+    elif not number(q, 'pix', 'Image scale', .005, 5): raise ValueError('Without a planet the image scale is needed (arcsec per pixel)')
+    if q.get('filter'):
+        import newtarget
+        try: newtarget.band(str(q['filter']))
+        except AssertionError as e: raise ValueError(str(e))
+        a += ['--filter', str(q['filter']).strip()]
+    if q.get('window'):
+        if not re.fullmatch(r'\d+(,\d+){3}', str(q['window'])): raise ValueError('Window: four whole numbers, y0,x0,height,width')
+        a += ['--window', q['window']]
+    if q.get('night'):
+        n = os.path.join('data', f'fast_{q["night"]}.npz')
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', str(q['night'])) or not os.path.exists(os.path.join(ROOT, n)): raise ValueError('Faster capture of the same night: no solution of this name')
+        a += ['--night', n]
+    if q.get('hotfilter') is False: a += ['--hotfilter', 'off']
+    if os.path.exists(f):
+        if q.get('over') is not True: raise FileExistsError(f'Settings named "{name}" already exist. Replace them? A copy of the old ones is kept.')
+        look.keep(f)
+        if not newer(f, C): os.remove(f)          # for other captures: newtarget.py would refuse
+    T = [look.tag(p) for p in C]; n = 1
+    for i, t in enumerate(T):          # two new captures of the same minute
+        while T[i] in T[:i]: n += 1; T[i] = f'{t}_{n}'
+    return dict(run=name, kind='prepare', settings=name + '.json', test=False, planet=planet, budgets=[], values=q, steps=[dict(name='prepare', title='Prepare the captures', args=[os.path.join(jobs.FAST, 'newtarget.py'), name, *a, *[f'{t}={p}' for t, p in zip(T, C)]], env={})])
+def newer(f, C):          # settings file of the same captures?
+    try: return [q['tag'] for q in json.load(open(f))['captures']] == [look.tag(p) for p in C]
+    except (OSError, ValueError, KeyError, TypeError): return False
+def tools():          # telescopes used before, and solutions that can say how the telescope was that night
+    T = {}
+    for s in settings(): t = s['telescope']; T.setdefault((t['D'], t['eps'], t['pix']), []).append(s['file'][:-5])
+    return dict(telescopes=[dict(D=k[0], eps=k[1], pix=k[2], used=v[:3]) for k, v in T.items()], nights=[os.path.basename(f)[5:-4] for f in sorted(glob.glob(os.path.join(ROOT, 'data', 'fast_*.npz')), key=os.path.getmtime, reverse=True)][:60], planets=PLANETS)
 class Worker:          # gui.py in a process of its own: its end gives the whole graphics memory back
     p = port = None; lock = threading.Lock()
     def up(s):
@@ -50,6 +100,7 @@ class Worker:          # gui.py in a process of its own: its end gives the whole
                 except subprocess.TimeoutExpired: s.p.kill(); s.p.wait()
             s.p = None
 W = Worker(); GO = threading.Lock()
+known = lambda f: any(f == s['file'] for s in settings())
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(s, *a): pass
@@ -72,6 +123,16 @@ class H(BaseHTTPRequestHandler):
         if p.startswith('/finish/'): return s.proxy()
         if p == '/api/start': return s.out(200, dict(settings=settings(), params=params.P, jobs=jobs.all_()[:50]))
         if p == '/api/jobs': return s.out(200, jobs.all_()[:50])
+        if p == '/tabs.js': return s.file(os.path.join(HERE, 'tabs.js'), 'text/javascript; charset=utf-8')
+        if p == '/api/browse': return s.out(200, look.browse(q.get('folder', '')))
+        if p == '/api/tools': return s.out(200, tools())
+        if p == '/api/capture': return s.out(200, look.info(q.get('path', '')))
+        if p == '/api/about': return s.out(200, look.about(q.get('path', '')))
+        if p == '/api/frame': return s.out(200, look.frame(q.get('path', ''), int(q.get('i', 0))), 'image/jpeg')
+        if p == '/api/mean': return s.out(200, look.picture(q.get('path', ''), q.get('faint') == '1'), 'image/jpeg')
+        if p == '/api/geometry': return s.out(200, look.geometry(q.get('planet', ''), q.get('utc', '')))
+        if p == '/api/satellites': return s.out(200, look.satellites(q.get('planet', ''), q.get('utc', '')))
+        if p == '/api/orientation' and known(q.get('file')): return s.out(200, look.load(q['file']))
         d = jobs.folder(q.get('id'))
         if d and p == '/api/events': return s.events(q['id'], d)
         if d and p == '/api/file' and re.fullmatch(r'[a-z]+_\d+_\d+\.png', q.get('name', '')) and os.path.exists(os.path.join(d, q['name'])): return s.file(os.path.join(d, q['name']), 'image/png')
@@ -85,6 +146,14 @@ class H(BaseHTTPRequestHandler):
         if s.path == '/api/start':
             with GO: j = job(q); b = jobs.busy(); b or W.down(); i = jobs.start(j)
             return s.out(200, dict(id=i))
+        if s.path == '/api/prepare':
+            with GO: b = jobs.busy(); j = prepare(q) if not b else None; b or W.down(); i = jobs.start(j)
+            return s.out(200, dict(id=i))
+        if s.path == '/api/fit': g = lambda k: float(q[k]) if q.get(k) not in (None, '') else None; return s.out(200, look.fit(str(q.get('path', '')), str(q.get('planet', '')), str(q.get('utc', '')), -1 if q.get('mirror') == -1 else 1, g('pix'), g('tilt')))
+        if s.path == '/api/orientation' and known(q.get('file')):
+            b = jobs.busy()
+            if b and b['settings'] == q['file']: raise ValueError(f'"{b["run"]}" is running with these settings. Change them when it has ended.')
+            return s.out(200, look.save(q['file'], q.get('pix'), q.get('tilt'), q.get('mirror')))
         if s.path == '/api/stop' and jobs.folder(q.get('id')): jobs.stop(q['id']); return s.out(200, {})
         if s.path == '/api/quit': s.out(200, {}); threading.Thread(target=s.server.shutdown).start(); return
         s.out(404, b'not found', 'text/plain')

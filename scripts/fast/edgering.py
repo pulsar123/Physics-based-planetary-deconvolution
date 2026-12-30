@@ -58,9 +58,8 @@ def orientation(Z, P=None):          # (tilt, mirror) of a result: as found by t
     q = json.loads(str(Z['motion'])) if 'motion' in Z else {}
     if q.get('tilt') is not None: return float(q['tilt']), int(q.get('mirror') or 1)
     t = axis(P); return (t if t < 90 else t - 180), 1
+from limbsmooth import globe_of
 KINDS = ('1', 'c2', 's2', 'c', 's', 'c3', 's3')
-def globe_of(planet, utc, north=1, mirror=1):          # everything from the ephemeris; right in the picture = pole x observer
-    import ephem; g = ephem.geometry(planet, utc); z = g['pole']; x = g['to_e'] - (g['to_e'] @ z)*z; x /= np.linalg.norm(x); y = np.cross(z, x); dl = np.degrees(np.arctan2(g['to_s'] @ y, g['to_s'] @ x)); return Globe(g['B_earth'], g['B_sun'], dl*north*mirror, g['flat'], RINGS.get(planet), north), g
 def measure(Z, planet, utc, kinds=KINDS, say=print):
     A, B = Z['A'], Z['B']; H, K = A.shape[1:]; W = 2*(K - 1); E = A/np.maximum(B, 1e-7*B.max((1, 2), keepdims=True)); k2 = np.fft.fftfreq(H)[:, None]**2 + np.fft.rfftfreq(W)[None]**2; half = lambda q, w: np.fft.irfft2(q*np.exp(-2*np.pi**2*(w/2.3548)**2*k2), s=(H, W))
     for wide in (4., 6., 8., 11., 15.):          # as smooth as the outline needs: noise (from the two halves) below 5 % of the brightness, else single bright grains outside the limb pass for the limb (Jupiter 2022-09-10, red: 30 % at 4 px, the fit ran away)
