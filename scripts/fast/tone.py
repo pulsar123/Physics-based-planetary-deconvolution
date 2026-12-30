@@ -36,19 +36,33 @@ def step_color(P, to='auto', r=None, b=None):
     return f'{why}: red x {P.gain[0]:.3f}, blue x {P.gain[2]:.3f}; the planet is now {have[0]*P.gain[0]:.2f} : 1 : {have[1]*P.gain[2]:.2f} (red : green : blue, sunlight = 1 : 1 : 1)' + (f'; published {ref[0]:.2f} : 1 : {ref[1]:.2f}' if ref else '')
 def target(P): return P.dist > 0
 def edged(P):          # px inside the target, its dark parts included; from the finished picture
-    import detail; a = ndi.gaussian_filter(P.first_[P.cols.index('G')].cpu().numpy(), .15*P.lod); n, k = ndi.label(a > detail.EDGE*P.top); s = (P.dist > 0).cpu().numpy(); t = np.unique(n[s]); m = np.isin(n, t[t > 0]); P.edge_ = torch.as_tensor(ndi.distance_transform_edt(np.pad(m, 1))[1:-1, 1:-1], device=P.v.device); return P.edge_
-def step_detail(P, amount=1.):          # contrast on all sizes and darker middle tones, one number: detail.py.  Works on the brightness as it is shown; every colour gets the same factor
+    import detail, points; a = ndi.gaussian_filter(P.first_[P.cols.index('G')].cpu().numpy(), .15*P.lod); n, k = ndi.label(a > detail.EDGE*P.top); s = points.globe((P.dist > 0).cpu().numpy()); t = np.unique(n[s]); m = np.isin(n, t[t > 0]); P.edge_ = torch.as_tensor(ndi.distance_transform_edt(np.pad(m, 1))[1:-1, 1:-1], device=P.v.device); return P.edge_
+def step_detail(P, amount=1., rings=0., at=None):          # contrast on all sizes and darker middle tones, one number: detail.py.  Works on the brightness as it is shown; every colour gets the same factor
     import detail, show; from post import hard, pool, spread, STEEP
     if P.dist is None: return 'left unchanged: no dark sky beside the target'
-    amount = float(amount); w = P.v.new_tensor(LUM)[:, None, None]; three = len(P.cols) == 3; light_ = lambda v: (gained(P, v)*w).sum(0) if three else v[0]; m, top = scale_(P); a, b = .5*m, math.asinh(top/(.5*m)); dist = P.edge_ if getattr(P, 'edge_', None) is not None else edged(P); on = dist > 0; y, x = torch.where(on); r = 4; H, W = on.shape
+    import post; amount = float(amount); R = float(P.dist.max()); good = detail.well(R/P.lod); Q = getattr(P, 'spots_', None)
+    if at or Q is None: Q = post.rings(P, at); P.spots_ = None if at else Q          # satellites and shadows, their false rings: before anything is raised
+    P.ringed = post.ringless(P, Q, float(rings)) if Q and float(rings) else 'left unchanged: no satellites known in this picture'; front = [q for q in Q if q['here'] and q['core']]; cores = torch.zeros_like(P.v)          # spots on the planet: taken off, put back stronger, so that no ring grows around them
+    for q in front:
+        for i, c in enumerate(q['core'][1]): cores[(i, *q['core'][0])] += torch.as_tensor(c, device=P.v.device)
+    P.v = P.v - cores; P.half = P.half - cores; P.deep = 1 + detail.DEEP*amount*good; P.raised = True; P.lift = 1 + amount*(detail.factor(.5) - 1); asked = amount; amount = amount*good; w = P.v.new_tensor(LUM)[:, None, None]; three = len(P.cols) == 3; light_ = lambda v: (gained(P, v)*w).sum(0) if three else v[0]; m, top = scale_(P); a, b = .5*m, math.asinh(top/(.5*m)); dist = P.edge_ if getattr(P, 'edge_', None) is not None else edged(P); on = dist > 0; y, x = torch.where(on); r = 4; H, W = on.shape
     box = slice(max(int(y.min()) - r, 0), int(y.max()) + r + 1), slice(max(int(x.min()) - r, 0), int(x.max()) + r + 1); on = on[box]; L = torch.stack([light_(v)[box] for v in (P.v, P.half[0], P.half[1])]).clamp(min=1e-4*top); h = max(1, int(round(P.lod/8)))
     p = torch.asinh(L/a)/b; key = (tuple(P.gain), float(P.v[:, ::50, ::50].sum())); kept = getattr(P, 'sep_', None)
-    if kept and kept[0] == key: D, rest, share, near = kept[1]          # window: the slow part, the same for every position of the slider
+    if kept and kept[0] == key: D, rest, sure, near = kept[1]          # window: the slow part, the same for every position of the slider
     else:
-        P.sep_ = None; D, rest = detail.separate(p, on, h); f = on.to(torch.float32); share = detail.shares(D, f, h); e = hard(P.v[P.cols.index('G')], P.lod, STEEP/100*P.top); near = (spread(pool(e.to(f64), 1.5*P.lod), .4*P.lod)*1.5).clamp(0, 1)[box].to(torch.float32); P.sep_ = (key, ([d.half() for d in D], rest, [w.half() for w in share], near)) if getattr(P, 'keep', False) else None
-    inside = (dist[box]/P.lod).clamp(0, 1).to(torch.float32); inside = inside*inside*(3 - 2*inside)*detail.even(p[0].to(torch.float32), P.lod); R = float(dist.max()); q, n0, n1, k = detail.raise_(D, rest, share, near, inside, h, P.lod, amount, P.quiet[box], R)          # inside: nothing is raised at the outline itself, or a thin line would stay between raised and untouched; q = q.to(f64).clamp(min=0)
-    full = max(1., float(torch.quantile(q[0][on][::7], .9995))/float(torch.quantile(p[0][on][::7], .9995))); q = q/full; new = a*torch.sinh(q*b)/L; dim = float(torch.median(torch.sinh(p[0][on][::7]/full*b)/torch.sinh(p[0][on][::7]*b))) if full > 1 else 1.; g = torch.full((3, H, W), dim, device=P.v.device, dtype=f64); g[(slice(None), *box)] = torch.where(on, new, dim); P.v = P.v*g[0]; P.half = P.half*g[1:, None]; P.deep = 1 + detail.DEEP*amount; P.raised = True
-    return f'contrast x {" ".join(f"{1 + amount*(detail.factor(h*2**j/P.lod) - 1):.2f}" for j in range(len(D)))} for details of {" ".join(f"{h*2**j*2.355*P.pix:.2g}" for j in range(len(D)))} arcsec (fwhm), middle tones ^{P.deep:.2f}; fine detail that both halves of the frames show {n0[1]:.2f} -> {n1[1]:.2f} %, noise {n0[0]:.2f} -> {n1[0]:.2f} % of full brightness' + (f' (held back where noise is strong, x {k:.1f})' if k > 1 else '')
+        P.sep_ = None; D, rest = detail.separate(p, on, h); f = on.to(torch.float32); D = [d.half() for d in D]; torch.cuda.empty_cache() if on.is_cuda else None; sure = detail.real(D, f, h, P.lod); e = hard(P.v[P.cols.index('G')], P.lod, STEEP/100*P.top); near = (spread(pool(e.to(f64), 1.5*P.lod), .4*P.lod)*1.5).clamp(0, 1)[box].to(torch.float32); P.sep_ = (key, (D, rest, sure, near)) if getattr(P, 'keep', False) else None
+    inside = (dist[box]/P.lod).clamp(0, 1).to(torch.float32); inside = inside*inside*(3 - 2*inside)*detail.even(p[0].to(torch.float32), P.lod); R1 = float(dist.max()); q, n0, n1, k = detail.raise_(D, rest, sure, near, inside, h, P.lod, amount, P.quiet[box], R1)          # inside: nothing is raised at the outline itself, or a thin line would stay between raised and untouched; q = q.to(f64).clamp(min=0)
+    full = max(1., float(torch.quantile(q[0][on][::7], .9995))/float(torch.quantile(p[0][on][::7], .9995))); q = q/full; new = a*torch.sinh(q*b)/L; dim = float(torch.median(torch.sinh(p[0][on][::7]/full*b)/torch.sinh(p[0][on][::7]*b))) if full > 1 else 1.; g = torch.full((3, H, W), dim, device=P.v.device, dtype=f64); g[(slice(None), *box)] = torch.where(on, new, dim); P.v = P.v*g[0]; P.half = P.half*g[1:, None]; T = []
+    show_ = lambda l: math.asinh(max(l, 0)/a)/b
+    for q in front:          # one factor for all colours and the whole spot: as much stronger as details of its size, but never black or white
+        y, x = int(round(q['y'])), int(round(q['x'])); under = P.v[:, y, x]; k = float(g[0, y, x]); s, C = q['core']; C = torch.stack([torch.as_tensor(c, device=P.v.device) for c in C]); c = C.flatten(1); c = c.gather(1, c.abs().argmax(1, keepdim=True))[:, 0]*k; C = C*k; gn = P.v.new_tensor(P.gain) if three else P.v.new_ones(1); dark = float((c*w[:, 0, 0]).sum()) < 0; l0, dl = float((under*gn*w[:, 0, 0]).sum()), float((c*gn*w[:, 0, 0]).sum()); p0 = show_(l0); p1 = p0 + (show_(l0 + dl) - p0)*(1 + amount*(detail.factor(.5) - 1)); t = (a*math.sinh(max(p1, 0)*b) - l0)/dl
+        most = float((.95*under/(-c)).min()) if dark else float(((.9*top - under*gn)/(c*gn)).min()); t = max(min(t, most), min(1., most)); T.append(f'{"shadow of " if q["kind"] == "shadow" else ""}{q["name"]} x {t:.2f}')
+        if dark: part = max(min(t*dl/l0, 0), -.95); shape = C[P.cols.index('G')]; C = shape/shape.min()*(part*under)[:, None, None]          # a shadow takes the same share of every colour; the sharpness of the colours differs, not the shadow
+        else: rel = c/under; mid = dl/l0; f = (under*(mid*t + rel - mid)/c)[:, None, None]; C = C*f          # brightness raised, its colour against the planet not: that comes mostly from the unequal sharpness of the colours
+        P.v[(slice(None), *s)] += C; P.half[(slice(None), slice(None), *s)] += C
+    P.v = P.v.clamp(min=0) if front else P.v
+    if good == 0: return f'left as it is: the globe is only {2*R/P.lod:.1f} x the telescope\'s limit wide, so what is seen on it is the blurred disk and no detail'
+    return f'contrast x {" ".join(f"{1 + amount*(detail.factor(h*2**j/P.lod) - 1):.2f}" for j in range(len(D)))} for details of {" ".join(f"{h*2**j*2.355*P.pix:.2g}" for j in range(len(D)))} arcsec (fwhm), middle tones ^{P.deep:.2f}; fine detail that both halves of the frames show {n0[1]:.2f} -> {n1[1]:.2f} %, noise {n0[0]:.2f} -> {n1[0]:.2f} % of full brightness' + (f' (finest sizes held back by the noise, x {k:.2f})' if k < 1 else '') + (f'; held back to {100*good:.0f} %, because the globe is only {2*R/P.lod:.0f} x the telescope\'s limit wide' if good < 1 else '') + (f'; satellites and shadows on the planet: {", ".join(T)}' if T else '')
 def step_saturation(P, amount=2., noise=1.):          # the differences from the average colour of the whole target grow, the average itself stays
     if len(P.cols) < 3 or P.dist is None: return 'left unchanged: the picture has one colour only'
     a, b, p = saturate(P, float(amount), float(noise)); return f'differences from the average colour x {float(amount):g}; average colour and brightness unchanged; colour noise {a:.2f} -> {b:.2f} % of the brightness' + (f' (without control it would be {a*float(amount):.2f} %)' if p > 0 else '')
@@ -57,8 +71,16 @@ def places(P):
     import points
     if getattr(P, 'found_', None) is None: P.found_ = points.find(P)
     return P.found_
-def step_satellites(P, boost=10.):
-    assert float(boost) >= 1, 'boost: 1 or more'; t = places(P); P.boost = float(boost) if t else 1.
+def step_satellites(P, level=1.):
+    assert 0 <= float(level) <= 1, 'level: 0 (as measured) to 1 (nearly equal, the brightest just below white)'; P.boost = float(level); n = len(places(P)) + len(far(P)); g = shown(P)
+    return 'none found beside the target' if not n else f'{n} beside the target; their total light, brightest = 1: {" ".join(f"{v:.2g}" for v in sorted((f/max(g[1]) for f in g[1]), reverse=True))} -> {" ".join(f"{v:.2g}" for v in sorted((f*k/max(f*k for f, k in zip(g[1], g[0])) for f, k in zip(g[1], g[0])), reverse=True))}; brightest shown x {g[0][int(np.argmax(g[1]))]:.3g}'
+def far(P): return getattr(P, 'far_', None) or [] if len(P.cols) == 3 else []          # satellites with a window of their own
+def shown(P):          # -> factor and total light of every satellite: those in the picture, then those of far()
+    import points; V = gained(P, P.v); w = V.new_tensor(LUM)[:, None, None]; f, p = [], []; gn = np.array(P.gain)[:, None, None]
+    for y, x, _ in places(P): c, e = points.image(V, y, x, P.lod); f.append(float((e*w).sum())); p.append(float((V[c]*(e > .2*e.max())).max()))
+    for _, q in far(P): q = q*gn; f.append(float((q*np.array(LUM)[:, None, None]).sum())); p.append(float(q.max()))
+    if not f: return [], []
+    m, top = scale_(P); a, b = .5*m, math.asinh(top/(.5*m)); k = int(np.argmax(f)); d = math.asinh(p[k]/a)/b; first = max(a*math.sinh(min(d*(getattr(P, 'lift', None) or 1.), .85)*b)/p[k], 1.) if d > 0 else 1.; return points.gains(f, p, getattr(P, 'boost', None) or 0., first, top), f
     return f'{len(t)} found ({", ".join(f"{z:.2g} %" for *_, z in t)} of the brightness of the target), shown x {float(boost):g}' if t else 'none found beside the target'
 def step_dither(P, amount=.8, size=.45): P.grain_ = (float(amount), float(size)); return f'{float(amount):g} % grain'          # fine grain made by the computer
 def gained(P, V): return V*V.new_tensor(P.gain)[:, None, None]
@@ -86,11 +108,15 @@ def grained(P, p):          # p: finished picture 0..1 (H, W, colour); the same 
     if q is None or q[0] != (sz, p.shape[:2]): n = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(p.shape[:2]), sz); q = P.noise_ = ((sz, p.shape[:2]), n/n.std())
     return np.clip(p + (q[1]*a/100*np.clip(p.mean(-1)/.25, 0, 1))[..., None], 0, 1)
 def scale(P, v0): v = np.moveaxis(v0, 0, -1); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)          # brightness curve from the picture before all steps: before and after can be compared
-def lit(P):
-    import points; V = gained(P, P.v); return points.boost(V, P.found_, P.boost, P.lod) if getattr(P, 'boost', None) else V
+def lit(P):          # colours set, satellites beside the target made brighter
+    import points; V = gained(P, P.v)
+    if not getattr(P, 'boost', None) and not getattr(P, 'lift', None) or P.dist is None or len(P.cols) != 3: P.more_ = None; return V
+    P.more_ = shown(P)[0]; W = V.clone()
+    for (y, x, _), k in zip(places(P), P.more_): c, e = points.image(V, y, x, P.lod); W[c] += (k - 1)*e
+    return W
 def beyond(P, V, gain=None):          # V: (3, H, W), linear, colours set -> with the satellites that have a window of their own, each at its place (beside.py); the picture grows
     if not getattr(P, 'far_', None) or len(V) != 3: return V
-    import beside; o, _ = beside.paste(V.cpu().numpy(), [(d, q.astype(np.float64)*np.array(gain or P.gain)[:, None, None]) for d, q in P.far_]); return torch.as_tensor(o, device=V.device)
+    import beside; k = (getattr(P, 'more_', None) or [])[-len(P.far_):] if not gain else []; k = k or [1.]*len(P.far_); o, _ = beside.paste(V.cpu().numpy(), [(d, z*q.astype(np.float64)*np.array(gain or P.gain)[:, None, None]) for (d, q), z in zip(P.far_, k)]); return torch.as_tensor(o, device=V.device)
 def scale_(P):          # the same for every position of the sliders: kept
     k = tuple(P.gain), len(P.cols)
     if getattr(P, 'scale__', (None,))[0] != k: P.scale__ = k, scale(P, (gained(P, P.first_) if len(P.cols) == 3 else P.first_).cpu().numpy())

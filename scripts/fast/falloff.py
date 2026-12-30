@@ -11,6 +11,7 @@ ROUNDS, FREE, COVER = 1, 12., .3          # rounds (more did not help on the kno
 BELTS, STIFF = 90, 2e-5          # points of the curve brightness against latitude, and how strongly it is kept smooth: stiffer (2e-3) smeared the belts, and the error landed at the limb
 MOST = .08           # largest correction, part of the local brightness
 RIM = (10., 16.); RIMMOST = .6; DIM = .12          # where the wide correction does not hold (Jupiter: haze, storms), a narrow bright rim is still taken out: depth (same unit as DEEP), largest correction, and brightness (part of the middle of the disk) below which an excess is measured against this instead of the law (night edge)
+RIMSEEN = .05       # height of a rim (share of the brightness) from which on its colour is evened fully
 SOFTEST = 7.         # widest edge tried (fwhm, same unit)
 PORTION = 1000000      # pixels of the big tables at a time
 def globe(planet, utc, P, pix, unit, mirror, tilt):          # geometry on the picture P: Globe, u, v (radii), distance inside the limb (px), centre
@@ -28,14 +29,24 @@ def edge(P, near, d, dark, law, wide, unit):          # -> softness of the limb 
     for f in np.arange(1.5, SOFTEST + .1, .5)*unit:
         for t in np.arange(-1., 1.01, .25)*unit: b = min(b, (float((p - blurred(torch.where((d > t) & ~dark, full, 0.), f)[n]).square().mean()), f, t))
     return b[1:]
-def rebuild(P, geo, unit):          # -> factor (picture x factor), dictionary.  Several rounds: the band itself bends the first fit of fall-off and belts
+def rebuild(P, geo, unit, width=1.):          # -> factor (picture x factor), dictionary.  Several rounds: the band itself bends the first fit of fall-off and belts
     f, first = np.ones_like(P), None
-    for _ in range(ROUNDS): f, q = once(P, P*f, geo, unit); first = first or q['top']          # fall-off and belts from the corrected picture, the correction always from the original: nothing adds up
+    for _ in range(ROUNDS): f, q = once(P, P*f, geo, unit, DEEP=tuple(width*v for v in DEEP)); first = first or q['top']          # fall-off and belts from the corrected picture, the correction always from the original: nothing adds up
     if abs(q['shift']) > .95*unit: return np.ones_like(P), dict(q, why='the calculated limb does not fit this picture (place)')
     if q['top'] <= .97*MOST: return f, dict(q, first=first)
     if q['fw'] > (SOFTEST - .1)*unit or abs(q['shift']) > .6*unit: return np.ones_like(P), dict(q, why='the law does not describe the limb of this picture')
-    f, q = once(P, P, geo, unit, RIMMOST, RIM, True)          # Jupiter: storms and haze, no gain from the wide correction and on the simulation harm; a rim brighter than the law, just inside the limb, is a fault of the picture on any planet
+    f, q = once(P, P, geo, unit, RIMMOST, tuple(width*v for v in RIM), True)          # Jupiter: storms and haze, no gain from the wide correction and on the simulation harm; a rim brighter than the law, just inside the limb, is a fault of the picture on any planet
     return (np.ones_like(P), dict(q, why='the correction would reach its limit: the law does not hold here')) if q['top'] > .97*RIMMOST or q['top'] < MOST else (f, dict(q, first=first, rim=True))
+def even(V, F, geo, unit, width, rgb, lum):          # V: colours, F: their factors after the rim was taken out -> factors that also take out its colour
+    """the three colours have rims of different height and width, so a thin coloured line is left.  Where a rim was found, the colour (red and blue against green, mean over ARC along the limb) is led on from just inside the zone out to the edge; brightness stays"""
+    gl, u, v, d, p, _ = geo; r, g, b = rgb; az = np.arctan2(v/gl.pol, u) % (2*np.pi); own = gl.bare(u, v, 2.5*unit/p[2], zone=False) & (gl.sun(u, v) > .02); a, z = RIM[0]*width*unit, RIM[1]*width*unit; st = .5*unit; nd, nt = int(1.8*z/st) + 1, 120; m = own & (d > 0) & (d < (nd - 1)*st); i, j = (az[m]/(2*np.pi)*nt).astype(int) % nt, (d[m]/st).astype(int)
+    S = []
+    for k in rgb: t = np.zeros((nt, nd)); np.add.at(t, (i, j), (V[k]*F[k])[m]); S.append(ndi.gaussian_filter1d(ndi.gaussian_filter1d(t, ARC/2/3, axis=0, mode='wrap'), .7, axis=1, mode='nearest'))
+    low = np.zeros((nt, nd)); np.add.at(low, (i, j), np.maximum(1 - F[g], 0)[m]); n = np.zeros((nt, nd)); np.add.at(n, (i, j), 1.); w = np.clip((low/np.maximum(n, 1)).max(1)/RIMSEEN, 0, 1); w = ndi.gaussian_filter1d(w, 2., mode='wrap')[:, None]          # only where there was a rim
+    dd = (np.arange(nd) + .5)*st; ref = (dd > 1.05*z) & (dd < 1.7*z); t = np.clip((z - dd)/(z - a), 0, 1); t = t*t*(3 - 2*t); C = []
+    for s in (S[0], S[2]): q = s/np.maximum(S[1], 1e-9); C.append(1 + np.clip(s[:, ref].sum(1, keepdims=True)/np.maximum(S[1][:, ref].sum(1, keepdims=True), 1e-9)/np.maximum(q, 1e-9) - 1, -.5, .5)*t*w*(S[1] > 0))
+    on = (own | (d <= 0) & ~gl.ringzone(u, v, .02)) & (d < z) & (d > -8*unit); at = [az[on]/(2*np.pi)*nt - .5, np.clip(d[on]/st - .5, 0, None)]; fade = np.clip(ndi.distance_transform_edt(gl.bare(u, v, .3*unit/p[2], zone=False) | (d <= 0))[on]/(2*unit), 0, 1); c = [1 + (ndi.map_coordinates(q, at, order=1, mode='grid-wrap') - 1)*fade for q in C]
+    o = F.copy(); x = [V[k][on]*F[k][on] for k in rgb]; l0 = lum[0]*x[0] + lum[1]*x[1] + lum[2]*x[2]; l1 = lum[0]*x[0]*c[0] + lum[1]*x[1] + lum[2]*x[2]*c[1]; h = np.clip(l0/np.where(np.abs(l1) > 1e-9, l1, 1e-9), .5, 2); o[r][on] *= c[0]*h; o[g][on] *= h; o[b][on] *= c[1]*h; return o
 def once(P0, P, geo, unit, MOST=MOST, DEEP=DEEP, rim=False):          # -> factor (picture x factor), dictionary.  P: one colour (H, W); unit: px of P per camera px of the reference telescope
     gl, u, v, d, p, sc = geo; r = np.hypot(u, v/gl.pol); body = r < 1; mu = np.sqrt(np.clip(1 - r*r, 1e-4, 1)); m0 = np.clip(gl.sun(u, v), 0, 1); lit = body & (m0 > .02); x, y, z, _ = gl.body(u, v); la = np.arctan2(z, np.hypot(x, y)); lo, hi = la[lit].min(), la[lit].max(); lev = np.median(P[lit & (r < .6)])
     use = gl.bare(u, v, 2.5*unit/p[2], zone=False) & (d > 3*unit) & (P > .05*lev); nb = BELTS; nk = 7; lm = .5*(np.log(np.maximum(m0, .02)) + np.log(mu)); b0 = -np.log(mu)          # log I = belts + k (log mu0 + log mu) - log mu

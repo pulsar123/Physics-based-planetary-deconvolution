@@ -1,5 +1,20 @@
 # Change log
 
+## 2026-12-30, second part: small telescopes, satellites, limb
+
+### Added
+- **Width of the zone at the limb** (`limb:width=`).
+- Contrast works on satellites in front of the planet, on shadows and on satellites beside it. Their false rings are taken out before the contrast is raised, so they cannot grow.
+
+### Changed
+- **Contrast** raises only what both halves of the frames show, tested in eight directions: no more beads on the belts of a small Saturn. It is held back on planets that are hardly resolved.
+- **Satellites:** the slider evens out the ratios of their total light and never reaches white (`satellites:level=0..1`). It replaces `satellites:boost=`.
+- **Limb:** where a bright rim is taken out, its colour (a thin bluish line on Jupiter) is evened as well.
+
+### Fixed
+- Pieces of a ghost ring along the limb were taken for satellites. A bright satellite close to the planet was taken for a part of it.
+- Graphics memory filled up when several pictures were opened one after the other. If memory runs short anyway, the step is repeated from main memory.
+
 ## 2026-12-30, pictures for the public: contrast on all sizes, new saturation
 
 ### Added

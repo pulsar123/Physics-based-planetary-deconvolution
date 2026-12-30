@@ -3,9 +3,9 @@ Every slider shows its effect at once on the real picture.  Double click or righ
 How it stays quick: the picture is calculated in a second thread, always for the newest slider position (older ones are skipped).  The repairs need 1-5 s for the exact picture: while a slider moves those found last are put on top (Engine.quick), after REST s without a move the exact one follows, marked by the end of "refining..."; zoom and moving only cut out another part"""
 import os, re, json, time, queue, threading, numpy as np, cv2, tkinter as tk, tkinter.font as tkfont; from tkinter import ttk, messagebox, filedialog; import gui
 SLIDERS = (('Contrast', (('detail', 'Contrast, all sizes', 0, 1.5, 1),)), ('Color', (('saturation', 'Saturation', 0, 5, 2), ('noise', 'Color noise allowed', .1, 2, 1))),
-           ('Repairs', (('ringing', 'Remove ringing', 0, 1, 1), ('halo', 'Remove rings around satellites', 0, 1, 1), ('limb', 'Rebuild falloff at the limb', 0, 1, 0))), ('Satellites', (('moons', 'Brightness of the satellites', 0, 2, 0),)), ('Brightness', (('gamma', 'Gamma', .5, 4, 2.2),)), ('Dithering', (('grain', 'Grain, %', 0, 3, 0), ('size', 'Grain size, px', .3, 1.5, .45))))
+           ('Repairs', (('ringing', 'Remove ringing', 0, 1, 1), ('halo', 'Remove rings around satellites', 0, 1, 1), ('limb', 'Rebuild falloff at the limb', 0, 1, 0), ('width', 'Width of the zone at the limb', .4, 3, 1))), ('Satellites', (('moons', 'Brightness, evened out', 0, 1, 0),)), ('Brightness', (('gamma', 'Gamma', .5, 4, 2.2),)), ('Dithering', (('grain', 'Grain, %', 0, 3, 0), ('size', 'Grain size, px', .3, 1.5, .45))))
 COLORS = dict(start='As in the finished picture', published='Published color of the planet', average='White balance over the averaged planet', camera='White of the camera'); CURVES = dict(asinh='Asinh curve', gamma='Gamma'); KINDS = {'PNG, 16 bit': 'png16', 'TIFF, 16 bit': 'tif16', 'PNG, 16 bit, and linear FITS': 'png16+fits', 'PNG, 8 bit': 'png8', 'JPEG 100 %, 8 bit': 'jpg'}
-TEXT = lambda k, v: f'x {10**v:.3g}' if k == 'moons' else f'{v:.2f}'          # satellites: slider in powers of ten
+TEXT = lambda k, v: f'{v:.2f}'
 STEP = .05; REST = .35; BG, PANEL, FIELD, INK, DIM, BLUE = '#000000', '#1b1b1b', '#2a2a2a', '#e6e4df', '#a9a69e', '#2a5d96'
 KEEP = os.path.expanduser('~/.config/planetary_deconvolution/window.json')          # size of the text chosen with A- A+ (or Ctrl - +)
 def size(r):          # how much larger than on an ordinary screen (96 dpi, 1080 lines) text and controls must be: chosen before, else from the resolution that the system reports and the lines of the screen
@@ -77,7 +77,7 @@ class Window:
         w.bind('<<ComboboxSelected>>', picked); setattr(s, 'w_' + key, w)
     def able(s):          # which controls make sense now
         on = lambda w, t, yes='!disabled': w.state([yes if t else 'disabled']); have = s.info is not None
-        for k in s.var: on(getattr(s, 'w_' + k), have and (k != 'moons' or s.info['found']) and (k != 'gamma' or s.var['curve'].get() == 'gamma'))
+        for k in s.var: on(getattr(s, 'w_' + k), have and (k != 'moons' or s.info['found']) and (k != 'gamma' or s.var['curve'].get() == 'gamma') and (k != 'width' or s.var['limb'].get() > 0))
         [on(b, have) for b in s.needs]; s.out['moons']['text'] = 'none found' if have and not s.info['found'] else TEXT('moons', s.var['moons'].get())
     def load(s, name, budget, recipe=None):          # recipe: a result of this window is opened again: its source, with the sliders as they were
         src, s.want, rest = gui.sliders(recipe) if recipe else (name, None, []); s.again = (name, rest); s.E = None; s.info = None; s.img = None; s.zoom = s.mid = None; s.canvas.itemconfigure(s.item, image=''); s.head['text'] = os.path.basename(name); s.note['text'] = f'Opening {os.path.basename(name)}...'; s.say(''); s.b_open.state(['disabled']); s.able(); s.todo.put(('open', src, budget))
@@ -128,7 +128,7 @@ class Window:
                     try: s.done.put(('save', 0) + E.save(*j[1:]))
                     except Exception as e: s.done.put(('fail', 'save', f'{type(e).__name__}: {e}'))
                 E = None
-                try: import post, torch; torch.cuda.empty_cache(); torch.set_grad_enabled(False); E = gui.Engine(post.Planet(new[-1][1], float(new[-1][2]))); s.done.put(('open', E))
+                try: import post, torch; gui.free(); torch.set_grad_enabled(False); E = gui.Engine(post.Planet(new[-1][1], float(new[-1][2]))); s.done.put(('open', E))
                 except Exception as e: s.done.put(('fail', 'open', str(e) or type(e).__name__))
                 continue
             for j in [j for j in jobs if j[0] == 'save'] + [j for j in jobs if j[0] == 'view'][-1:]:

@@ -12,14 +12,14 @@ main{overflow:auto;background:#000;position:relative}img{display:block;transform
 <h2>Contrast</h2><label>Contrast, all sizes <output></output><input type="range" id="detail" min="0" max="1.5" step=".05" value="1"></label>
 <h2>Color</h2><select id="color" aria-label="Color reference"><option value="start">Colors of the finished picture</option><option value="published">Published color of the planet</option><option value="average">White balance over the averaged planet</option><option value="camera">White of the camera</option></select>
 <label>Saturation <output></output><input type="range" id="saturation" min="0" max="5" step=".05" value="2"></label><label>Color noise allowed <output></output><input type="range" id="noise" min=".1" max="2" step=".05" value="1"></label>
-<h2>Repairs</h2><label>Remove ringing <output></output><input type="range" id="ringing" min="0" max="1" step=".05" value="1"></label><label>Remove rings around satellites <output></output><input type="range" id="halo" min="0" max="1" step=".05" value="1"></label><label>Rebuild falloff at the limb <output></output><input type="range" id="limb" min="0" max="1" step=".05" value="0"></label>
-<h2>Satellites</h2><label>Brightness x <output></output><input type="range" id="moons" min="0" max="2" step=".05" value="0"></label><p id="found"></p>
+<h2>Repairs</h2><label>Remove ringing <output></output><input type="range" id="ringing" min="0" max="1" step=".05" value="1"></label><label>Remove rings around satellites <output></output><input type="range" id="halo" min="0" max="1" step=".05" value="1"></label><label>Rebuild falloff at the limb <output></output><input type="range" id="limb" min="0" max="1" step=".05" value="0"></label><label>Width of the zone at the limb <output></output><input type="range" id="width" min=".4" max="3" step=".1" value="1"></label>
+<h2>Satellites</h2><label>Brightness, evened out <output></output><input type="range" id="moons" min="0" max="1" step=".02" value="0"></label><p id="found"></p>
 <h2>Brightness</h2><select id="curve" aria-label="Brightness curve"><option value="asinh">Asinh curve</option><option value="gamma">Gamma</option></select><label>Gamma <output></output><input type="range" id="gamma" min=".5" max="4" step=".05" value="2.2"></label>
 <h2>Dithering</h2><label>Grain, % <output></output><input type="range" id="grain" min="0" max="3" step=".05" value="0"></label><label>Grain size, px <output></output><input type="range" id="size" min=".3" max="1.5" step=".05" value=".45"></label>
 <h2>View</h2><label>Zoom <output></output><input type="range" id="zoom" min=".5" max="4" step=".25" value="1"></label><button id="before">Hold to see before</button><button id="reset">Reset</button>
 <h2>Save</h2><input type="text" id="save" aria-label="Name of the result" maxlength="60"><select id="image" aria-label="File type"><option value="png16">PNG, 16 bit</option><option value="png8">PNG, 8 bit</option><option value="tif16">TIFF, 16 bit</option><option value="png16+fits">PNG, 16 bit, and linear FITS</option><option value="jpg">JPEG 100 %, 8 bit</option></select><button class="main" id="go">Save</button><p id="msg" role="status"></p></aside><main><div id="note"></div><img id="pic" alt="Preview of the picture"></main>
-<script>const $=i=>document.getElementById(i),I=["detail","ringing","halo","limb","color","saturation","noise","moons","curve","gamma","grain","size"],first={};let busy=false,again=false,old=false;
-const val=()=>Object.fromEntries(I.map(i=>[i,$(i).value]));const texts=()=>{document.querySelectorAll("label").forEach(l=>l.querySelector("output").textContent=(i=>i.id=="moons"?(10**i.value).toPrecision(3):(+i.value).toFixed(2))(l.querySelector("input")));$("gamma").disabled=$("curve").value!="gamma"};
+<script>const $=i=>document.getElementById(i),I=["detail","ringing","halo","limb","width","color","saturation","noise","moons","curve","gamma","grain","size"],first={};let busy=false,again=false,old=false;
+const val=()=>Object.fromEntries(I.map(i=>[i,$(i).value]));const texts=()=>{document.querySelectorAll("label").forEach(l=>l.querySelector("output").textContent=(i=>(+i.value).toFixed(2))(l.querySelector("input")));$("gamma").disabled=$("curve").value!="gamma";$("width").disabled=+$("limb").value==0};
 async function draw(){if(busy){again=true;return}busy=true;try{do{again=false;const r=await fetch("/view?"+new URLSearchParams({...val(),old:old?1:0}));if(!r.ok)throw Error(await r.text());const t=JSON.parse(decodeURIComponent(r.headers.get("X-Note")));const u=URL.createObjectURL(await r.blob()),p=$("pic"),o=p.src;p.onload=()=>{size();if(o)URL.revokeObjectURL(o)};p.src=u;$("note").textContent=t.note;if(!old)$("msg").textContent=t.text}while(again)}catch(e){$("msg").textContent="Preview failed: "+e.message}busy=false}
 const size=()=>{const p=$("pic");p.style.width=p.naturalWidth*$("zoom").value+"px"};I.forEach(i=>{first[i]=$(i).value;$(i).addEventListener("input",()=>{texts();draw()})});$("zoom").addEventListener("input",()=>{texts();size()});
 const hold=b=>{if(old!=b){old=b;draw()}};$("before").addEventListener("pointerdown",()=>hold(true));["pointerup","pointerleave","pointercancel","blur"].forEach(e=>$("before").addEventListener(e,()=>hold(false)));$("before").addEventListener("keydown",e=>{if(e.key==" "||e.key=="Enter")hold(true)});$("before").addEventListener("keyup",()=>hold(false));
@@ -30,21 +30,25 @@ def steps(q):          # sliders -> steps of post.py, in the order in which they
     if q['color'] in ('published', 'average', 'camera'): o.append(('color', dict(to=q['color'])))
     if f('detail') > 0: o.append(('detail', dict(amount=f('detail'))))
     if f('saturation', 1) != 1 or f('noise', 1) < 1: o.append(('saturation', dict(amount=f('saturation', 1), noise=f('noise', 1))))
-    o += [(n, dict(amount=f(n))) for n in ('ringing', 'halo', 'limb') if f(n) > 0]
-    if f('moons') > 0: o.append(('satellites', dict(boost=round(10**f('moons'), 2))))          # slider: power of ten
+    o += [(n, dict(amount=f(n))) for n in ('ringing', 'halo') if f(n) > 0]; o += [('limb', dict(amount=f('limb'), width=f('width', 1)))]*(f('limb') > 0)
+    if f('moons') > 0: o.append(('satellites', dict(level=f('moons'))))
     if q['curve'] == 'gamma': o.append(('gamma', dict(value=f('gamma', 2.2))))
     if f('grain') > 0: o.append(('dither', dict(amount=f('grain'), size=f('size', .45))))
-    return o
+    import post; return post.linked(o)
 BIG = 4e6          # pixels
+def free():          # plans of the Fourier transforms stay on the card for every size of picture ever opened, torch does not count them; closed pictures stay until Python's collector runs
+    import gc; gc.collect()
+    if torch.cuda.is_available(): torch.backends.cuda.cufft_plan_cache.clear(); torch.cuda.empty_cache()
 FAST = ('color', 'detail', 'saturation'); REPAIR = ('ringing', 'halo', 'limb')
 class Engine:          # finished picture + slider values -> picture to look at; used by the window and by the browser page
     """the steps form a chain; the picture after each one is kept, so a slider repeats only what comes after it.  While a slider moves (quick) the repairs are not looked for again: those found last are put on top"""
     def __init__(s, P):
         assert P.dist is not None and len(P.cols) == 3, 'the window works for planets in three colours'
-        with torch.no_grad(): s.P = P; P.keep = True; s.lock = threading.Lock(); s.base = (P.v.cpu(), P.half.cpu()) if P.v[0].numel() > BIG else (P.v.clone(), P.half.clone()); s.C = {}; s.last = {}; s.found = len(tone.places(P))
-    def state(s): P = s.P; return s.away(P.v), s.away(P.half), P.gain, getattr(P, 'deep', None), getattr(P, 'raised', False)
-    def away(s, a): a = a.float(); return a.cpu() if s.P.v[0].numel() > BIG else a          # what is kept of a large picture lies in main memory: the card stays free for the work
-    def put(s, c): P = s.P; P.v, P.half, P.gain, P.deep, P.raised = c[0].to(P.v.device).double(), c[1].to(P.v.device).double(), *c[2:]
+        free()
+        with torch.no_grad(): s.big = P.v[0].numel() > BIG; s.P = P; P.keep = True; s.lock = threading.Lock(); s.base = (P.v.cpu(), P.half.cpu()) if s.big else (P.v.clone(), P.half.clone()); s.C = {}; s.last = {}; s.found = len(tone.places(P)) + len(tone.far(P))
+    def state(s): P = s.P; return s.away(P.v), s.away(P.half), P.gain, getattr(P, 'deep', None), getattr(P, 'raised', False), getattr(P, 'lift', None), getattr(P, 'ringed', '')
+    def away(s, a): a = a.float(); return a.cpu() if s.big else a          # what is kept of a large picture lies in main memory: the card stays free for the work
+    def put(s, c): P = s.P; P.v, P.half, P.gain, P.deep, P.raised, P.lift, P.ringed = c[0].to(P.v.device).double(), c[1].to(P.v.device).double(), *c[2:]
     def chain(s, S):          # steps one after the other, from the last one that is still the same
         import post; P = s.P; key = (); t = []; n0 = 0; S = [q for q in S if q[0] in FAST + REPAIR]
         keys = [tuple((n, tuple(a.items())) for n, a in S[:i + 1]) for i in range(len(S))]
@@ -57,17 +61,24 @@ class Engine:          # finished picture + slider values -> picture to look at;
             if i >= n0:
                 for m in (FAST + REPAIR)[(FAST + REPAIR).index(n):]: s.C.pop(m, None)
                 old = P.v; text = post.STEPS[n](P, **a); s.C[n] = (keys[i], None if P.v[0].numel() > BIG and n in ('color', 'detail') else s.state(), text)          # large pictures: these two are quick to repeat
+                if n == 'limb': free()
                 if n in REPAIR: s.last[n] = (a['amount'], s.away(P.v/old.clamp(min=1e-9) if n == 'limb' else P.v - old))
             t.append(f'{n}: {s.C[n][2]}')
         return t
     def quick(s, S):          # not exact: view() without quick follows when the slider rests
         s.chain([q for q in S if q[0] in FAST]); P = s.P
         for n, a in S:
-            if n in REPAIR and n in s.last: r, d = s.last[n]; d = d.to(P.v.device); z = a['amount']/r; P.v = P.v*(1 + z*(d - 1)) if n == 'limb' else P.v + z*d
+            if n in REPAIR and n in s.last and not (n == 'halo' and P.raised): r, d = s.last[n]; d = d.to(P.v.device); z = a['amount']/r; P.v = P.v*(1 + z*(d - 1)) if n == 'limb' else P.v + z*d
     def ready(s, q):          # exact picture without waiting?
         S = [q_ for q_ in steps(q) if q_[0] in FAST + REPAIR]; k = tuple((n, tuple(a.items())) for n, a in S); return bool(int(q.get('old', 0))) or not S or (S[-1][0] in s.C and s.C[S[-1][0]][0] == k)
-    def clean(s): P = s.P; P.v, P.half = [b.to(P.first_.device, copy=True) for b in s.base]; P.gamma = P.grain_ = P.boost = P.deep = None; P.raised = False; tone.step_color(P, to='start')
-    def view(s, q, quick=False):          # -> 8-bit RGB picture, label with its brightness curve, text of the steps
+    def clean(s): P = s.P; P.v, P.half = [b.to(P.first_.device, copy=True) for b in s.base]; P.gamma = P.grain_ = P.boost = P.deep = P.lift = None; P.raised = False; P.ringed = ''; tone.step_color(P, to='start')
+    def view(s, q, quick=False):          # as view_; should the card ever run full (another program uses it), everything kept is dropped, from then on kept in main memory, and the step repeated
+        try: return s.view_(q, quick)
+        except RuntimeError as e:
+            if 'out of memory' not in str(e): raise
+        s.spare(); return s.view_(q, quick)
+    def spare(s): s.C.clear(); s.last.clear(); s.big = True; s.base = tuple(b.cpu() for b in s.base); s.P.sep_ = None; s.P.keep = False; free()
+    def view_(s, q, quick=False):          # -> 8-bit RGB picture, label with its brightness curve, text of the steps
         P = s.P; old = int(q.get('old', 0))
         with s.lock, torch.no_grad():
             s.clean(); t = []
@@ -83,7 +94,12 @@ class Engine:          # finished picture + slider values -> picture to look at;
         if there and not over: return None, f'"{n}" already exists ({len(there)} files in {os.path.abspath("out")}). Replace it?'
         with s.lock, torch.no_grad():
             s.clean(); P.image = image
-            try: o = post.run(P, steps(q), n)
+            try:
+                try: o = post.run(P, steps(q), n)
+                except RuntimeError as e:
+                    if 'out of memory' not in str(e): raise
+                    o = None
+                if o is None: s.spare(); s.clean(); o = post.run(P, steps(q), n)
             finally: s.clean()
         return True, f'Saved: {os.path.abspath(o)}{tone_tag(q)}.{post.IMAGES[image.removesuffix("+fits")][0]}' + (', and the linear data (.fits)' if image.endswith('+fits') else '')
 def available():          # -> [(name, budget, time, recipe or None)], newest first: finished pictures whose statistics are still there, and what was made from them in the window
@@ -114,15 +130,16 @@ def which(f):          # any file of a result (out/s15/NAME_n0.44_..., out/post_
             if os.path.exists(p + '_fine.fits') and all(os.path.exists(q['file']) for q in json.load(open(p + '_inputs.json'))['files'] if 'statistics' in q['role']): return c, m[2], r if has else None
         except (OSError, KeyError, ValueError): pass
 def sliders(recipe):          # -> source, slider values, what has no slider
-    d = json.load(open(recipe)); v = dict(detail=0., ringing=0., halo=0., limb=0., color='start', saturation=1., noise=1., moons=0., curve='asinh', gamma=2.2, grain=0., size=.45); rest = []
-    P = dict(detail=dict(amount=('detail', 1)), ringing=dict(amount=('ringing', 1)), halo=dict(amount=('halo', 1)), limb=dict(amount=('limb', 1)), saturation=dict(amount=('saturation', 2), noise=('noise', 1)), satellites=dict(boost=('moons', 10)), gamma=dict(value=('gamma', 2.2)), dither=dict(amount=('grain', .8), size=('size', .45)))
+    d = json.load(open(recipe)); v = dict(detail=0., ringing=0., halo=0., limb=0., width=1., color='start', saturation=1., noise=1., moons=0., curve='asinh', gamma=2.2, grain=0., size=.45); rest = []
+    P = dict(detail=dict(amount=('detail', 1)), ringing=dict(amount=('ringing', 1)), halo=dict(amount=('halo', 1)), limb=dict(amount=('limb', 1), width=('width', 1)), saturation=dict(amount=('saturation', 2), noise=('noise', 1)), satellites=dict(level=('moons', 1)), gamma=dict(value=('gamma', 2.2)), dither=dict(amount=('grain', .8), size=('size', .45)))
     for s in d['steps']:
         n, a = s['step'], dict(s['parameters'])
         if n == 'color': t = a.pop('to', 'auto'); v['color'] = {'start': 'start', 'camera': 'camera', 'auto': 'camera' if 'camera' in s['result'] else 'published'}.get(t, 'published'); v['color'] = 'average' if t == 'average' else v['color']; rest += [f'color {t}'] if t in ('planet', 'rings') else []
         elif n not in P: rest.append(n)
+        a.pop('rings', None); a.pop('at', None) if n == 'detail' else None
+        if n == 'satellites' and 'boost' in a: rest.append(f'satellites boost={a.pop("boost")} (this slider works in another way now)'); a['level'] = 0.
         for k, (to, first) in P.get(n, {}).items(): v[to] = float(a.pop(k, first))
         if n == 'gamma': v['curve'] = 'gamma'
-        if n == 'satellites': v['moons'] = float(np.log10(v['moons']))
         rest += [f'{n} {k}={x}' for k, x in a.items()]
     return d['source'], v, rest
 def tone_tag(q): return f"gamma{float(q['gamma']):g}" if q['curve'] == 'gamma' else 'asinh'

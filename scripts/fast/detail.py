@@ -1,7 +1,7 @@
 """detail: contrast raised on all sizes at once, for the eye (step "detail" of post.py: one slider).  0: as it is, 1: as strong as in the best published pictures, up to 1.5: stronger
 separate    the picture (brightness as shown, 0..1) is split into details of the sizes sd = 1, 2, 4 ... x the finest and a smooth rest.  Every mean is taken only over neighbours of similar brightness (RANGE) inside the target: a hard edge (limb, Cassini division,
             shadow) stays in the rest, so raising the details makes no bright or dark seams along it.  The two halves of the frames are split with the same weights: the split is linear for them, and what they do not share is noise
-raise_      each size times its own factor, less where the noise is as strong as the detail (share of real detail around each pixel); the finest sizes are raised less beside hard edges, where leftover waves lie
+raise_      each size times its own factor, only the part that both halves of the frames show (tested for each direction and place), less on a planet that is hardly resolved (well); the finest sizes are raised less beside hard edges, where leftover waves lie
 All colours of a pixel get the same factor: the colour stays.  What the published pictures gave are only the numbers GAIN, DEEP (strength for each size, middle tones), never a detail"""
 import math, torch
 f32 = torch.float32
@@ -53,29 +53,43 @@ def sum_(l):          # straight line between the points of GAIN, both axes loga
     return p[-1][1]
 def mean(v, on, sg):          # Gaussian mean inside the target
     n = min(2*int(2.5*sg) + 1, 2*min(v.shape) - 1); t = torch.arange(n, device=v.device, dtype=f32) - n//2; g = torch.exp(-.5*(t/sg)**2); g = g/g.sum(); q = torch.stack([v*on, on])[:, None]; q = torch.nn.functional.conv2d(torch.nn.functional.conv2d(q, g[None, None, :, None], padding=(n//2, 0)), g[None, None, None, :], padding=(0, n//2)); return q[0, 0]/q[1, 0].clamp(min=1e-6)
-def shares(D, on, h):          # part of each detail that both halves show, around every pixel
+WAYS = 8             # directions tested on their own: a strong belt must not vouch for the noise that lies on it (small Saturn: beads)
+UNSURE = .5          # share of real detail that pure noise reaches by chance in so small a neighbourhood
+POOR, WELL = 4., 12.          # radius of the globe in units of the telescope's limit: up to POOR nothing is raised (Uranus, Neptune: what is seen there is the shape of the blurred disk, not detail), from WELL on everything
+def well(n): t = min(max((n - POOR)/(WELL - POOR), 0.), 1.); return t*t*(3 - 2*t)
+def real(D, on, h, lod):          # -> of each detail the part that both halves show, direction by direction, around every pixel; coarse sizes are far above the noise and stay
     o = []
     for j, d in enumerate(D):
-        s = h*2**j; sg = min(max(4.*s, 6.), 48.); S = mean(d[1]*d[2], on, sg).clamp(min=0); N = mean((d[1] - d[2])**2/4, on, sg); o.append(S/(S + N).clamp(min=1e-12))
+        s = h*2**j
+        if s > 1.5*lod: o.append(d); continue
+        d = d.to(f32)
+        sg = min(max(4.*s, 3*lod), 48.); e = int(2*sg); H, W = d.shape[1:]; fit = lambda n: next(k for k in range(n, 2*n) if smooth(k)); a, b = fit(H + e), fit(W + e); X = torch.fft.rfft2(d, s=(a, b)); an = torch.atan2(torch.fft.fftfreq(a, device=d.device)[:, None].expand(-1, b//2 + 1), torch.fft.rfftfreq(b, device=d.device)[None].expand(a, -1)); t = torch.zeros_like(d)
+        for k in range(WAYS):
+            v = (an - k*math.pi/WAYS + math.pi/2) % math.pi - math.pi/2; q = torch.fft.irfft2(X*torch.cos((v*WAYS/2).clamp(-math.pi/2, math.pi/2))**2, s=(a, b))[:, :H, :W]; S = mean(q[1]*q[2], on, sg).clamp(min=0); N = mean((q[1] - q[2])**2/4, on, sg); t += q*((S/(S + N).clamp(min=1e-12) - UNSURE)/(1 - UNSURE)).clamp(0, 1)
+        o.append((t*on).half())
     return o
+def smooth(k):
+    for p in (2, 3, 5, 7):
+        while k % p == 0: k //= p
+    return k == 1
 STEEPEST = .15        # step of brightness (display) within the telescope's limit above which nothing is raised: there the averages jump from one side of the edge to the other and would draw a seam
 WIDEST = 8.          # details with sd above 1/WIDEST of the target's inner radius are raised less, above 1/4 not at all: there the roundness of the globe itself would count as detail (Uranus)
 def soft(v, sg):          # Gaussian blur, borders repeated
     n = max(int(3*sg), 1); t = torch.arange(-n, n + 1, device=v.device, dtype=f32); g = torch.exp(-.5*(t/sg)**2); g = g/g.sum(); F = torch.nn.functional; s = v.shape; v = F.pad(v.reshape(-1, 1, *s[-2:]), (n,)*4, mode='replicate'); return F.conv2d(F.conv2d(v, g[None, None, :, None]), g[None, None, None, :]).reshape(s)
 def even(p, lod):          # 1 where the brightness changes slowly, 0 on the steep part of an edge
     q = soft(p, .12*lod); a = torch.zeros_like(q); a[1:-1] += ((q[2:] - q[:-2])/2)**2; a[:, 1:-1] += ((q[:, 2:] - q[:, :-2])/2)**2; a = a.sqrt()*lod; r = max(int(.4*lod), 1); a = torch.nn.functional.max_pool2d(a[None, None], 2*r + 1, 1, r)[0, 0]; return soft(1/(1 + (a/STEEPEST)**4), .3*lod)
-def raise_(D, rest, share, near, inside, h, lod, amount, quiet, R):          # -> new (3, H, W), noise and detail (% of full brightness) before, after, strength used against noise
+def raise_(D, rest, sure, near, inside, h, lod, amount, quiet, R):          # -> new (3, H, W), noise and detail (% of full brightness) before, after, strength used against noise
     F = [1 + amount*(factor(h*2**j/lod) - 1)*min(max((R/(h*2**j) - 4)/(WIDEST - 4), 0), 1) for j in range(len(D))]; fine = [h*2**j < 1.01*lod for j in range(len(D))]
     def total(p):
         o = rest.clone(); more = torch.zeros_like(rest)
-        for j, (d, f, w, e) in enumerate(zip(D, F, share, fine)):
-            d = d.to(f32); o += d; a = d*((f - 1)*w.to(f32)**p*inside*((1 - near) if e else 1.))
+        for j, (d, f, w, e) in enumerate(zip(D, F, sure, fine)):
+            o += d.to(f32); a = w.to(f32)*((f - 1)*(p if e else 1.)*inside*((1 - near) if e else 1.))
             if h*2**j < .5*lod: o += a
             else: more += a
         return o + soft(more, .3*lod)          # coarse details smoothed a little: no seams, nothing visible lost
     small = [j for j, e in enumerate(fine) if e]
     def seen(p):          # rms of noise and of real detail in the sizes up to the telescope's limit
-        a = sum(D[j].to(f32)*(1 + ((F[j] - 1)*share[j].to(f32)**p*(1 - near) if p is not None else 0.)) for j in small); a = a[:, quiet]; n = float(((a[1] - a[2])**2).mean()/4)**.5; return 100*n, 100*max(float((a[1]*a[2]).mean()), 0.)**.5
+        a = sum(D[j].to(f32) + (sure[j].to(f32)*((F[j] - 1)*p*(1 - near)) if p is not None else 0.) for j in small); a = a[:, quiet]; n = float(((a[1] - a[2])**2).mean()/4)**.5; return 100*n, 100*max(float((a[1]*a[2]).mean()), 0.)**.5
     a = seen(None); p = 1.; b = seen(p)
-    while b[0] > max(GRAIN*b[1], 1.02*a[0]) and p < 8: p *= 1.5; b = seen(p)
+    while b[0] > max(GRAIN*b[1], 1.02*a[0]) and p > .1: p *= .75; b = seen(p)
     return total(p), a, b, p

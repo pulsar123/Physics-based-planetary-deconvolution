@@ -9,8 +9,8 @@ derotation and post-processing (`contrast ringing limb`). Non-linear brightness 
 
 ![Saturn with Enceladus and Tethys](images/saturn_satellites.png)
 
-*The same captures solved again on 2026-12-29, with both satellites followed on their calculated ways: Enceladus (magnitude 11.7) and Tethys (10.2). **Both are shown 12 times brighter than they are**
-(`contrast ringing halo limb satellites:boost=12`), Saturn is unchanged. Enceladus is so faint that its yellow colour is not reliable. Non-linear brightness (asinh), without fine grain.*
+*The same captures solved again on 2026-12-29, with both satellites followed on their calculated ways: Enceladus (magnitude 11.7) and Tethys (10.2). Prepared for looking at (`detail saturation:amount=1.5 ringing halo limb satellites:level=1`): contrast raised, and **both satellites shown much brighter than they are and nearly equal**
+(Tethys 8 x; Enceladus, in truth 5 x fainter than Tethys, about 30 x). Enceladus is so faint that its yellow colour is not reliable. Non-linear brightness (asinh), without fine grain.*
 
 ## Purpose
 
@@ -174,14 +174,15 @@ It works for planets in three colours. For the Moon use the terminal (below).
 | Control | Range, default | Meaning |
 |---|---|---|
 | **Open...** (Ctrl+O) | | choose another picture |
-| **Contrast, all sizes** | 0-1.5, 1 | raises the contrast of clouds and belts on all sizes at once and darkens the middle tones, as published pictures do. 0: as it is. 1: about the contrast of the best amateur pictures and of Hubble's. 1.5: stronger still. Raised less where the noise is as strong as the detail; not raised on hard edges (limb, ring gaps), so they get no bright seams. Every colour gets the same factor |
+| **Contrast, all sizes** | 0-1.5, 1 | raises the contrast of clouds and belts on all sizes at once and darkens the middle tones, as published pictures do. 0: as it is. 1: about the contrast of the best amateur pictures and of Hubble's. 1.5: stronger still. Raised less where the noise is as strong as the detail; not raised on hard edges (limb, ring gaps), so they get no bright seams. Every colour gets the same factor. Only what both halves of the frames show is raised, tested for each direction, so noise lying on a strong belt stays low. Satellites in front of the planet and shadows get stronger too, without rings. A planet that the telescope hardly resolves (Uranus, Neptune with 200 mm) is left as it is |
 | **Remove ringing** | 0-1, 1 | takes out faint waves that run beside the outline of globe and rings. Cleans the sky; on the disk it does little |
 | **Remove rings around satellites** | 0-1, 1 | takes out the false dark or bright rings (ringing at the telescope's limit) around satellites, also in front of the planet, and around their shadows on it. The spot itself and all detail that is not a ring around it stay. Does nothing if no satellite is known |
 | **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Where the wide correction does not hold (Jupiter), it only takes out a narrow bright rim just inside the sunlit limb, if there is one. Does nothing where the law does not fit the limb |
+| **Width of the zone at the limb** | 0.4-3, 1 | how far in from the limb the rebuilding reaches. Wider if a band is left inside the limb, narrower if storms close to the limb suffer |
 | **Color** (list) | as in the finished picture | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White balance over the averaged planet*: the average of the whole planet, rings included, becomes neutral grey. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
 | **Saturation** | 0-5, 2 | how far the colours differ from the average colour of the planet (globe and rings). The average colour and the brightness stay exactly as they are. 0: one colour everywhere, 1: unchanged. Jupiter needs 2-3 to look like most published pictures |
 | **Color noise allowed** | 0.1-2, 1 | how much colour noise may remain, compared with the finished picture. Lower: smoother colours. Matters most with strong saturation |
-| **Brightness of the satellites** | x 1 to x 100, x 1 | makes satellites beside the planet brighter; the scale is logarithmic. They are found automatically. Grey if none was found |
+| **Brightness, evened out** (satellites) | 0-1, 0 | 0: satellites beside the planet have their measured ratios (contrast makes them all brighter by one factor). To the right they get brighter and their ratios smaller. 1: the brightest is just below white and the others come close (one of 1 % of its light is shown at 63 %). Each satellite is multiplied by one number; its picture is not bent. Grey if none was found |
 | **Brightness** (list) | asinh curve | how brightness is shown. *Asinh curve*: lifts dark areas and keeps bright ones from burning out. *Gamma*: the usual power law |
 | **Gamma** | 0.5-4, 2.2 | only with *Gamma*: shown brightness = brightness^(1/gamma). 1: linear, higher: dark areas brighter |
 | **Grain, %** | 0-3, 0 | fine random grain made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information |
@@ -229,7 +230,7 @@ It works for planets in three colours. For the Moon use the terminal (below).
 
 The steps are those of the window: `detail` (contrast on all sizes, `amount` 0-1.5), `contrast` (only here: puts back contrast that the smoothing of the solver took away, from the frames; the honest step for measuring, and the only one of the two for the Moon), `ringing`, `halo` (rings around satellites), `limb`, `color` (`to=published`, `average`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
 `gamma` (`value`), `dither` (`amount`, `size`). `halo:at=X/Y` also cleans around a place that you give, in px from the upper left corner (`X/Y+X/Y` for several), for a satellite or shadow that the program does not know.
-`image` is `png16`, `tif16`, `png8` or `jpg`; `image=tif16+fits` also writes the linear data. Without a value: detail 1, saturation 2, satellites x 10, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
+`image` is `png16`, `tif16`, `png8` or `jpg`; `image=tif16+fits` also writes the linear data. Without a value: detail 1, saturation 2, satellites level 1, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
 The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain.py`. Besides picture and recipe, this writes a plot of the measured contrast before and after.
 
 ## Satellites

@@ -135,20 +135,21 @@ def step_contrast(P, to='noise', amount=1., most=None, local=1, edge=1, **kw):
         if real <= 0 or 0 < worth < WORTH: put(X); T.append(f'{c}: left unchanged: down to {p0:.2f}" the correction would bring too much noise for the detail gained ({worth:.1f} x, at least {WORTH:g} x asked for)'); continue
         P.asked[c] = p0; put(torch.where(X >= 0, Y.clamp(min=0), Y)); T.append(f'{c}: contrast asked for down to {p0:.2f}" ({why}; {100*kept:.0f} % there before); detail gained ' + (f'{worth:.0f} x noise gained (power)' if noisy > 0 else 'without more noise') + f'; noise {n0:.2f} -> {P.noise(i):.2f} %; boosted less or not at all (too little detail against the noise): {100*float((P.map[c] < .5)[on].double().mean()) if c in P.map else 0:.0f} % of the picture')
     return '\n   '.join(T)
-def step_limb(P, amount=1.):          # brightness towards the limb rebuilt from the scattering law and the exact geometry of the date; falloff.py.  Only when asked for
+def step_limb(P, amount=1., width=1.):          # brightness towards the limb rebuilt from the scattering law and the exact geometry of the date; falloff.py.  Only when asked for
     import falloff; mo = P.I.get('motion') or {}
     if not mo.get('utc') or mo.get('tilt') is None: return 'left unchanged: date and orientation of the planet are not known'
     if P.dist is None: return 'left unchanged: no dark sky beside the target'
     if getattr(P, 'raised', False):          # contrast was raised for the eye: the scattering law holds only for the brightness before.  The correction is found there (its ringing taken out as well) and put on top of this picture
         now = P.v, P.half; P.v, P.half, P.raised = P.first_.clone(), torch.stack([P.first_, P.first_]), False
-        try: step_ringing(P); mid = P.v.clone(); t = step_limb(P, amount); f = (P.v/mid.clamp(min=1e-9*P.top)).clamp(.5, 2)
+        try: step_ringing(P); mid = P.v.clone(); t = step_limb(P, amount, width); f = (P.v/mid.clamp(min=1e-9*P.top)).clamp(.5, 2)
         finally: P.v, P.half = now; P.raised = True
         P.v = P.v*f; P.half = P.half*f; return t
     b = 2 if P.v[0].numel() > 4e6 and P.lod > 8 else 1; V = (torch.nn.functional.avg_pool2d(P.v[None], b)[0] if b > 1 else P.v).cpu().numpy(); unit = P.lod/5.24/b          # large pictures: found on half the grid (the correction is smooth), four times quicker and smaller
-    geo = falloff.globe(mo['planet'], mo['utc'], V[P.cols.index('G')], P.pix*b, unit, int(mo.get('mirror') or 1), float(mo['tilt'])); R = [falloff.rebuild(v, geo, unit) for v in V]; bad = next((q['why'] for _, q in R if 'why' in q), None)
+    geo = falloff.globe(mo['planet'], mo['utc'], V[P.cols.index('G')], P.pix*b, unit, int(mo.get('mirror') or 1), float(mo['tilt'])); R = [falloff.rebuild(v, geo, unit, float(width)) for v in V]; bad = next((q['why'] for _, q in R if 'why' in q), None)
     if bad: return 'left unchanged: ' + bad          # all colours or none: no coloured rims
-    f = torch.as_tensor(np.stack([r[0] for r in R]), device=dev); f = torch.nn.functional.interpolate(torch.nn.functional.pad(f[None], (0, 1, 0, 1), mode='replicate'), scale_factor=b, mode='bilinear', align_corners=False)[0, :, :P.v.shape[1], :P.v.shape[2]] if b > 1 else f; f = 1 + float(amount)*(f - 1); P.v = P.v*f; P.half = P.half*f
-    return ('bright rim just inside the limb taken out (the wider fall-off is left alone: the law does not hold well enough); largest change ' if any(q.get('rim') for _, q in R) else 'rebuilt from the law; largest change ') + ', '.join(f'{c} {100*q["top"]:.1f} % (strength of the fall-off {q["k"].mean():.2f})' for c, (_, q) in zip(P.cols, R))
+    F = np.stack([r[0] for r in R]); F = falloff.even(V, F, geo, unit, float(width), [P.cols.index(c) for c in 'RGB'], tone.LUM) if len(P.cols) == 3 and any(q.get('rim') for _, q in R) else F
+    f = torch.as_tensor(F, device=dev); f = torch.nn.functional.interpolate(torch.nn.functional.pad(f[None], (0, 1, 0, 1), mode='replicate'), scale_factor=b, mode='bilinear', align_corners=False)[0, :, :P.v.shape[1], :P.v.shape[2]] if b > 1 else f; f = 1 + float(amount)*(f - 1); P.v = P.v*f; P.half = P.half*f
+    return ('bright rim just inside the limb taken out, its colour evened (the wider fall-off is left alone: the law does not hold well enough); largest change ' if any(q.get('rim') for _, q in R) else 'rebuilt from the law; largest change ') + ', '.join(f'{c} {100*q["top"]:.1f} % (strength of the fall-off {q["k"].mean():.2f})' for c, (_, q) in zip(P.cols, R))
 
 def step_ringing(P, amount=1.):          # leftover waves beside hard edges: waves.py; every colour on its own (its waves have its own length), the edges from green
     import waves; T = []; e = hard(P.v[P.cols.index('G')], P.lod, STEEP/100*P.top); g = P.I['bands']['G'][0]
@@ -179,28 +180,45 @@ def spots(P, at=None):          # [(name, y, x, on the planet?)], px of the fine
         if all(math.hypot(y - q[2], x - q[3]) > 1.5*P.lod for q in o): o.append(('satellite', 'sky', float(y), float(x)))
     for q in str(at).split('+') if at else []: x, y = map(float, q.split('/')); o.append((f'place {x:g}/{y:g}', 'given', y, x))
     return [q for q in o if 0 < q[2] < P.v.shape[1] - 1 and 0 < q[3] < P.v.shape[2] - 1]
-def step_halo(P, amount=1., at=None):          # false rings around satellites and their shadows: halo.py; every colour on its own, the place from green
-    import halo; S = spots(P, at); T = []; H, W = P.v.shape[1:]
-    if not S: return 'left unchanged: no satellites known in this picture'
-    V = P.v.cpu().numpy(); gi = P.cols.index('G'); g0 = P.I['bands']['G'][0]; e = hard(P.v[gi], P.lod, STEEP/100*P.top); on = (P.dist > 0).cpu().numpy(); yy, xx = np.mgrid[:H, :W]; at_ = [halo.centre(V[gi], y, x, P.lod) for _, _, y, x in S]; dist = [np.hypot(yy - y, xx - x) for y, x in at_]; e = e.cpu().numpy(); new = V.copy()
+def rings(P, at=None):          # false rings around satellites and their shadows: halo.py; every colour on its own, the place from green -> [spot], nothing is changed yet
+    import halo; S = spots(P, at); o = []; H, W = P.v.shape[1:]
+    if not S: return o
+    V = P.v.cpu().numpy(); gi = P.cols.index('G'); g0 = P.I['bands']['G'][0]; e = hard(P.v[gi], P.lod, STEEP/100*P.top); on = (P.dist > 0).cpu().numpy(); yy, xx = np.mgrid[:H, :W]; at_ = [halo.centre(V[gi], y, x, P.lod) for _, _, y, x in S]; dist = [np.hypot(yy - y, xx - x) for y, x in at_]; e = e.cpu().numpy()
     for d in dist: e[d < 1.6*P.lod] = False          # the spots themselves are no edges of the planet
     out = ndi.distance_transform_edt(~e) if e.any() else np.full((H, W), 1e9); inner, outer = ndi.distance_transform_edt(on), ndi.distance_transform_edt(~on)          # the correction ends smoothly at the outline
     for j, (name, kind, _, _) in enumerate(S):
-        y, x = at_[j]; here = on[int(round(y)), int(round(x))] if kind in ('front', 'shadow', 'given') else False; a = []; q = {'front': f'{name}, in front of the planet', 'shadow': f'shadow of {name}'}.get(kind, name)
+        y, x = at_[j]; here = bool(on[int(round(y)), int(round(x))]) if kind in ('front', 'shadow', 'given') else False; a = []; C = []; q = {'front': f'{name}, in front of the planet', 'shadow': f'shadow of {name}'}.get(kind, name)
         for i, c in enumerate(P.cols):
             l = P.lod*P.I['bands'][c][0]/g0; bad = (out < halo.CLEAR*l) | (on != here if here else outer < halo.CLEAR*l) & (dist[j] > 1.6*l)
             for m in range(len(S)):
                 if m != j: bad = bad | (dist[m] < 1.6*l) & (dist[j] > 1.2*l)
             s, f, r = halo.ring(V[i], y, x, l, bad, None if not here else float((P.I.get('motion') or {}).get('tilt') or 0.))
-            if f is None: a.append(f'{c} left ({r["why"]})'); continue
-            new[(i, *s)] += float(amount)*f*halo.ease((inner if here else outer)[s]/(.5*l) + (dist[j][s] < 1.6*l)*(not here)); ref = r['level'] if here else r['spot']; a.append(f'{c} {100*r["ring"]/ref:+.1f} %' if abs(ref) > 0 else c)
-        T.append(f'{q} (x {x:.0f}, y {y:.0f}): strongest ring ' + ', '.join(a) + (' of the brightness there' if here else ' of the satellite'))
-    old = P.v; n = torch.as_tensor(new, device=dev); n = torch.where(old >= 0, n.clamp(min=0), n); P.half = P.half + (n - old); P.v = n
-    return ('taken out:' if bool((n != old).any()) else 'left unchanged:') + '\n   ' + '\n   '.join(T)
+            if f is None: a.append(f'{c} left ({r["why"]})'); C.append(None); continue
+            ref = r['level'] if here else r['spot']; a.append(f'{c} {100*r["ring"]/ref:+.1f} %' if abs(ref) > 0 else c)
+            C.append((s, f*halo.ease((inner if here else outer)[s]/(.5*l) + (dist[j][s] < 1.6*l)*(not here)), r['spot']*np.exp(-dist[j][s]**2/2/(r['half']*l/1.1774)**2), r))
+        g = C[gi]; L = []          # strength of the spot in every colour, also where its ring could not be measured: with the shape it has in green
+        for i, p in enumerate(C if g else []):
+            r_ = dist[j][g[0]]/P.lod; v = V[i][g[0]]; near, wide = r_ < .3, (r_ > 1.5) & (r_ < 2.4) & (on[g[0]] == here); k_ = np.exp(-r_**2/2/(g[3]['half']/1.1774)**2); L.append(p[3]['spot']*np.exp(-dist[j][g[0]]**2/2/(p[3]['half']*P.lod*P.I['bands'][P.cols[i]][0]/g0/1.1774)**2) if p else k_*(v[near].mean() - np.median(v[wide]))/k_[near].mean() if wide.any() else 0*k_)
+        o.append(dict(core=(g[0], L) if g else None, name=name, kind=kind, y=y, x=x, here=here, parts=C, text=f'{q} (x {x:.0f}, y {y:.0f}): strongest ring ' + ', '.join(a) + (' of the brightness there' if here else ' of the satellite')))
+    return o
+def step_halo(P, amount=1., at=None):
+    if getattr(P, 'raised', False):          # step detail took them out before it raised the contrast, so that they could not grow with it
+        return P.ringed or 'left unchanged: no satellites known in this picture'
+    S = rings(P, at)
+    if not S: return 'left unchanged: no satellites known in this picture'
+    return ringless(P, S, amount)
+def ringless(P, S, amount):
+    old = P.v; n = P.v.clone()
+    for q in S:
+        for i, c in enumerate(q['parts']):
+            if c: n[(i, *c[0])] += float(amount)*torch.as_tensor(c[1], device=dev)
+    n = torch.where(old >= 0, n.clamp(min=0), n); some = bool((n != old).any()); P.half = P.half + (n - old); P.v = n; return ('taken out:' if some else 'left unchanged:') + '\n   ' + '\n   '.join(q['text'] for q in S)
+def linked(steps):          # step detail must know how much of the rings around satellites is to go
+    h = next((a for n, a in steps if n == 'halo'), None); return [(n, dict(a, rings=float(h.get('amount', 1)), **({'at': h['at']} if h.get('at') else {}))) if n == 'detail' and h is not None else (n, a) for n, a in steps]
 STEPS = {'contrast': step_contrast, 'ringing': step_ringing, 'halo': step_halo, 'limb': step_limb, **tone.STEPS}; ORDER = ('color', 'contrast', 'detail', 'saturation', 'ringing', 'halo', 'limb', 'satellites', 'gamma', 'dither')
 def run(P, steps, name, log=print):          # steps: [(step, parameters)]
     R = []; steps = sorted(steps, key=lambda q: ORDER.index(q[0]))          # always in this order, whatever the order of the call: first what makes the picture, then the repairs (they also remove what the first ones made visible), then the display
-    P.eye = [n for n, _ in steps if n in ('detail', 'saturation')]
+    steps = linked(steps); P.eye = [n for n, _ in steps if n in ('detail', 'saturation')]
     for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
     os.makedirs('out', exist_ok=True); o = P.out(name); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
