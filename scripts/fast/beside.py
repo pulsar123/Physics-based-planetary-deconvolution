@@ -53,7 +53,7 @@ def sensor(c, H, W):
     try: import rawio; A = rawio.open_raw(c.get('path') or f'data/{c["tag"]}.npy'); return np.mean([np.asarray(A[i], np.float32) for i in np.linspace(0, len(A) - 1, min(300, len(A))).astype(int)], 0)
     except (OSError, MemoryError): return None
 def names(out, I, cfg, log=print):          # known satellites at the places found
-    import faint, datetime as dt; sys.path.insert(0, 'scripts'); fits_ = lambda o, m: m['mag'] is None or abs(E['planet']['mag'] - 2.5*math.log10(max(o['share'], 1e-12)) - m['mag']) < 2.          # as bright as it should be
+    import faint, datetime as dt; sys.path.append('scripts'); fits_ = lambda o, m: m['mag'] is None or abs(E['planet']['mag'] - 2.5*math.log10(max(o['share'], 1e-12)) - m['mag']) < 2.          # as bright as it should be
     q = dict(cfg.get('derotate') or {}, **I['motion']); c = I['caps'][0]; planet = q.get('planet')
     if not planet or not (q.get('utc') or c.get('middle')): return log('   no names: planet or time not given')
     try:
@@ -61,10 +61,12 @@ def names(out, I, cfg, log=print):          # known satellites at the places fou
         if north is None: return log('   no names: the direction of north is not known')
         E = faint.ephemeris(planet, t0 + dt.timedelta(seconds=I['span'][0] - I['tref']), t0 + dt.timedelta(seconds=I['span'][1] - I['tref']), log)
     except (SystemExit, Exception) as e: return log(f'   no names: {str(e)[:150]}')
-    for m in sorted(E['moons'], key=lambda q: 99. if q['mag'] is None else q['mag']):          # bright ones first; every object gets one name
+    for m in sorted([m for m in E['moons'] if not m.get('dark')], key=lambda q: 99. if q['mag'] is None else q['mag']):          # bright ones first; every object gets one name
         w = faint.Way(m, E['start'], t0, I['pix'], north, mir); p = np.array(w(0.)) + np.array(I['centre']) + 40; d = [99. if o.get('name') or not fits_(o, m) else math.hypot(o['y'] - p[0], o['x'] - p[1])*I['pix'] for o in out]
         if d and min(d) < (5. if m['mag'] is not None and m['mag'] < 9 else 2.):          # a slow clock of the computer moves a bright one
-            o = out[int(np.argmin(d))]; o.update(name=m['name'], mag=m['mag'], beside=min(d))
+            o = out[int(np.argmin(d))]; o.update(name=m['name'], mag=m['mag'], beside=min(d), sky=[float(v)*I['pix'] for v in w(0.)])
+    k = [(a, b) for i, a in enumerate(out) for b in out[:i] if a.get('sky') and b.get('sky') and min(a['z'], b['z']) > 20 and math.dist((a['y'], a['x']), (b['y'], b['x'])) > 100]          # two known satellites are the best ruler there is: their distance does not depend on limb, rings, north or the planet's place
+    if k: a, b = max(k, key=lambda v: math.dist(v[0]['sky'], v[1]['sky'])); px = math.dist((a['y'], a['x']), (b['y'], b['x'])); s = math.dist(a['sky'], b['sky'])/px; now = I['pix']/float((I.get('motion') or {}).get('size') or q.get('size') or 1.); log(f'   image scale from the distance of {a["name"]} and {b["name"]}: {s:.5g} arcsec per px (+-{50/px:.2f} %); the solution used {now:.5g}, {100*(now/s - 1):+.2f} %' + ('  -> step 1 again with --pix {:.5g} would be more exact'.format(s) if abs(now/s - 1) > max(.01, 1.5/px) else ''))
 def cut(run, k, o, cfg, I, s, log=print):          # own frames of a satellite -> settings of its solution
     import rawio; pix = I['pix']; S = int(math.ceil((2*ROOM + 1.)/pix/16))*16; caps = []; made = []
     for c in I['caps']:

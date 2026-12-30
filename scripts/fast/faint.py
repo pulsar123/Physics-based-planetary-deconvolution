@@ -30,7 +30,11 @@ def ephemeris(planet, a, b, log=print):
         try: d = dict(start=a.isoformat(), planet=horizons(BODY[planet], a, b), moons=[horizons(n, a, b) for n in MOONS[planet]])
         except OSError as e: sys.exit(f'no answer from JPL Horizons ({e}): the search for known satellites needs the internet once')
         json.dump(d, open(f, 'w'))
-    return json.load(open(f))
+    d = json.load(open(f))
+    try: import transits; dark = transits.eclipsed(planet, a, b, log)
+    except (OSError, AssertionError): dark = []          # no internet: only this remark is missing
+    for m in d['moons']: m['dark'] = m['name'] in dark
+    return d
 class Way:                        # place of a satellite relative to the planet's centre in the picture (px down, px right); north: degrees clockwise from up, m: -1 mirrored
     def __init__(s, q, start, t0, pix, north, m): w = np.array(q['way']); s.t = w[:, 0]*60 + (dt.datetime.fromisoformat(start) - t0).total_seconds(); s.x, s.y = w[:, 1]/pix, w[:, 2]/pix; s.name, s.mag = q['name'], q['mag']; s.n, s.m = math.radians(north), m
     def __call__(s, t): e, n = np.interp(t, s.t, s.x), np.interp(t, s.t, s.y); u = -s.m*e; return -(n*math.cos(s.n) - u*math.sin(s.n)), u*math.cos(s.n) + n*math.sin(s.n)
@@ -117,7 +121,7 @@ def camera(c):                    # what the camera makes of dim light in the da
         o.append(v)
     return g, E, np.maximum.accumulate(np.array(o) - o[0])
 def main(a):
-    run = a[0]; opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d; Y = np.load(f'data/slots_{run}.npz', allow_pickle=True) if os.path.exists(f'data/slots_{run}.npz') else None; sys.path.insert(0, 'scripts'); import ephem
+    run = a[0]; opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d; Y = np.load(f'data/slots_{run}.npz', allow_pickle=True) if os.path.exists(f'data/slots_{run}.npz') else None; sys.path.append('scripts'); import ephem
     if Y is not None: cfg = json.loads(str(Y['cfg'])); q = json.loads(str(Y['motion'])); zoom = float(np.load(f'data/fast_{run}.npz')['zoom']); pix = cfg['telescope']['pix']*zoom; tref = q['tref']
     else: cfg = json.load(open(opt('--settings') or sys.exit(f'data/slots_{run}.npz is missing (a run without derotation): give the settings file, --settings scripts/fast/NAME.json, for a search in the raw frames'))); q = dict(cfg.get('derotate') or {}); zoom = 1.; pix = cfg['telescope']['pix']; tref = None
     caps = cfg['captures']; planet = q.get('planet') or sys.exit('the planet is not named in the settings'); import rawio
@@ -125,7 +129,8 @@ def main(a):
     c = caps[0]; mid = c.get('start', 0.) + c['N']*c['dt']/2000; tref = mid if tref is None else tref; t0 = dt.datetime.fromisoformat(q['utc'] if q.get('utc') else c['middle']) + dt.timedelta(seconds=tref - mid + float(opt('--clock', 0))); ends = [(c.get('start', 0.) - tref, c.get('start', 0.) - tref + c['N']*c['dt']/1000) for c in caps]; lo, hi = min(e[0] for e in ends), max(e[1] for e in ends)
     E = ephemeris(planet, t0 + dt.timedelta(seconds=lo), t0 + dt.timedelta(seconds=hi)); pa = ephem.geometry(planet, t0.isoformat())['pole_PA']; mir = -1 if '--mirror' in a else 1 if '--north' in a else q.get('mirror') or 1; north = float(opt('--north')) if '--north' in a else q['north'] if q.get('north') is not None else q['tilt'] + mir*pa if q.get('tilt') is not None else None
     if north is None: sys.exit('the direction of north in the picture is not known: --north DEG (and --mirror)')
-    way = lambda p, north=north, mir=mir: [Way(m, E['start'], t0, p, north, mir) for m in E['moons']]; mag = lambda f: E['planet']['mag'] - 2.5*math.log10(max(f, 1e-12)); print(f'{planet} {t0:%Y-%m-%d %H:%M:%S} UTC, magnitude {E["planet"]["mag"]:.1f}; north {north:+.1f} degrees clockwise from up' + (', mirrored' if mir < 0 else '')); out = {}; pics = []
+    way = lambda p, north=north, mir=mir: [Way(m, E['start'], t0, p, north, mir) for m in E['moons'] if not m.get('dark')]; dark = [m['name'] for m in E['moons'] if m.get('dark')]; mag = lambda f: E['planet']['mag'] - 2.5*math.log10(max(f, 1e-12)); print(f'{planet} {t0:%Y-%m-%d %H:%M:%S} UTC, magnitude {E["planet"]["mag"]:.1f}; north {north:+.1f} degrees clockwise from up' + (', mirrored' if mir < 0 else '')); out = {}; pics = []
+    if dark: print(f'in the shadow of {planet}, not to be seen: {", ".join(dark)}')
     def report(L, where):
         print(f'{where}:\n   satellite    magnitude  distance   moves   signal/noise (halves)      measured  limit there   result')
         for w, r, go, R in L:
@@ -162,7 +167,7 @@ def main(a):
         V = [w for w in way(pix) if w.mag is not None and w.mag < 17]; o = compass(s, V, far, max(.26/pix, 1.)) if V else []
         if o:
             b = max(o); one = b[3] < 2; b = b if not one else max(q for q in o if q[2] == mir); alt = max(q for q in o if q[2] == -mir) if one else None          # one satellite alone cannot tell a mirrored picture from an upright one
-            here = max(q for q in o if q[2] == mir and abs((q[1] - north + 180) % 360 - 180) <= 1.01); print(f'   direction of north: {north:+.0f} degrees gives signal/noise {here[0]:.1f} for all satellites together, the best of all directions is {b[1]:+d}' + (', mirrored' if b[2] < 0 else '') + f' with {b[0]:.1f}' + ('' if b[0] < 6 or b[0] < here[0] + 3 or b[2] == mir and abs((b[1] - north + 180) % 360 - 180) < 20 else f'  -> WRONG DIRECTION?  A telescope that was turned over at the meridian shows the sky upside down.  Try --north {b[1]}' + (' --mirror' if b[2] < 0 else '') + ('' if alt is None else f', or, just as good, --north {alt[1]}' + (' --mirror' if alt[2] < 0 else ' (not mirrored)'))))
+            here = max(q for q in o if q[2] == mir and abs((q[1] - north + 180) % 360 - 180) <= 1.01); print(f'   direction of north: {north:+.0f} degrees gives signal/noise {here[0]:.1f} for all satellites together, the best of all directions is {b[1]:+d}' + (', mirrored' if b[2] < 0 else '') + f' with {b[0]:.1f}' + ('' if b[0] < (10 if one else 6) or b[0] < here[0] + 3 or b[2] == mir and abs((b[1] - north + 180) % 360 - 180) < 20 else f'  -> WRONG DIRECTION?  A telescope that was turned over at the meridian shows the sky upside down.  Try --north {b[1]}' + (' --mirror' if b[2] < 0 else '') + ('' if alt is None else f', or, just as good, --north {alt[1]}' + (' --mirror' if alt[2] < 0 else ' (not mirrored)'))))
         for w in W:
             best = None
             for sig in [max(q/pix, 1.) for q in (.16, .26, .42, .65)]:          # widths of the blur (arcsec, sigma): the best one counts

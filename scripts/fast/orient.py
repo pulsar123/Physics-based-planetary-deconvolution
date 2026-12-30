@@ -10,6 +10,7 @@ import sys, math, json, datetime as dt, numpy as np
 from scipy import ndimage as ndi
 CLEAR = 6.           # error of the direction from the motion (degrees) x this must stay below 180; the measured speed must lie between SPEED x the true one
 SPEED = (.7, 1.8)
+END = (.5, 1.8)       # the same if the axis is known from the outline and the motion only says which end is north (picked by hand; Jupiter 2022-09-10, 75 s: .65)
 wr = lambda a: (a + 180.) % 360. - 180.
 def stacks(A, reg, bayer, bins=8, most=2400, lut=None):          # registered averages in stretches of time, two independent halves -> (2, bins, H, W), green or mono
     from concurrent.futures import ThreadPoolExecutor; N, H, W = A.shape; m = np.zeros((H, W), bool); e = np.linspace(0, N, bins + 1).astype(int); import memory; bins = memory.lots(bins, ram=2.2*2*H*W*8, least=5); e = np.linspace(0, N, bins + 1).astype(int); per = max(8, min(most//bins, int(4e9/(bins*H*W*A.dtype.itemsize))))
@@ -27,6 +28,7 @@ def drift(I, t, c, R, rate, B, blur, mirror=1, clear=None):          # I (bins, 
     blur and contrast beside that, or their slow changes are taken for motion (20 degrees wrong on a real Jupiter).  Error: every stretch of time left out in turn"""
     H, W = I.shape[1:]; y, x = np.mgrid[:H, :W].astype(float); X, Y = (x - c[1])/R, -(y - c[0])/R; r = np.hypot(X, Y); m = (r < .75) & (y > 4) & (y < H - 5) & (x > 4) & (x < W - 5)
     if clear is not None: m &= clear
+    if m.sum() < 150: return 0., 180., 0.          # hardly any free globe (small Saturn, open rings): the motion says nothing
     z = np.sqrt(np.clip(1 - r*r, 0, 1)); sh = shading(np.mean(I, 0), X, Y, (r < .88) & (clear if clear is not None else True)); k_ = (r < .93).astype(float); G = lambda a, q: ndi.gaussian_filter(a*k_, q)/np.maximum(ndi.gaussian_filter(k_, q), 1e-3); hp = lambda a: np.where(k_ > 0, G(a, .5*blur) - G(a, .16*R + blur), 0); w0 = math.radians(rate)/86400; T = t - t.mean(); J = [hp(np.where(k_ > 0, a/sh/np.median((a/sh)[m]), 0)) for a in I]; n = len(I); w = np.zeros(3); s = np.zeros((n, 2)); L = None
     for it in range(8):
         K = [ndi.map_coordinates(a, [y - (w[2]*X - w[0]*z)*q*R + v[0], x + (w[1]*z - w[2]*Y)*q*R + v[1]], order=1, mode='nearest') for a, q, v in zip(J, T, s)]; M = np.mean(K, 0); gy, gx = np.gradient(M)
@@ -54,7 +56,7 @@ def moons(planet, when, A, reg, dt_, pix, mirror, say=print):          # north f
     for j in range(q.max() + 1):
         n = ok & (abs(q - j) < 2)
         if n.sum() > 200: u = ok & (q == j); Z[u] = (I[u] - np.median(I[n]))/max(faint.clean(I[n]), 1e-12)
-    slip = int(max(1.2/pix, 2)); Z = ndi.maximum_filter(np.clip(Z, -3, 30), 2*slip + 1); V = [m for m in E['moons'] if m['mag'] is not None and m['mag'] < E['planet']['mag'] + 9]; best = []
+    slip = int(max(1.2/pix, 2)); Z = ndi.maximum_filter(np.clip(Z, -3, 30), 2*slip + 1); V = [m for m in E['moons'] if m['mag'] is not None and not m.get('dark') and m['mag'] < E['planet']['mag'] + 9]; best = []
     for a in range(0, 360, 1):
         z = []
         for m in V: y_, x_ = faint.Way(m, E['start'], t0, pix, a, mirror)(0.); p = int(round(y_ + c[0])), int(round(x_ + c[1])); z.append(Z[p]) if 0 <= p[0] < Z.shape[0] and 0 <= p[1] < Z.shape[1] and ok[p] else None
@@ -72,6 +74,9 @@ def find(A, reg, bayer, dt_, planet, when, pix, D, mirror=1, near=None, lut=None
     b_ = max(1, int(R//150)); h_, w_ = [v//b_*b_ for v in P.shape]; bin_ = lambda a: a[..., :h_, :w_].reshape(*a.shape[:-2], h_//b_, b_, w_//b_, b_).mean((-3, -1)); low = clear if clear is None else bin_(clear.astype(float)) > .99          # large disks: on a coarser grid
     f = lambda J: drift(bin_(J - np.percentile(J, 3)), t, [(v - (b_ - 1)/2)/b_ for v in c], R/b_, derotate.RATE[planet], g['B_earth'], max(2., .7*lod/b_), mirror, low); q = [f(I[0]), f(I[1]), f(I.mean(0))]; m, e, v = q[2]; e = max(abs(wr(q[0][0] - q[1][0]))/2, e, 2.5); good = SPEED[0] < v < SPEED[1] and all(SPEED[0]*.8 < u[2] < SPEED[1]*1.25 for u in q[:2]) and CLEAR*e/2 < 90
     say(f'   motion of the detail: north pole {m:+.1f} +- {e:.1f} degrees clockwise from up (halves of the frames {q[0][0]:+.1f} {q[1][0]:+.1f}), speed {v:.2f} x the rotation ({q[0][2]:.2f} {q[1][2]:.2f})' + (' -> clear' if good else ' -> not clear')); o.update(motion=m, motion_error=e, speed=v)
+    if not good and axis is not None:          # the axis is known, only its end is asked: a much easier question.  What counts is the speed along it: about + the rotation for one end, - the rotation for the other
+        s = axis if abs(wr(axis - m)) < 90 else wr(axis + 180); along = [u[2]*math.cos(math.radians(wr(u[0] - s))) for u in q]; miss = v*math.radians(e); good = all(END[0] < a < END[1] for a in along) and along[2] > 4*miss*abs(math.sin(math.radians(wr(m - s)))) + 2*abs(along[0] - along[1]) and abs(wr(m - s)) < max(30., 2*e) and e < 25
+        say(f'   along the axis of the outline ({s:+.1f}): {along[2]:+.2f} x the rotation (halves {along[0]:+.2f} {along[1]:+.2f}; the other end would need -1)' + (' -> clear' if good else ' -> not clear'))
     if good and axis is not None:          # the axis of the shape is the better number, the motion says which end
         s = axis if abs(wr(axis - m)) < 90 else wr(axis + 180)
         if abs(wr(s - m)) > max(30., 3*e): good = False; say(f'   but it does not lie along the axis of the outline ({s:+.1f}): not used')

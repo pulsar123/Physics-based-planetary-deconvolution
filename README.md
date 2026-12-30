@@ -109,7 +109,7 @@ Options of step 1:
 | Option | Meaning |
 |---|---|
 | `--D`, `--eps` | aperture in m, and central obstruction as a fraction of it (0 for a refractor). Always needed |
-| `--pix` | image scale in arcsec per pixel (206265 x pixel size / focal length). **Needed for Saturn, Uranus, Neptune and the Moon.** For the other planets it is measured on the disk if it is left out, and the globe is measured again on the sharp picture during step 2 |
+| `--pix` | image scale in arcsec per pixel (206265 x pixel size / focal length). **Needed for Uranus, Neptune and the Moon.** For the other planets it is measured if it is left out: on the disk, for Saturn on the rings (`ringsize.py`). This first value can be wrong by 1-2 %, and that costs sharpness: watch for the warnings about the scale in the logs of step 2 and of `beside.py`. The globe is measured again on the sharp picture during step 2 |
 | `--planet` | name of the planet; `--planet jupiter@2026-03-05T01:04:38` if the capture has no start time (UTC) |
 | `--texp`, `--dt` | exposure and time between two frames in ms. Read from the capture program's text file (SharpCap, FireCapture; same name as the capture) and from the time stamps. Without a text file, give `--texp` |
 | `--filter` | mono cameras: the filter (`L`, `R`, `IR685`, `CH4` ... or centre,width in nm) |
@@ -122,7 +122,7 @@ Options of step 1:
 Step 3 needs the name of the planet and the middle of the captures in UTC. It uses the computed outline of globe and rings (geometry only).
 
 **Orientation for the derotation.** No satellite and no rings are needed. Step 1 finds the rough direction of the planet's north pole (`orient.py`): from the drift of the
-planet's own detail (its speed must fit the known rotation), from the rings or the flattened disk, and, if these are not clear, from bright satellites on the sensor (this asks JPL Horizons once,
+planet's own detail (its speed must fit the known rotation), from the rings or the flattened disk (they give the axis exactly; then the motion only has to say which end is north, which works for captures of about a minute), and, if these are not clear, from bright satellites on the sensor (this asks JPL Horizons once,
 sending only the bodies' numbers and the time). If nothing is clear and the planet turns enough to matter, the program stops and asks for `--north`. Step 2 then fine-tunes the
 direction on frames that were not used for the picture, and warns if they prefer the opposite of `--mirrored`. The rotation is used only if it predicts those frames better than a planet that stands still.
 
@@ -242,7 +242,7 @@ The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain
   windows is not solved; it is filled with the sky level at the edge of the planet's window. The *Detail* sliders do not act on such a satellite.
 - Fainter ones are listed with place, speed and brightness, not drawn. `SATS=0` in front of steps 2 and 4 switches all this off.
 
-If the planet is named and there is internet, the satellites get their names. The list is in `data/beside_RUN.json`.
+Satellites in the shadow of their planet are known to be dark and are not looked for. If the planet is named and there is internet, the satellites get their names. The list is in `data/beside_RUN.json`.
 
 **Faint ones.** Step 2 also finds satellites inside the window by itself (signal/noise 8). `faint.py` goes deeper: it looks only where the known satellites must be. After a run with derotation it starts by itself, too:
 

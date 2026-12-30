@@ -201,6 +201,7 @@ class Solve:
             return L[v]
         C = sorted({round(v, 5) for v in (1., now, new)}); c = max(C, key=test) if len(C) > 1 else C[0]; self.log = log; q['size'] = float(c); self.x = X; self.turning(); [setattr(b, '_admm', w) for b, w in zip(self.ob, duals)]; self.settle(its=24, lam=lam, even=True)          # no free search: that comes out .3 % too small on a simulated Jupiter, whose limb is dark
         self.log(f'   size of the globe: {say(c)}, chosen by the frames that were not used (' + ', '.join(f'{100*(v - 1):+.2f} %: {L[v] - L[c]:+.0f}' for v in sorted(L)) + ')') if L else self.log(f'   size of the globe: {say(c)}; the edge of the sharp picture agrees')
+        if abs(new/c - 1) > .007: self.log(f'   WARNING: the edge of the sharp picture says {100*(new/c - 1):+.2f} %, the frames decided against it.  Both cannot be right.  Try step 1 again with --pix {p/new:.5g} and compare: the limb and the ringing on the globe (aberr.py) show which is better')          # Jupiter 2023-11-11: the scale from the edge was right (ringing on the globe 2.7 instead of 7.6 %)
     @memory.again
     def sense(self, lam):               # does the rotation of the disk show in these frames?  It is used only if the half of the frames that was not used for the picture agrees better with it than with a disk that stands still AND than with one that turns the wrong way (this last one tells how much the faults of the blur alone can pretend)
         geo = getattr(self, 'geo_', None)

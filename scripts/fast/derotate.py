@@ -29,7 +29,10 @@ class Geometry:
     def measured(s, P):           # size of the globe in a sharp picture / size expected from the image scale, and its error; None if it does not show.  The scale is often measured on the mean picture, where the air hides the limb: .6 and 1.1 % too large on two real Jupiters.
         """steepest place of the sunlit limb, every 3 degrees.  A globe drawn 4-7 px too large turns the true limb with the clouds and damps it like a cloud: bright rim, glow beside it"""
         from scipy import ndimage as ndi, optimize as opt; U = fm.UNIT; gl = s.gl; t = math.radians(s.tilt); f = np.radians(np.arange(0, 360, 3.)); lit = gl.sun(.995*np.cos(f), .995*np.sin(f)*gl.pol); sun = lit > .25*max(lit.max(), .1) if gl.phase() > .05 else np.ones(len(f), bool)
-        if gl.rings or s.R < 60*U: return None
+        if gl.rings:          # the rings are the ruler (ringsize.py).  Real error .3-.7 % on two Saturns of known scale, whatever the start (+-3 %)
+            if s.R < 20*U: return None
+            import ringsize; z, h, mis, _ = ringsize.sharp(ndi.gaussian_filter(P, 1.5*U), gl, s.p, s.R, s.tilt, 5.*U); return (z, max(h, .004)) if mis < 5 and h < .015 else None
+        if s.R < 60*U: return None
         d = np.arange(-.045*s.R, .035*s.R, .25); a = ndi.gaussian_filter(P, 1.2*U); e, wide, A = [], [], []
         for q in f[sun]:
             g = q + np.radians(np.arange(-1.5, 1.6, .5))[:, None]; r = s.R*gl.pol/np.sqrt((gl.pol*np.cos(g))**2 + np.sin(g)**2) + d[None]; v = -np.gradient(ndi.map_coordinates(a, [s.p[0] + r*np.sin(g + t), s.p[1] + r*np.cos(g + t)], order=1).mean(0)); i = int(v.argmax()); on = v > .5*v[i]

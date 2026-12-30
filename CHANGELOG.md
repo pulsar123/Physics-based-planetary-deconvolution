@@ -1,5 +1,25 @@
 # Change log
 
+## 2026-12-29, lessons of three more captures (Saturn 2022, Jupiter 2022 and 2023)
+
+### Added
+- **The image scale of Saturn is measured on its rings** (`ringsize.py`) when `--pix` is left out, and again on the sharp picture in step 2. On three captures of known scale: 1-2 % error at first, 0.3-0.7 % on the sharp picture.
+- **Two known satellites check the image scale.** `beside.py` compares their distance on the sensor with the calculated one (0.1 % exact) and says which `--pix` to use if the scale is off.
+- **Warning about the scale in step 2**: if the edge of the globe in the sharp picture and the choice of the unused frames differ by more than 0.7 %, the log names the other `--pix` to try. On one Jupiter the edge was right:
+  with its scale, 1.3 % larger, the ringing on the globe fell from 7.6 to 2.7 %.
+- **Eclipses.** A satellite in the shadow of its planet is marked and not looked for. (Ganymede should have been beside Jupiter on 2022-09-10, and the frames show nothing there.)
+
+### Changed
+- **Direction of north from shorter captures.** When rings or flattening show the axis, the motion of the clouds only decides between its two ends. A 75 s capture that ended with the question *WHICH WAY IS NORTH?* now passes. In
+  27 short pieces of flattened planets the wrong end was never chosen.
+- `faint.py` no longer suspects a wrong direction of north because of one weak spot.
+
+### Fixed
+- No advice was written for captures with pixels too coarse for every focal length on the list (`advise.py`). It now recommends the longest one.
+- Step 1 crashed on a small Saturn with open rings (no free part of the globe to measure motion on).
+- Step 3 (`aberr.py`) refused noisy captures: the outline of the globe is now looked for on a picture as smooth as its noise demands.
+- Step 3 drew Saturn's rings behind the globe where they pass in front of it, and the reverse, and without the globe's shadow on them. The corrections of earlier results change by about 1 nm at most.
+
 ## 2026-12-29, satellites on the whole sensor, self-contained FITS files
 
 ### Added
