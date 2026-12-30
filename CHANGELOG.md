@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-30, sixth part: pictures and satellites in the application
+
+### Added
+- Tab **Picture**: slider between noise levels, comparison of two pictures, the two halves of the frames and their difference, contrast curve, and a button that calculates more noise levels (`results.py`, `gallery.js`; runs without the graphics card, except for new levels).
+- Tab **Satellites**: map of the whole sensor, list with magnitudes and limits, search, and single satellites switched on and off in the finished pictures.
+
 ## 2026-12-30, fifth part: settings and orientation in the application
 
 ### Added

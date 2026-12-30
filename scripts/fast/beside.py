@@ -97,7 +97,7 @@ def main(a):
     if '--search' not in a and I['motion'].get('planet') and os.path.exists(f'data/slots_{run}.npz'):          # fainter ones, along their known ways
         sys.stdout.flush(); os.execv(sys.executable, [sys.executable, '-u', 'scripts/fast/faint.py', run, '--wide'])          # in place of this process: its memory is free
 def of(run):          # satellites with a picture of their own that belong to a run (or to its version corrected by aberr.py)
-    f = next((f'data/beside_{r}.json' for r in (run, run.removesuffix('_c')) if os.path.exists(f'data/beside_{r}.json')), None); return [o for o in json.load(open(f))['objects'] if o['label'] and os.path.exists(f'data/fast_{o["label"]}.npz')] if f else [], (json.load(open(f)) if f else None)
+    f = next((f'data/beside_{r}.json' for r in (run, run.removesuffix('_c')) if os.path.exists(f'data/beside_{r}.json')), None); return [o for o in json.load(open(f))['objects'] if o['label'] and not o.get('off') and os.path.exists(f'data/fast_{o["label"]}.npz')] if f else [], (json.load(open(f)) if f else None)
 def join(name, budget, L, J):          # the satellites' pictures into the file of the planet's picture
     from astropy.io import fits; from scipy import ndimage as ndi; f = f'out/s15/{name}_n{budget:g}_fine.fits'; T = []; y0, x0, H, W = J['window']
     with fits.open(f, mode='readonly', memmap=False) as h: B = [q.copy() for q in h if q.name != 'SATS']
@@ -105,6 +105,7 @@ def join(name, budget, L, J):          # the satellites' pictures into the file 
     for o in L:
         a = fits.getdata(f'out/s15/{name}-{o["label"]}_n{budget:g}_fine.fits').astype(np.float64); g = ndi.gaussian_filter(a[1], F/2); m = g > .3*np.sort(g.ravel())[-int(F*F*4)]; l, n = ndi.label(m); m = l == l[np.unravel_index(np.argmax(g*m), g.shape)]; cy, cx = ndi.center_of_mass(np.where(m, g, 0)); yy, xx = np.indices(g.shape); r = np.hypot(yy - cy, xx - cx); edge = r > .4*min(a.shape[1:]); sky = np.array([np.median(q[edge]) for q in a])          # what is left of the sky in the small window is no light of the satellite
         T.append((a - sky[:, None, None], dict(name=o.get('name') or 'satellite', y=float((o['sensor'][0] - y0 + .5)*F - .5 - cy), x=float((o['sensor'][1] - x0 + .5)*F - .5 - cx), cy=float(cy), cx=float(cx), r=float(math.sqrt(m.sum()/math.pi)), arcsec=float(F/J['pix']))))
+    if not T: B[0].header.remove('PD_SATS', ignore_missing=True); fits.HDUList(B).writeto(f, overwrite=True); return f          # all switched off (results.py)
     n = max(max(q.shape[1:]) for q, _ in T); C = np.zeros((len(T), 3, n, n), np.float32)
     for i, (q, d) in enumerate(T): C[i, :, :q.shape[1], :q.shape[2]] = q; d['size'] = list(q.shape[1:])
     B[0].header['PD_SATS'] = (json.dumps([d for _, d in T]), 'satellites (JSON)'); B.append(fits.ImageHDU(C, name='SATS')); fits.HDUList(B).writeto(f, overwrite=True); return f

@@ -1,10 +1,10 @@
 """app: one application for all steps, as a page in the browser of this computer.          app.py [PORT]          then open http://localhost:8765
-Tabs so far: Captures (choose captures, make the settings file: newtarget.py), Orientation (calculated planet over the picture), Solve (start a run, watch it) and Finish (post-processing).  This process only serves the page: runs are started through jobs.py and go on when the application is closed;
+Tabs so far: Captures (choose captures, make the settings file: newtarget.py), Orientation (calculated planet over the picture), Solve (start a run, watch it), Picture (noise levels compared), Satellites (map and list) and Finish (post-processing).  This process only serves the page: runs are started through jobs.py and go on when the application is closed;
 the pictures of the Finish tab are calculated by a second process (gui.py), which is ended before a run starts, so that the graphics card is free.
 Only this computer can open the page (127.0.0.1, and only under its own address); nothing is sent anywhere.  Standard library only"""
 import os, sys, json, time, glob, re, socket, subprocess, threading, http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; from urllib.parse import urlsplit, parse_qsl
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import jobs, params, look
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import jobs, params, look, results
 ROOT = jobs.ROOT; PLANETS = ('mercury', 'venus', 'mars', 'jupiter', 'saturn', 'uranus', 'neptune')
 def settings():          # settings files whose captures are there
     o = []
@@ -100,6 +100,20 @@ class Worker:          # gui.py in a process of its own: its end gives the whole
                 except subprocess.TimeoutExpired: s.p.kill(); s.p.wait()
             s.p = None
 W = Worker(); GO = threading.Lock()
+def more(q):          # further noise levels of a solution -> job
+    run = str(q.get('run', '')); f = results.facts(run); planet = str(f['motion'].get('planet') or '').lower(); raw = q.get('raw') is True; have = {n['name']: n for n in results.names()}; name = run + '-raw' if raw else run
+    if planet not in PLANETS: raise ValueError('This solution does not know its planet')
+    try: L = sorted({f'{float(v):g}' for v in str(q.get('levels', '')).replace(';', ',').split(',') if v.strip()}, key=float); assert L and len(L) <= 8 and all(.1 <= float(v) <= 3 for v in L)
+    except (ValueError, AssertionError): raise ValueError('Noise levels: one to eight numbers from 0.1 to 3, separated by commas')
+    L = [v for v in L if v not in have.get(name, dict(levels=[]))['levels']]
+    if not L: raise ValueError('These pictures are there already')
+    c = os.path.exists(os.path.join(ROOT, 'data', f'fast_{run}_c.npz')) and not raw; f = lambda n: os.path.join(jobs.FAST, n)
+    return dict(run=name, kind='picture', settings='', test=False, planet=planet, budgets=L, values={}, steps=[dict(name='render', title='Picture', args=[f('render.py'), run + '_c' if c else run, ','.join(L), name], env={})] + [dict(name='final', title=f'Finished picture {b} %', args=[f('saturnfinal.py'), f'{name}:{b}'], env={'TARGET': planet}) for b in L])
+def seek(q):          # search for satellites -> job
+    run = str(q.get('run', '')); s = results.satellites(run); f = lambda n: os.path.join(jobs.FAST, n); cfg = os.path.join(HERE, s['settings']); clock = number(q, 'clock', 'Clock', -7200, 7200)
+    if not s['settings'] or not os.path.exists(cfg) or not s['path']: raise ValueError('The settings file or the capture of this solution is gone')
+    a = [f('beside.py'), run, f(s['settings'])] if not s['searched'] else [f('faint.py'), run, '--wide', *(['--clock', clock] if clock else [])] if s['slots'] else [f('faint.py'), run, '--wide-only', '--settings', f(s['settings']), *(['--clock', clock] if clock else [])]
+    return dict(run=run, kind='satellites', settings=s['settings'], test=False, planet=s['planet'], budgets=[], values={}, steps=[dict(name='satellites', title='Search for satellites', args=a, env={})])
 known = lambda f: any(f == s['file'] for s in settings())
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -123,7 +137,12 @@ class H(BaseHTTPRequestHandler):
         if p.startswith('/finish/'): return s.proxy()
         if p == '/api/start': return s.out(200, dict(settings=settings(), params=params.P, jobs=jobs.all_()[:50]))
         if p == '/api/jobs': return s.out(200, jobs.all_()[:50])
-        if p == '/tabs.js': return s.file(os.path.join(HERE, 'tabs.js'), 'text/javascript; charset=utf-8')
+        if p in ('/tabs.js', '/gallery.js'): return s.file(os.path.join(HERE, p[1:]), 'text/javascript; charset=utf-8')
+        if p == '/api/pictures': return s.out(200, dict(pictures=results.names(), runs=results.runs()))
+        if p == '/api/picture': return s.out(200, results.info(q.get('name', '')))
+        if p == '/api/level': return s.out(200, results.picture(q.get('name', ''), q.get('level', ''), q.get('view', 'all')), 'image/jpeg')
+        if p == '/api/moons': return s.out(200, results.satellites(q.get('run', '')))
+        if p == '/api/sheet' and re.fullmatch(results.NAME, q.get('run', '')) and os.path.exists(os.path.join(ROOT, 'out', f'faint_{q["run"]}.png')): return s.file(os.path.join(ROOT, 'out', f'faint_{q["run"]}.png'), 'image/png')
         if p == '/api/browse': return s.out(200, look.browse(q.get('folder', '')))
         if p == '/api/tools': return s.out(200, tools())
         if p == '/api/capture': return s.out(200, look.info(q.get('path', '')))
@@ -149,6 +168,13 @@ class H(BaseHTTPRequestHandler):
         if s.path == '/api/prepare':
             with GO: b = jobs.busy(); j = prepare(q) if not b else None; b or W.down(); i = jobs.start(j)
             return s.out(200, dict(id=i))
+        if s.path in ('/api/more', '/api/seek'):
+            with GO: b = jobs.busy(); j = (more if s.path == '/api/more' else seek)(q) if not b else None; b or W.down(); i = jobs.start(j)
+            return s.out(200, dict(id=i))
+        if s.path == '/api/switch':
+            b = jobs.busy()
+            if b: raise ValueError(f'"{b["run"]}" is running. Change this when it has ended.')
+            return s.out(200, results.switch(str(q.get('run', '')), str(q.get('label', '')), q.get('on') is True))
         if s.path == '/api/fit': g = lambda k: float(q[k]) if q.get(k) not in (None, '') else None; return s.out(200, look.fit(str(q.get('path', '')), str(q.get('planet', '')), str(q.get('utc', '')), -1 if q.get('mirror') == -1 else 1, g('pix'), g('tilt')))
         if s.path == '/api/orientation' and known(q.get('file')):
             b = jobs.busy()

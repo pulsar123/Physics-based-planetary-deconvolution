@@ -1,0 +1,130 @@
+"""results: finished pictures and satellites for the tabs Picture and Satellites of the application (app.py), without the graphics card.  Nothing is solved here; the pictures come from render.py, the satellites from beside.py and faint.py
+  names()                      pictures with a noise series: name, planet, noise levels          info(name)        numbers of every level, sizes, contrast table (contrast.py)
+  picture(name, level, view)   JPEG; view: all | even | odd | noise.  One brightness scale for all levels, so that they can be compared
+  satellites(run)              found, followed and too faint ones, their places on the sensor     switch(run, label, on)   a satellite with a window of its own in or out of the pictures"""
+import os, sys, re, json, math, glob, csv, functools, datetime as dt, threading, numpy as np
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(HERE)); sys.path[:0] = [HERE, os.path.join(HERE, '..')]
+import look, show, onefile, saturnfinal as sf; from astropy.io import fits; from scipy import ndimage as ndi
+ONE = threading.RLock(); GREY = .02; at = lambda *p: os.path.join(ROOT, *p); NAME = r'[A-Za-z0-9_-]{1,60}'          # difference of the halves: black at -GREY, white at +GREY of the brightest place
+def fine(n, b): return at('out', 's15', f'{n}_n{b}_fine.fits')
+def names():          # newest first
+    P = {}
+    for f in glob.glob(at('out', 'final_*_asinh.png')):
+        m = re.fullmatch(rf'final_({"|".join(look.WORDS)})_({NAME})_n([\d.]+)_asinh\.png', os.path.basename(f))
+        if m: P[m[2]] = m[1]
+    o = {}
+    for f in glob.glob(at('out', 's15', '*_fine.fits')):
+        m = re.fullmatch(rf'({NAME})_n([\d.]+)_fine\.fits', os.path.basename(f))
+        if not m or m[1] not in P: continue
+        q = o.setdefault(m[1], dict(name=m[1], planet=P[m[1]], levels=[], time=0)); q['levels'].append(m[2]); q['time'] = max(q['time'], os.path.getmtime(f))
+    for q in o.values(): q['levels'].sort(key=float)
+    return sorted(o.values(), key=lambda q: -q['time'])
+def one(n):
+    q = next((q for q in names() if q['name'] == n), None)
+    if not q: raise ValueError(f'There is no finished picture "{n}"')
+    return q
+def solution(n, b):          # the solution a picture was made from
+    try: return next(os.path.basename(f['file'])[5:-4] for f in json.load(open(at('out', 's15', f'{n}_n{b}_inputs.json')))['files'] if 'statistics' in f['role'])
+    except (OSError, StopIteration, KeyError): return n
+@functools.lru_cache(64)
+def _head(f, stamp): return fits.getheader(f)
+head = lambda n, b: _head(fine(n, b), os.path.getmtime(fine(n, b)))
+def white(h, planet, mono=False): return (1., 1.) if mono else (h['WHITE_R'], h['WHITE_B']) if 'WHITE_R' in h else tuple(1/q for q in sf.TINT.get(planet, (1., 1.)))          # as saturnfinal.colour
+def reference(q): return min(q['levels'], key=lambda b: abs(float(b) - .44))
+@functools.lru_cache(4)
+def _planes(f, stamp): a = fits.getdata(f).astype(np.float32); return a if a.ndim == 3 else np.stack([a]*3)
+def planes(n, b): return _planes(fine(n, b), os.path.getmtime(fine(n, b)))
+def scale(q):          # median and white point of the reference picture
+    b = reference(q); a = planes(q['name'], b); w = white(head(q['name'], b), q['planet'], np.array_equal(a[0], a[1])); v = np.stack([a[0]/w[0], a[1], a[2]/w[1]], -1); top = 1.03*np.percentile(v, 99.95); return float(np.median(v[v[..., 1] > .3*top])), float(top)          # as saturnfinal.scale
+def halves(n, b):          # (3, 3, y, x): red, green, blue; all, even, odd frames; camera pixels
+    f = fine(n, b)
+    with fits.open(f, memmap=False) as H:
+        if 'HALVES' in H: C = H[0].header['PD_COLS']; a = H['HALVES'].data; return np.stack([a[C.index(c)] if c in C else a[C.index('G')] for c in 'RGB']).astype(np.float32)
+    g = f.replace('_fine.fits', '_{}.fits')
+    if not os.path.exists(g.format('G')): return None
+    G = fits.getdata(g.format('G')); return np.stack([fits.getdata(g.format(c)) if os.path.exists(g.format(c)) else G for c in 'RGB']).astype(np.float32)
+@functools.lru_cache(24)
+def _picture(n, b, view, stamp):
+    q = one(n); m, top = scale(q); h = head(n, b); a = planes(n, b); mono = np.array_equal(a[0], a[1]); w = white(h, q['planet'], mono)
+    if view == 'all':
+        S = onefile.sats(fine(n, b)); v = a/np.array([w[0], 1., w[1]], np.float32)[:, None, None]
+        if S: import beside; v = beside.paste(v, [(d, p/np.array([w[0], 1., w[1]])[:, None, None]) for d, p in S])[0]
+        return look.jpeg((255*show.curve(np.moveaxis(v, 0, -1), m, top, soft=.5) + .5).astype(np.uint8), 94)
+    H = halves(n, b)
+    if H is None: raise ValueError('The two halves of this picture are not stored')
+    v = H/np.array([w[0], 1., w[1]], np.float32)[:, None, None, None]
+    if view == 'noise': return look.jpeg((255*np.clip(.5 + (v[:, 1] - v[:, 2]).transpose(1, 2, 0)/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 94)
+    return look.jpeg((255*show.curve(np.moveaxis(v[:, 1 if view == 'even' else 2], 0, -1), m, top, soft=.5) + .5).astype(np.uint8), 94)
+def picture(n, b, view='all'):
+    q = one(n)
+    if b not in q['levels'] or view not in ('all', 'even', 'odd', 'noise'): raise ValueError('There is no such picture')
+    r = reference(q)
+    with ONE: return _picture(n, b, view, (os.path.getmtime(fine(n, b)), os.path.getmtime(fine(n, r))))
+def contrast(n, b):          # table of contrast.py: size of the detail (arcsec), contrast kept, its error, plain stack, perfect telescope (%); green
+    f = at('out', f'contrast_{n}_n{b}.csv'); num = lambda v: float(v) if v else None
+    try: R = [r for r in csv.reader(open(f)) if len(r) > 6]
+    except OSError: return []
+    return [[num(r[1]), num(r[2]), num(r[3]), num(r[4]), num(r[6])] for r in R if r[0] == 'G' and r[1]]
+def info(n):
+    q = one(n); L = []
+    for b in q['levels']:
+        h = head(n, b); s = (h['NAXIS2'], h['NAXIS1']); o = (0, 0); S = onefile.sats(fine(n, b)); F = 2.
+        if S: import beside; v, o = beside.paste(np.zeros((3, *s), np.float32), S)
+        m = re.fullmatch(r'G([\d.]+)w?', str(h.get('BEAM', ''))); num = lambda k: float(h[k]) if isinstance(h.get(k), (int, float)) else None; pix = num('CAMPIX'); L.append(dict(level=b, noise=num('NOISE'), beam=float(m[1])*pix if m and pix else None, ringing=num('RINGING'), beyond=num('BEYOND'), contrast=contrast(n, b), origin=[int(o[0]), int(o[1])], satellites=[d['name'] for d, _ in S], solution=solution(n, b)))
+    q.update(items=L, height=s[0], width=s[1], pixscale=num('PIXSCALE'), D=num('TELDIAM')); r = L[0]['solution'].removesuffix('_c'); q.update(run=r, corrected=os.path.exists(at('data', f'fast_{r}_c.npz')) and os.path.exists(at('data', f'fast_{r}.npz'))); return q
+# ---- satellites
+def runs():          # solutions of planets whose captures and settings are known, newest first
+    o = []; have = {q['name']: q for q in names()}
+    for f in sorted(glob.glob(at('data', 'fast_*.npz')), key=os.path.getmtime, reverse=True):
+        r = os.path.basename(f)[5:-4]
+        if r.endswith('_c') or not (r in have or os.path.exists(at('data', f'faint_{r}.json')) or os.path.exists(at('data', f'beside_{r}.json')) or glob.glob(at('data', 'jobs', f'*_{r}'))): continue
+        o.append(dict(run=r, planet=have[r]['planet'] if r in have else '', searched=os.path.exists(at('data', f'beside_{r}.json')) or os.path.exists(at('data', f'faint_{r}.json'))))
+    return o
+def facts(r):          # of a solution: motion, window, settings, captures
+    if not re.fullmatch(NAME, r or '') or not os.path.exists(at('data', f'fast_{r}.npz')): raise ValueError(f'There is no solution "{r}"')
+    with np.load(at('data', f'fast_{r}.npz'), allow_pickle=True) as z: g = lambda k: json.loads(str(z[k])) if k in z.files else {}; I = g('inputs') or {}; fs = I.get('files', []); s = next((f['file'] for f in fs if f['file'].endswith('.json') and 'fast' in f['file']), ''); cap = next((f['file'] for f in fs if f['file'].lower().endswith(('.ser', '.npy')) and 'reg_' not in f['file']), ''); return dict(motion=g('motion'), crop=[int(v) for v in z['crop']], pad=[int(v) for v in z['pad']], zoom=float(z['zoom']) if 'zoom' in z.files else 1., pix=float(z['pix']), settings=s, capture=cap)
+def way(planet, utc):          # answer of JPL Horizons kept by faint.py for this time
+    t = dt.datetime.fromisoformat(utc)
+    for f in glob.glob(at('data', f'moons_{planet}_*.json')):
+        d = json.load(open(f)); a = dt.datetime.fromisoformat(d['start']); n = max((len(m['way']) for m in d['moons']), default=0)
+        if a <= t <= a + dt.timedelta(minutes=n): return d
+    return None
+def satellites(r):
+    import faint, ephem; F = facts(r); mo = F['motion']; get = lambda k: json.load(open(at('data', f'{k}_{r}.json'))) if os.path.exists(at('data', f'{k}_{r}.json')) else None; B, A = get('beside'), get('faint'); planet = str(mo.get('planet', '')).lower(); path = look.full(F['capture']) if F['capture'] else ''
+    if path.endswith('_codes.npy'): s = path[:-10] + '.source.json'; path = json.load(open(s)).get('path', path) if os.path.exists(s) else path
+    if not planet: raise ValueError('This solution does not know its planet')
+    pix = F['pix']*F['zoom']; y0, x0, H, W = F['crop']; H, W = [v/F['zoom'] for v in (H, W)]; S = json.load(open(at(F['settings']))) if F['settings'] and os.path.exists(at(F['settings'])) else {}; w = (B or {}).get('window') or S.get('crop') or [y0, x0, H, W]
+    c = mo.get('centre'); C = [w[i] + (c[i] - F['pad'][i] + .5)/F['zoom'] - .5 for i in (0, 1)] if c else None; O = {}
+    utc = (A or {}).get('utc') or (dt.datetime.fromisoformat(mo['utc']) + dt.timedelta(seconds=(mo.get('tref') or 0) - (mo.get('mid') or 0))).isoformat(); mir = mo.get('mirror') or 1; north = (A or {}).get('north'); north = north if north is not None else mo['tilt'] + mir*ephem.geometry(planet, utc)['pole_PA'] if mo.get('tilt') is not None else None
+    D = way(planet, utc); t0 = dt.datetime.fromisoformat(utc); kinds = {}
+    [kinds.setdefault(m['name'], set()).add(m['kind']) for m in mo.get('moons') or []]
+    for m in (D or {}).get('moons', []):
+        e = faint.Way(m, D['start'], t0, pix, north or 0., mir)(0.); q = O[m['name']] = dict(name=m['name'], mag=m['mag'], distance=float(math.hypot(*e)*pix), state='', own=None); q.update(sensor=[C[0] + float(e[0]), C[1] + float(e[1])]) if C and north is not None else None; k = kinds.get(m['name'], set())
+        if m.get('dark') or 'eclipsed' in k: q['state'] = 'in the shadow of the planet'
+        elif 'front' in k: q['state'] = 'in front of the planet'
+        if 'shadow' in k: q['shadow'] = True
+    for n, v in ((A or {}).get('moons') or {}).items(): q = O.setdefault(n, dict(name=n, mag=v['mag'], own=None)); q.update(z=v['z'], limit=v['limit'], measured=v.get('measured') if v['z'] > 2 else None, state='found' if v['found'] else 'should have been seen' if v['mag'] is not None and v['mag'] < v['limit'] - .7 else 'too faint here')
+    for i, v in enumerate((B or {}).get('objects') or [], 1):
+        n = v.get('name') or f'object {i}'; q = O.setdefault(n, dict(name=n, mag=v.get('mag'))); q.update(z=max(v['z'], q.get('z') or 0), state='found', sensor=v['sensor'], light=v['light'], inside=v['inside'], own=v.get('label'), off=bool(v.get('off')), distance=q.get('distance') or (math.hypot(v['sensor'][0] - C[0], v['sensor'][1] - C[1])*pix if C else None))
+    sh = None
+    if path and os.path.exists(path): _, a = look.opened(path); sh = [int(v) for v in a.shape[1:]]
+    for q in O.values():
+        s = q.get('sensor'); q['on'] = bool(s and sh and 0 <= s[0] < sh[0] and 0 <= s[1] < sh[1]); q['inside'] = bool(s and w[0] <= s[0] < w[0] + w[2] and w[1] <= s[1] < w[1] + w[3])
+        if not q['state']: q['state'] = 'outside the frames' if s and sh and not q['on'] else 'behind or beside the edge of the planet' if q.get('distance') is not None and q['distance'] < 1.05*ephem.geometry(planet, utc)['ang_radius_arcsec'] else 'could not be judged here' if A and q['on'] else 'not looked for yet'
+    return dict(run=r, planet=planet, utc=utc, path=path if sh else '', window=w, centre=C, pix=pix, north=north, mirror=mir, settings=os.path.basename(F['settings']) if S else '', searched=bool(B), followed=bool(A), slots=os.path.exists(at('data', f'slots_{r}.npz')), sheet=os.path.exists(at('out', f'faint_{r}.png')), list=sorted(O.values(), key=lambda q: (q['state'] != 'found', q['mag'] if q['mag'] is not None else 99)))
+def switch(r, label, on):          # keeps the choice in data/beside_RUN.json and puts the satellites of all pictures of this solution together again
+    import beside, cv2; f = at('data', f'beside_{r}.json')
+    if not re.fullmatch(NAME, r or '') or not os.path.exists(f): raise ValueError('There is no list of satellites for this solution')
+    with ONE:
+        J = json.load(open(f)); o = next((o for o in J['objects'] if o.get('label') and o['label'] == label), None)
+        if not o: raise ValueError('This satellite has no picture of its own')
+        o.pop('off', None) if on else o.update(off=True); t = f + '.new'; json.dump(J, open(t, 'w'), indent=1); os.replace(t, f); done = []; was = os.getcwd(), os.environ.get('TARGET'); os.chdir(ROOT)
+        try:
+            for q in names():
+                for b in q['levels']:
+                    if solution(q['name'], b).removesuffix('_c') != r: continue
+                    L = [o for o in J['objects'] if o.get('label') and not o.get('off') and os.path.exists(fine(f'{q["name"]}-{o["label"]}', b))]; beside.join(q['name'], float(b), L, J); p = at('out', f'final_{q["planet"]}_{q["name"]}_n{b}_asinh.png')
+                    if os.path.exists(p): os.environ['TARGET'] = q['planet']; cv2.imwrite(p, (65535*sf.eye(f'{q["name"]}:{b}') + .5).astype(np.uint16)[..., ::-1])
+                    done.append(f'{q["name"]} {b} %')
+        finally: os.chdir(was[0]); os.environ.pop('TARGET', None); os.environ.update(TARGET=was[1]) if was[1] is not None else None
+        return done

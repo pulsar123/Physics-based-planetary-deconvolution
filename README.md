@@ -86,6 +86,10 @@ The tabs, from left to right:
   *Save* writes both to the settings file and keeps a copy of the old one in `data/settings_old/`. Only needed if something looks wrong, or if the program could not find north.
 - **Solve** starts the steps 2 to 6 below with one button, and shows them while they run: every start of the global search with its misfit over time, all its parameters (start value and present value),
   the wavefront of the telescope, the blur of a few frames, and the picture so far. A line at the top says how many starts agree and whether the misfit is still falling. *Quick test* runs the solution with 600 frames.
+- **Picture** compares finished pictures. A slider goes through the noise levels already calculated, all with the same brightness curve; more levels can be calculated from here. A divider lays two pictures over each other
+  (for example with and without the last correction of the telescope, step 4). You can look at the two halves of the frames separately, and at their difference, which is the noise. Below: measured noise, finest edge, and the contrast kept for each size of detail.
+- **Satellites** shows the whole sensor with every known satellite at its predicted place, and a list: magnitude, signal to noise, found or too faint, and the faintest magnitude that would have been seen. The search can be started from here
+  (positions come from JPL Horizons). A satellite with a sharp picture of its own can be switched off and on in the finished pictures.
 - **Finish** is the post-processing: the sliders of the window, and a divider with *before* on the left and *after* on the right.
 
 A run goes on when the page or the application is closed; start the application again to watch it. Only one run at a time, and the sliders rest while it uses the graphics card. The logs are in `data/jobs/`.
