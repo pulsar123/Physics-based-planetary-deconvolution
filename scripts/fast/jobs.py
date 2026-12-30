@@ -20,10 +20,11 @@ def state(i):
 def all_():          # newest first
     o = []
     for i in sorted(os.listdir(DIR) if os.path.isdir(DIR) else [], reverse=True):
-        j = folder(i) and read(folder(i), 'job.json')
-        if j: o.append(dict(id=i, run=j['run'], settings=j['settings'], kind=j.get('kind', 'solve'), test=j.get('test', False), **state(i)))
+        j = one(i)
+        if j: o.append(j)
     return o
-def busy(): return next((j for j in all_()[:20] if j['status'] in ('starting', 'running')), None)
+def one(i): j = read(folder(i), 'job.json') if folder(i) else None; return dict(id=i, run=j['run'], settings=j['settings'], kind=j.get('kind', 'solve'), test=j.get('test', False), planet=j.get('planet', ''), budgets=j.get('budgets') or [], **state(i)) if j else None
+def busy(): return next((j for j in map(one, sorted(os.listdir(DIR) if os.path.isdir(DIR) else [], reverse=True)[:20]) if j and j['status'] in ('starting', 'running')), None)
 def stop(i): open(os.path.join(folder(i), 'stop'), 'w').close()
 def start(job):          # -> id
     b = busy()

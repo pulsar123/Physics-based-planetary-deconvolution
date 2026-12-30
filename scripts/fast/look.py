@@ -11,6 +11,14 @@ FILES = ('.ser', '.npy', '.fit', '.fits'); PICS = ('.png', '.tif', '.tiff', '.fi
 WORDS = dict(mercury='mercury|merkur', venus='venus|ven', mars='mars|mar', jupiter='jupiter|jup', saturn='saturn|sat', uranus='uranus|ura', neptune='neptune|neptun|nep')
 MOON = r'(?<![a-z])(moon|mond|lune|luna|lunar)(?![a-z])'          # in the name of the file or of its folder: the whole-frame Moon
 full = lambda p: os.path.normpath(os.path.join(ROOT, os.path.expanduser(p)))
+def typed(p):          # a path as a person writes or pastes it: quotes, and under WSL the Windows forms D:\\folder and \\\\wsl.localhost\\Ubuntu\\folder
+    p = str(p).strip().strip('"\'')
+    if os.name == 'nt' or '\\' not in p and not re.match(r'[A-Za-z]:', p): return p
+    p = p.replace('\\', '/'); m = re.match(r'//wsl(?:\$|\.localhost)/[^/]+(/.*)?$', p, re.I)
+    if m: return m[1] or '/'
+    m = re.match(r'([A-Za-z]):(.*)$', p); return next((f'/mnt/{c}{m[2]}' for c in (m[1].upper(), m[1].lower()) if os.path.isdir(f'/mnt/{c}')), p) if m else p
+def windows(p):          # the same place as the Explorer of Windows writes it; '' if this is not WSL
+    d = os.environ.get('WSL_DISTRO_NAME'); m = re.match(r'/mnt/([A-Za-z])(/.*)$', p); b = lambda s: s.replace('/', '\\'); return '' if not d else f'{m[1].upper()}:{b(m[2])}' if m else f'\\\\wsl.localhost\\{d}{b(p)}'
 def pictures(d):          # names of the single frames in a folder, in order; [] if it is not a capture
     try: f = [q for q in os.listdir(d) if q.lower().endswith(PICS)]
     except OSError: return []
@@ -66,11 +74,11 @@ def info(path):
     if top > unit: unit = 65535.
     m = q > .3*np.percentile(q, 99.9); c = rawio.pattern(p, '') if p.lower().endswith('.ser') else ''; W_ = []; clip = float((q >= .998*unit).sum()/max(m.sum(), 1))
     if clip > 1e-3: W_.append(f'{100*clip:.1f} % of the target is overexposed: that light is lost')
-    if 'texp' not in s: W_.append('No exposure time found beside the capture: enter it below, or it is taken from the time stamps')
+    if 'texp' not in s: W_.append('No exposure time found beside the capture: enter it under Expert settings, or it is taken from the time stamps')
     if s.get('texp', 0) > 60: W_.append('Long exposures average over the air: less detail can be found')
     if s.get('gaps', 0) > .02: W_.append(f'{100*s["gaps"]:.0f} % of the frames came late (dropped frames)')
     mid = rawio.middle(p); pl = planet(p) or 'moon'*bool(re.search(MOON, os.path.basename(p).lower()) or re.search(MOON, os.path.basename(os.path.dirname(p)).lower())); W_ += [] if mid else ['No date and time found: enter the middle of the capture (UTC)']
-    return dict(path=p, name=os.path.basename(p), tag=tag(p), frames=N, height=H, width=W, bits=b, depth=depth, pattern=c, camera=rawio.camera_name(p) or s.get('camera', ''), pixel_um=rawio.pixel_um(p) if p.lower().endswith('.ser') else None, texp=s.get('texp'), dt=s.get('dt'), filter=s.get('filter', ''), middle=mid, planet=pl, level=top/unit, warnings=W_, textfile=os.path.basename(rawio.textfile(p).get('[file]', '')))
+    return dict(path=p, name=os.path.basename(p), tag=tag(p), frames=N, height=H, width=W, bits=b, depth=depth, pattern=c, camera=re.sub(r'\s*temp=.*$', '', re.sub(r'^\w+=', '', rawio.camera_name(p) or s.get('camera', ''))), pixel_um=rawio.pixel_um(p) if p.lower().endswith('.ser') else None, texp=s.get('texp'), dt=s.get('dt'), filter=s.get('filter', ''), middle=mid, planet=pl, level=top/unit, warnings=W_, textfile=os.path.basename(rawio.textfile(p).get('[file]', '')))
 def jpeg(a, q=90): return cv2.imencode('.jpg', a[..., ::-1] if a.ndim == 3 else a, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
 def show(a, faint=False):          # non-linear brightness (asinh); faint: what is a few thousandths of the target
     g = a.mean(-1) if a.ndim == 3 else a; lo = np.percentile(g, 3); top = max(np.percentile(ndi.uniform_filter(g, 3), 99.9) - lo, 1e-9); k = 2000. if faint else 6.; x = np.clip((a - lo)/top, 0, 1); return (255*np.arcsinh(k*x)/np.arcsinh(k)).astype(np.uint8)

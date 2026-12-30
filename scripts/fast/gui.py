@@ -23,7 +23,7 @@ class Engine:          # finished picture + slider values -> picture to look at;
     def __init__(s, P):
         assert P.dist is not None and len(P.cols) == 3, 'the sliders work for planets in three colours'
         free()
-        with torch.no_grad(): s.big = P.v[0].numel() > BIG; s.P = P; P.keep = True; s.lock = threading.Lock(); s.base = (P.v.cpu(), P.half.cpu()) if s.big else (P.v.clone(), P.half.clone()); s.C = {}; s.last = {}; s.found = len(tone.places(P)) + len(tone.far(P))
+        with torch.no_grad(): s.big = P.v[0].numel() > BIG; s.P = P; P.budget_ = f'{P.budget:g}'; P.keep = True; s.lock = threading.Lock(); s.base = (P.v.cpu(), P.half.cpu()) if s.big else (P.v.clone(), P.half.clone()); s.C = {}; s.last = {}; s.found = len(tone.places(P)) + len(tone.far(P))
     def state(s): P = s.P; return s.away(P.v), s.away(P.half), P.gain, getattr(P, 'deep', None), getattr(P, 'raised', False), getattr(P, 'lift', None), getattr(P, 'ringed', '')
     def away(s, a): a = a.float(); return a.cpu() if s.big else a          # what is kept of a large picture lies in main memory: the card stays free for the work
     def put(s, c): P = s.P; P.v, P.half, P.gain, P.deep, P.raised, P.lift, P.ringed = c[0].to(P.v.device).double(), c[1].to(P.v.device).double(), *c[2:]
@@ -62,7 +62,7 @@ class Engine:          # finished picture + slider values -> picture to look at;
             s.clean(); t = []
             if not old: S = steps(q); t = (s.quick(S) or []) if quick else s.chain(S); t += [f'{n}: {tone.STEPS[n](P, **a)}' for n, a in S if n not in FAST + REPAIR]
             p = tone.picture(P); note = 'before - '*bool(old) + ('non-linear brightness (asinh)' if not P.gamma else f'non-linear brightness (gamma {P.gamma:g})' if P.gamma != 1 or P.deep else 'linear brightness'); return (255*p + .5).astype(np.uint8), note, '\n'.join(t)
-    def info(s): P = s.P; return dict(name=f'{P.name}' + (f' ({P.planet.capitalize()})' if P.planet else ''), save=P.name + '_mine', colors=['start'] + ['published']*(P.planet in tone.ALBEDO) + ['average'] + ['camera']*bool(P.white), found=s.found, rings=ringcolor.known(P))
+    def info(s): P = s.P; return dict(name=f'{P.name}' + (f' ({P.planet.capitalize()})' if P.planet else ''), level=P.budget_, save=P.name + '_mine', colors=['start'] + ['published']*(P.planet in tone.ALBEDO) + ['average'] + ['camera']*bool(P.white), found=s.found, rings=ringcolor.known(P))
     def save(s, q, n, image='png16', over=False):          # -> True: saved, False: not, None: files exist, the user must agree first (over); message
         import post, re; P = s.P
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', n): return False, 'Not saved: use letters, digits, _ and - in the name'
@@ -79,7 +79,7 @@ class Engine:          # finished picture + slider values -> picture to look at;
                     o = None
                 if o is None: s.spare(); s.clean(); o = post.run(P, steps(q), n)
             finally: s.clean()
-        return True, f'Saved: {os.path.abspath(o)}{tone_tag(q)}.{post.IMAGES[image.removesuffix("+fits")][0]}' + (', and the linear data (.fits)' if image.endswith('+fits') else '')
+        import look; f = f'{os.path.abspath(o)}{tone_tag(q)}.{post.IMAGES[image.removesuffix("+fits")][0]}'; return True, f'Saved: {look.windows(f) or f}' + (', and the linear data (.fits)' if image.endswith('+fits') else '')
 def available():          # -> [(name, budget, time, recipe or None)], newest first: finished pictures whose statistics are still there, and what was made from them with the sliders
     import glob; o = {}
     for f in glob.glob('out/s15/*_fine.fits') + glob.glob('out/post_*_recipe.json'):
@@ -89,7 +89,7 @@ def available():          # -> [(name, budget, time, recipe or None)], newest fi
 def refused(f):          # why which() said no
     try: k = onefile.ours(f)
     except ValueError as e: return f'{e}.'
-    n = os.path.basename(f); return f'{n} was post-processed already: open the file from before the post-processing.' if k == 'done' else f'{n} is the whole-frame Moon. It has no sliders: use the Picture tab of the application, or in a terminal:  post.py moon {f} contrast' if k == 'moon' else f'{n} does not hold the data for the post-processing, and the working files of its run are not here. A file written by the present version of render.py holds everything; onefile.py completes an older one in the folder where it was made.'
+    n = os.path.basename(f); return f'{n} was post-processed already: open the file from before the post-processing.' if k == 'done' else f'{n} is the whole-frame Moon. It has no sliders here: its last step is in the Picture tab.' if k == 'moon' else f'{n} does not hold what the sliders need (the two halves of the frames and the numbers of the run). Open the file ..._linear_before_post.fits of a result folder, or a picture from the list at the top.'
 def which(f):          # any file of a result (out/s15/NAME_n0.44_..., out/post_NAME_n0.44_..., out/final_PLANET_NAME_n0.44_...) -> name, budget, recipe (None: finished picture); None: not one that can be opened
     import re
     if f.lower().endswith(('.fits', '.fit')) and os.path.dirname(os.path.abspath(f)) != os.path.abspath('out/s15'):          # one file with everything in it, anywhere
@@ -126,7 +126,7 @@ def folders(d=''):          # folders and FITS files in a folder, for the page
     if not os.path.isdir(d): raise ValueError(f'{d}: no such folder')
     L = sorted((e for e in os.scandir(d) if not e.name.startswith('.')), key=lambda e: e.name.lower()); return dict(folder=d, up=os.path.dirname(d), folders=[e.name for e in L if e.is_dir()], files=[e.name for e in L if e.is_file() and e.name.lower().endswith(('.fits', '.fit'))])
 def serve(P=None, port=None, recipe=None):          # P: picture that is open at the start, recipe: slider values for it; port: asked for by app.py, which ends this process by closing its standard input
-    import sys; inside = port is not None; port = port or int(os.environ.get('PORT', 8765)); hosts = (f'127.0.0.1:{port}', f'localhost:{port}'); B = dict(E=Engine(P) if P else None, recipe=recipe); turn = threading.Lock()
+    import sys; inside = port is not None; port = port or int(os.environ.get('PORT', 8765)); hosts = (f'127.0.0.1:{port}', f'localhost:{port}'); B = dict(E=Engine(P) if P else None, recipe=recipe, name=os.path.basename(recipe)[5:].rsplit('_n', 1)[0] if recipe else ''); turn = threading.Lock()
     def open_(n, b):          # the picture before is given up first: two do not fit on a small card
         import post
         with turn:
@@ -134,7 +134,7 @@ def serve(P=None, port=None, recipe=None):          # P: picture that is open at
             B['E'] = None; free(); torch.set_grad_enabled(False); B['E'] = Engine(post.Planet(n, float(b)))
     def info():
         if not B['E']: return {}
-        i = B['E'].info(); r = B.get('recipe'); return dict(i, values=sliders(r)[1] if r else None, left=sliders(r)[2] if r else [])
+        i = B['E'].info(); r = B.get('recipe'); return dict(i, of=B['name'] or B['E'].P.name, path=B['E'].P.file if B['E'].P.far and not B['name'] else '', save=B['name'] or i['save'], values=sliders(r)[1] if r else None, left=sliders(r)[2] if r else [])
     class H(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
         def log_message(s, *a): pass
@@ -170,7 +170,7 @@ def serve(P=None, port=None, recipe=None):          # P: picture that is open at
                         r = (r[0], r[1], 0, r[2])
                     else: r = next((a for a in available() if a[0] == q['name'] and a[1] == q['budget']), None)
                     if not r: return s.say(400, 'This picture is no longer there')
-                    src = sliders(r[3])[0] if r[3] else r[0]; open_(src, r[1]); B['recipe'] = r[3]; s.send(200, json.dumps(info()).encode(), 'application/json')
+                    src = sliders(r[3])[0] if r[3] else r[0]; B['name'] = r[0] if r[3] else ''; open_(src, r[1]); B['recipe'] = r[3]; s.send(200, json.dumps(info()).encode(), 'application/json')
                 elif s.path == '/save' and B['E']: ok, m = B['E'].save(q, q['name'], q.get('image', 'png16'), q.get('over') is True); s.say(200 if ok else 409 if ok is None else 400, m)
                 else: s.say(400, 'No picture is open')
             except Exception as e: s.say(500, f'{type(e).__name__}: {e}')

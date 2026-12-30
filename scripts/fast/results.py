@@ -1,6 +1,6 @@
 """results: finished pictures and satellites for the tabs Picture and Satellites of the application (app.py), without the graphics card.  Nothing is solved here; the pictures come from render.py, the satellites from beside.py and faint.py
   names()                      pictures with a noise series: name, planet, noise levels          info(name)        numbers of every level, sizes, contrast table (contrast.py)
-  picture(name, level, view)   JPEG; view: all | even | odd | noise.  One brightness scale for all levels, so that they can be compared
+  picture(name, level, view)   JPEG; view: all | even | odd | noise | average (plain mean of the frames, laid under the picture).  alike(name): pictures of the same size and scale.  One brightness scale for all levels, so that they can be compared
   moons(), names of the Moon begin with moon: or post:moon: (whole frame, moonchain.py and post.py)          report(run)  texts of physics.py and advise.py, pictures for a result folder (folder.py)
   satellites(run)              found, followed and too faint ones, their places on the sensor     switch(run, label, on)   a satellite with a window of its own in or out of the pictures"""
 import os, sys, re, json, math, glob, csv, functools, datetime as dt, threading, numpy as np
@@ -27,7 +27,7 @@ def one(n):
 def solution(n, b):          # the solution a picture was made from
     try: return next(os.path.basename(f['file'])[5:-4] for f in json.load(open(at('out', 's15', f'{n}_n{b}_inputs.json')))['files'] if 'statistics' in f['role'])
     except (OSError, StopIteration, KeyError): return n
-@functools.lru_cache(64)
+@functools.lru_cache(1024)
 def _head(f, stamp): return fits.getheader(f)
 head = lambda n, b: _head(fine(n, b), os.path.getmtime(fine(n, b)))
 def white(h, planet, mono=False): return (1., 1.) if mono else (h['WHITE_R'], h['WHITE_B']) if 'WHITE_R' in h else tuple(1/q for q in sf.TINT.get(planet, (1., 1.)))          # as saturnfinal.colour
@@ -47,19 +47,34 @@ def halves(n, b):          # (3, 3, y, x): red, green, blue; all, even, odd fram
 @functools.lru_cache(24)
 def _picture(n, b, view, stamp):
     q = one(n); m, top = scale(q); h = head(n, b); a = planes(n, b); mono = np.array_equal(a[0], a[1]); w = white(h, q['planet'], mono)
-    if view == 'all':
+    if view in ('all', 'average'):
         S = onefile.sats(fine(n, b)); v = a/np.array([w[0], 1., w[1]], np.float32)[:, None, None]
         if S: import beside; v = beside.paste(v, [(d, p/np.array([w[0], 1., w[1]])[:, None, None]) for d, p in S])[0]
-        return look.jpeg((255*show.curve(np.moveaxis(v, 0, -1), m, top, soft=.5) + .5).astype(np.uint8), 94)
+        P = np.clip(show.curve(np.moveaxis(v, 0, -1), m, top, soft=.5), 0, 1)
+        return look.jpeg((255*(P if view == 'all' else mean_(n, b, np.moveaxis(v, 0, -1).astype(float), P)) + .5).astype(np.uint8), 94)
     H = halves(n, b)
     if H is None: raise ValueError('The two halves of this picture are not stored')
     v = H/np.array([w[0], 1., w[1]], np.float32)[:, None, None, None]
     if view == 'noise': return look.jpeg((255*np.clip(.5 + (v[:, 1] - v[:, 2]).transpose(1, 2, 0)/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 94)
     return look.jpeg((255*show.curve(np.moveaxis(v[:, 1 if view == 'even' else 2], 0, -1), m, top, soft=.5) + .5).astype(np.uint8), 94)
+def mean_(n, b, q, P):          # plain mean of the frames, moved and scaled to the picture P with linear data q, in the same brightness curve
+    import folder; I = info(n); F = dict(facts(I['run']), run=I['run']); miss = 'the settings file of this run is gone'
+    if not F['settings'] or not os.path.exists(at(F['settings'])): raise ValueError('No average of the frames: ' + miss)
+    B, why = folder.beside(dict(kind='planet', source=n, level=b), q, P, json.load(open(at(F['settings']))), F)
+    if not B: raise ValueError('No average of the frames: ' + why)
+    return np.clip(B[0], 0, 1)
+def alike(n):          # names of the pictures that can be laid over this one
+    if 'moon:' in n: q = moonone(n); return [p['name'] for p in moons() if p['source'] == q['source'] and p['name'] != n]
+    q = one(n); k = lambda p: (lambda h: (h['NAXIS1'], h['NAXIS2'], round(math.log(max(float(h.get('PIXSCALE') or 1), 1e-9))*100)))(head(p['name'], reference(p))); a = k(q); o = []
+    for p in names():
+        try: b = k(p) if p['planet'] == q['planet'] and p['name'] != n else None
+        except (OSError, KeyError): b = None
+        if b and b[:2] == a[:2] and abs(b[2] - a[2]) <= 1: o.append(p['name'])
+    return o
 def picture(n, b, view='all'):
     if 'moon:' in n: return moonview(n, view)
     q = one(n)
-    if b not in q['levels'] or view not in ('all', 'even', 'odd', 'noise'): raise ValueError('There is no such picture')
+    if b not in q['levels'] or view not in ('all', 'even', 'odd', 'noise', 'average'): raise ValueError('There is no such picture')
     r = reference(q)
     with ONE: return _picture(n, b, view, (os.path.getmtime(fine(n, b)), os.path.getmtime(fine(n, r))))
 def contrast(n, b):          # table of contrast.py: size of the detail (arcsec), contrast kept, its error, plain stack, perfect telescope (%); green

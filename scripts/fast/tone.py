@@ -42,7 +42,7 @@ def step_detail(P, amount=1., rings=0., at=None):          # contrast on all siz
     if P.dist is None: return 'left unchanged: no dark sky beside the target'
     import post; amount = float(amount); R = float(P.dist.max()); good = detail.well(R/P.lod); Q = getattr(P, 'spots_', None)
     if at or Q is None: Q = post.rings(P, at); P.spots_ = None if at else Q          # satellites and shadows, their false rings: before anything is raised
-    P.ringed = post.ringless(P, Q, float(rings)) if Q and float(rings) else 'left unchanged: no satellites known in this picture'; front = [q for q in Q if q['here'] and q['core']]; cores = torch.zeros_like(P.v)          # spots on the planet: taken off, put back stronger, so that no ring grows around them
+    P.ringed = post.ringless(P, Q, float(rings)) if Q and float(rings) else 'left unchanged: no satellite in front of the planet or close beside it (satellites farther out are not touched by this step)'; front = [q for q in Q if q['here'] and q['core']]; cores = torch.zeros_like(P.v)          # spots on the planet: taken off, put back stronger, so that no ring grows around them
     for q in front:
         for i, c in enumerate(q['core'][1]): cores[(i, *q['core'][0])] += torch.as_tensor(c, device=P.v.device)
     P.v = P.v - cores; P.half = P.half - cores; P.deep = 1 + detail.DEEP*amount*good; P.raised = True; P.lift = 1 + amount*(detail.factor(.5) - 1); asked = amount; amount = amount*good; w = P.v.new_tensor(LUM)[:, None, None]; three = len(P.cols) == 3; light_ = lambda v: (gained(P, v)*w).sum(0) if three else v[0]; m, top = scale_(P); a, b = .5*m, math.asinh(top/(.5*m)); dist = P.edge_ if getattr(P, 'edge_', None) is not None else edged(P); on = dist > 0; y, x = torch.where(on); r = 4; H, W = on.shape

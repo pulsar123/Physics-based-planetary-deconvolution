@@ -204,9 +204,9 @@ def rings(P, at=None):          # false rings around satellites and their shadow
     return o
 def step_halo(P, amount=1., at=None):
     if getattr(P, 'raised', False):          # step detail took them out before it raised the contrast, so that they could not grow with it
-        return P.ringed or 'left unchanged: no satellites known in this picture'
+        return P.ringed or 'left unchanged: no satellite in front of the planet or close beside it (satellites farther out are not touched by this step)'
     S = rings(P, at)
-    if not S: return 'left unchanged: no satellites known in this picture'
+    if not S: return 'left unchanged: no satellite in front of the planet or close beside it (satellites farther out are not touched by this step)'
     return ringless(P, S, amount)
 def ringless(P, S, amount):
     old = P.v; n = P.v.clone()

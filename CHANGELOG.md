@@ -1,5 +1,25 @@
 # Change log
 
+## 2026-12-30, ninth part: the application after an independent review
+
+### Added
+- What is running stands at the top of every tab, with a *Stop* button, also after the page was loaded again.
+- **Picture** tab: a picture can be laid over the plain average of its frames.
+- All pictures have buttons for zoom, whole picture, 100 % and planet, and can be moved with the keys.
+- **Finish** tab: *Undo*, a filter for the list of pictures, and a note below a slider that has no effect on this picture.
+- **Captures** tab: a field for the path (Windows paths too), and warnings for captures of different targets, nights or cameras.
+- The address of the page remembers the tab.
+
+### Changed
+- Larger text, larger still on big screens. Buttons and messages that matter stay visible in small windows.
+- The sliders of the Finish tab keep their positions while a run uses the graphics card. The page asks before it drops sliders or an orientation that were not saved.
+- A run chosen in one tab is chosen in the others too.
+
+### Fixed
+- A failed or stopped run showed the finished picture of a later run of the same name, and did not say at which step it had ended.
+- **Picture** tab: the views of half the frames were moved and had another size when satellites had windows of their own.
+- The list of pictures to compare offered some that could not be compared.
+
 ## 2026-12-30, eighth part: wandering planets, real colors
 
 ### Added

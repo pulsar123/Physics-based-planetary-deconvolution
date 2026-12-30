@@ -27,8 +27,11 @@ def job(q):          # what the page asks for -> job for jobs.py
         st += [dict(name='render', title='Picture', args=[f('render.py'), '{solution}', budget, run], env={'SATS': env['SATS']} if 'SATS' in env else {})]
         st += [dict(name='final', title='Finished picture' + (f' {b} %' if ',' in budget else ''), args=[f('saturnfinal.py'), f'{run}:{b}'], env={'TARGET': s['planet']} if s['planet'] else {}) for b in budget.split(',')] + [dict(name='physics', title='Report', args=[f('physics.py'), run, f(s['file'])], optional=True)]
     return dict(run=run, settings=s['file'], test=test, planet=s['planet'], budgets=budget.split(','), values=q.get('values') or {}, steps=st)
-def outputs(i):          # finished pictures of a job
-    j = jobs.read(jobs.folder(i), 'job.json', {}); t = time.mktime(time.strptime(i[:15], '%Y%m%d-%H%M%S')); return [] if j.get('test') or not j else [b for b in j['budgets'] if os.path.exists(final(j, b)) and os.path.getmtime(final(j, b)) >= t]
+def outputs(i):          # finished pictures made by this job, not by a later run of the same name
+    j = jobs.read(jobs.folder(i), 'job.json', {}); s = jobs.state(i)
+    if j.get('test') or not j or j.get('kind', 'solve') not in ('solve', 'moon'): return []
+    when = lambda i: time.mktime(time.strptime(i[:15], '%Y%m%d-%H%M%S')); later = min((when(k) for k in os.listdir(jobs.DIR) if k > i and k[16:] == j['run'] and (jobs.read(os.path.join(jobs.DIR, k), 'job.json') or {}).get('kind', 'solve') in ('solve', 'moon')), default=1e12)
+    end = min(later, 1e12 if s['status'] in ('done', 'starting', 'running') else (s.get('ended') or 0) + 5); return [b for b in j['budgets'] if os.path.exists(final(j, b)) and when(i) <= os.path.getmtime(final(j, b)) <= end]
 def final(j, b): return MOON(j['run']) if b == 'moon' else os.path.join(ROOT, 'out', f'final_{j["planet"] + "_" if j["planet"] else ""}{j["run"]}_n{float(b):g}_asinh.png')
 MOON = lambda n: os.path.join(ROOT, 'out', f'final_moon_full_{n}_asinh.png')
 def moon(q):          # form of the Captures tab, target Moon -> job that runs moonchain.py from the raw frames to the picture; a run that was stopped goes on where it was
@@ -174,9 +177,12 @@ class H(BaseHTTPRequestHandler):
         u = urlsplit(s.path); q = dict(parse_qsl(u.query)); p = u.path
         if not s.allowed(): return s.out(403, b'only from this computer', 'text/plain')
         if p == '/': return s.file(os.path.join(HERE, 'app.html'), 'text/html; charset=utf-8')
+        if p == '/finish/': return s.file(os.path.join(HERE, 'finish.html'), 'text/html; charset=utf-8')
         if p.startswith('/finish/'): return s.proxy()
         if p == '/api/start': return s.out(200, dict(settings=settings(), params=params.P, jobs=jobs.all_()[:50]))
         if p == '/api/jobs': return s.out(200, jobs.all_()[:50])
+        if p == '/api/busy': return s.out(200, jobs.busy() or {})
+        if p == '/api/alike': return s.out(200, results.alike(q.get('name', '')))
         if p in ('/tabs.js', '/gallery.js', '/report.js'): return s.file(os.path.join(HERE, p[1:]), 'text/javascript; charset=utf-8')
         if p == '/api/pictures': return s.out(200, dict(pictures=sorted(results.names() + results.moons(), key=lambda q: -q['time']), runs=results.runs(), moons=[m['name'] for m in results.moons() if m['name'].startswith('moon:')]))
         if p == '/api/picture': return s.out(200, results.info(q.get('name', '')))
@@ -185,9 +191,9 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/sheet' and re.fullmatch(results.NAME, q.get('run', '')) and os.path.exists(os.path.join(ROOT, 'out', f'faint_{q["run"]}.png')): return s.file(os.path.join(ROOT, 'out', f'faint_{q["run"]}.png'), 'image/png')
         if p == '/api/report': return s.out(200, results.report(q.get('run', '')))
         if p == '/api/physics' and re.fullmatch(results.NAME, q.get('run', '')) and os.path.exists(os.path.join(ROOT, 'out', f'physics_{q["run"]}.png')): return s.file(os.path.join(ROOT, 'out', f'physics_{q["run"]}.png'), 'image/png')
-        if p == '/api/browse': return s.out(200, look.browse(q.get('folder', '')))
+        if p == '/api/browse': return s.out(200, look.browse(look.typed(q.get('folder', ''))))
         if p == '/api/tools': return s.out(200, tools())
-        if p == '/api/capture': return s.out(200, look.info(q.get('path', '')))
+        if p == '/api/capture': return s.out(200, look.info(look.typed(q.get('path', ''))))
         if p == '/api/about': return s.out(200, look.about(q.get('path', '')))
         if p == '/api/frame': return s.out(200, look.frame(q.get('path', ''), int(q.get('i', 0))), 'image/jpeg')
         if p == '/api/mean': return s.out(200, look.picture(q.get('path', ''), q.get('faint') == '1'), 'image/jpeg')
@@ -200,7 +206,7 @@ class H(BaseHTTPRequestHandler):
         if d and p in ('/api/made', '/api/beside'):          # what folder.py has written
             o = (jobs.read(d, 'job.json', {}).get('values') or {}).get('out', ''); n = os.path.basename(o).removesuffix('_result'); f = os.path.join(o, n + '_before_after.png')
             if p == '/api/beside' and os.path.exists(f): return s.file(f, 'image/png')
-            if p == '/api/made' and os.path.exists(os.path.join(o, 'README.txt')): return s.out(200, dict(folder=o, files=sorted([g, os.path.getsize(os.path.join(o, g))] for g in os.listdir(o)), text=open(os.path.join(o, 'README.txt')).read(), beside=os.path.exists(f)))
+            if p == '/api/made' and os.path.exists(os.path.join(o, 'README.txt')): return s.out(200, dict(folder=o, windows=look.windows(o), files=sorted([g, os.path.getsize(os.path.join(o, g))] for g in os.listdir(o)), text=open(os.path.join(o, 'README.txt')).read(), beside=os.path.exists(f)))
         if d and p == '/api/final' and q.get('budget') in outputs(q['id']): f = final(jobs.read(d, 'job.json'), q['budget']); return s.out(200, results.moonjpeg(f), 'image/jpeg') if q['budget'] == 'moon' else s.file(f, 'image/png')
         s.out(404, b'not found', 'text/plain')
     def post(s):
@@ -231,7 +237,7 @@ class H(BaseHTTPRequestHandler):
         s.out(404, b'not found', 'text/plain')
     def proxy(s, body=None):
         b = jobs.busy(); p = s.path[len('/finish'):]
-        if b and p.startswith(('/open', '/view', '/save')): return s.out(409 if p != '/save' else 400, f'"{b["run"]}" is running and needs the whole graphics card. The sliders work again when it has ended.'.encode(), 'text/plain; charset=utf-8')
+        if b: return s.out(423, f'"{b["run"]}" is running and needs the whole graphics card. The sliders work again when it has ended.'.encode(), 'text/plain; charset=utf-8')
         c = http.client.HTTPConnection('127.0.0.1', W.up(), timeout=600); c.request(s.command, p, body, {'Host': f'127.0.0.1:{W.port}', **({'Content-Type': 'application/json'} if body is not None else {})}); r = c.getresponse(); d = r.read(); s.out(r.status, d, r.headers.get('Content-Type', 'text/plain'), **({'X_Note': r.headers['X-Note']} if 'X-Note' in r.headers else {})); c.close()
     def events(s, i, d):          # everything the run has said so far, then what it says from now on
         s.send_response(200); s.send_header('Content-Type', 'text/event-stream'); s.send_header('Cache-Control', 'no-store'); s.send_header('Connection', 'close'); s.end_headers(); s.close_connection = True; at = dict(e=0, log=0); was = None; quiet = time.time()

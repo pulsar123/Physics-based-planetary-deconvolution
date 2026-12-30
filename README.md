@@ -80,14 +80,14 @@ set for example `CUDA_ARCH=sm_86`.
 Open `http://localhost:8765` in your browser. With WSL2 that is the browser of Windows; nothing has to be installed for it. Only the same computer can open the page, and nothing is sent anywhere.
 The tabs, from left to right:
 
-- **Captures** makes the settings file (step 1 below; the whole-frame Moon runs from here to its finished picture, 20 to 40 minutes). Choose the captures; the page shows their mean picture, single frames, exposure, time and light level. Fill in the telescope and whether the picture is mirrored,
+- **Captures** makes the settings file (step 1 below; the whole-frame Moon runs from here to its finished picture, 20 to 40 minutes). Choose the captures (or type a path; Windows paths work too); the page shows their mean picture, single frames, exposure, time and light level. Fill in the telescope and whether the picture is mirrored,
   press *Prepare*, and check the list of numbers that appears.
 - **Orientation** draws the calculated planet over the mean picture: outline, night side, rings, shadow of the globe on the rings, north, and satellites. Turn it with the mouse until it fits, or let the page measure scale and axis;
   *Save* writes both to the settings file and keeps a copy of the old one in `data/settings_old/`. Only needed if something looks wrong, or if the program could not find north.
 - **Solve** starts the steps 2 to 6 below with one button, and shows them while they run: every start of the global search with its misfit over time, all its parameters (start value and present value),
-  the wavefront of the telescope, the blur of a few frames, and the picture so far. A line at the top says how many starts agree and whether the misfit is still falling. *Quick test* runs the solution with 600 frames.
+  the wavefront of the telescope, the blur of a few frames, and the picture so far. A line at the top says how many starts agree and whether the misfit is still falling. *Quick test* runs the solution with 600 frames, usually in 3 to 10 minutes.
 - **Picture** compares finished pictures. A slider goes through the noise levels already calculated, all with the same brightness curve; more levels can be calculated from here. A divider lays two pictures over each other
-  (for example with and without the last correction of the telescope, step 3). You can look at the two halves of the frames separately, and at their difference, which is the noise. Below: measured noise, finest edge, and the contrast kept for each size of detail.
+  (for example with and without the last correction of the telescope, step 3), or a picture over the plain average of its frames. You can look at the two halves of the frames separately, and at their difference, which is the noise. Below: measured noise, finest edge, and the contrast kept for each size of detail.
   For the Moon, its last step (contrast) is done here.
 - **Satellites** shows the whole sensor with every known satellite at its predicted place, and a list: magnitude, signal to noise, found or too faint, and the faintest magnitude that would have been seen. The search can be started from here
   (positions come from JPL Horizons). A satellite with a sharp picture of its own can be switched off and on in the finished pictures.
@@ -95,7 +95,9 @@ The tabs, from left to right:
 - **Report** shows what the frames say about telescope, air, mount and camera, and what to change for the next recording. It also makes a result folder to keep or to give away: picture (PNG, TIFF, JPEG), linear data, the average of
   the frames beside the result, reports, and a text that explains the files (`folder.py`). An existing folder is never changed.
 
-A run goes on when the page or the application is closed; start the application again to watch it. Only one run at a time, and the sliders rest while it uses the graphics card. The logs are in `data/jobs/`.
+Every view of a picture has buttons for zoom, *Whole picture*, *100 %* and *Planet*; double click changes between the whole picture and 100 %. A run chosen in one tab is chosen in the others too.
+
+A run goes on when the page or the application is closed; start the application again to watch it. What is running stands at the top of every tab, with a *Stop* button. Only one run at a time, and the sliders rest while it uses the graphics card; they keep their positions. The logs are in `data/jobs/`.
 A run of the Moon that was stopped goes on where it was when it is started again with the same name and captures.
 Every step also works in the terminal, as before:
 
@@ -219,15 +221,16 @@ It works for planets in three colours. For the Moon use the Picture tab or the t
 | **Gamma** | 0.5-4, 2.2 | only with *Gamma*: shown brightness = brightness^(1/gamma). 1: linear, higher: dark areas brighter |
 | **Grain, %** | 0-3, 0 | fine random grain made by the computer: full strength in the bright parts, less in darker ones, none on the sky. 1.6 suits a strongly enlarged Jupiter. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information |
 | **Grain size, px** | 0.3-1.5, 0.45 | width of the grains |
-| **Compare** | off | divider in the picture: before on the left, after on the right. Drag it |
-| **Hold: before** | | shows the picture without any step while held |
-| **Whole picture** | | fits the picture into the page |
+| **Compare** (above the picture) | off | divider in the picture: before on the left, after on the right. Drag it |
+| **Hold: before** (above the picture) | | shows the picture without any step while held |
+| **Whole picture**, **100 %** (above the picture) | | fits the picture into the page; one pixel of the picture on one pixel of the screen |
+| **Undo** | | takes back the last change of a control (also Ctrl + Z) |
 | **Reset sliders** | | all controls back to their defaults |
 | File type | PNG 16 bit | PNG or TIFF with 16 bit (best for further editing), PNG 8 bit, JPEG 8 bit at quality 100. *And linear FITS*: also the data with linear brightness, after contrast, saturation and repairs. **For measuring**, use the file from before the post-processing, or set contrast to 0 and saturation to 1 |
 
 - **One slider back to its default:** double click or right click on it. Arrow keys move the slider used last. Text too small or too large: Ctrl + and Ctrl - of the browser.
-- **In the picture:** mouse wheel zooms, dragging moves.
-- The text below **Save** says what every step did, with numbers.
+- **In the picture:** mouse wheel zooms, dragging moves, double click changes between the whole picture and 100 %. Keys: + and -, 0, 1, arrows.
+- A note below a slider says when it has no effect on this picture, and why. The text below all sliders (*What the steps did*) says what every step did, with numbers.
 - The steps run in this order: color, contrast, saturation, repairs, satellites, brightness, grain. So the repairs also clean what the first ones made visible.
 - Contrast, color, saturation, satellites, brightness and grain are for the eye. Do not measure on such a picture.
 
