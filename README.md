@@ -71,6 +71,22 @@ keep the name `.venv`, with the dot: the commands below use it. If they still re
 newer, use `--python /usr/bin/python3` and install `python3-tk` with `apt`.) `build.sh` compiles for the GPU in the computer; for another one
 set for example `CUDA_ARCH=sm_86`. WSL2 shows the window by itself on Windows 11. On another computer without a screen, use the browser page (see below).
 
+### The application
+
+```bash
+.venv/bin/python scripts/fast/app.py
+```
+
+Open `http://localhost:8765` in your browser. With WSL2 that is the browser of Windows; nothing has to be installed for it. Only the same computer can open the page, and nothing is sent anywhere.
+Step 1 below (the settings file) is still done in the terminal. After that:
+
+- **Solve** starts the steps 2 to 6 below with one button, and shows them while they run: every start of the global search with its misfit over time, all its parameters (start value and present value),
+  the wavefront of the telescope, the blur of a few frames, and the picture so far. A line at the top says how many starts agree and whether the misfit is still falling. *Quick test* runs the solution with 600 frames.
+- **Finish** is the post-processing: the sliders of the window, and a divider with *before* on the left and *after* on the right.
+
+A run goes on when the page or the application is closed; start the application again to watch it. Only one run at a time, and the sliders rest while it uses the graphics card. The logs are in `data/jobs/`.
+Every step also works in the terminal, as before:
+
 ### Use
 
 Captures are raw frames, 8 to 16 bit, colour (Bayer) or mono: a SER file, a `.npy` file, a FITS cube, or a folder of single frames (PNG, TIFF, FITS). AVI and

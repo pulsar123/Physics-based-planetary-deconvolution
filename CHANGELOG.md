@@ -1,5 +1,15 @@
 # Change log
 
+## 2026-12-30, fourth part: one application
+
+### Added
+- **`app.py`**, a page in the browser with the tabs *Solve* and *Finish* (first part; settings, orientation, satellites and report will follow).
+- Solver runs can be watched while they work (`report.py`). Results do not change: with and without it they differ as much as two equal runs.
+- `jobs.py`: a run is independent of the page and can be stopped from it.
+
+### Changed
+- The browser page of `post.py` is new (`finish.html`): choice of the picture, quick preview while a slider moves, zoom and drag with the mouse, before/after divider.
+
 ## 2026-12-30, third part: edge of the disk
 
 ### Added

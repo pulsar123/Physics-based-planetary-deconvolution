@@ -5,7 +5,7 @@ contrast, odd ones as correlations between contrast and phase, so signs of coma 
   measure(...)   covariance of the observed fluctuations (tilt and flux removed per frame), its noise, and the basis of the significant combinations
   Model(...)     the same covariance predicted for given aberrations and seeing (Monte Carlo over wavefronts with fixed random numbers: a smooth, differentiable function)
   misfit         Kullback-Leibler distance between the two (nats per frame, 0 = perfect): a cheap objective for GLOBAL searches: multistart() (all starts together: Many, polish_many), cma(), anneal()"""
-import math, numpy as np, torch
+import report; import math, numpy as np, torch
 import memory, fmfbd as fm
 dev = 'cuda'; f32, f64, c64 = torch.float32, torch.float64, torch.complex64
 def normalise(h, kc, w, its=3, shift=False):
@@ -133,15 +133,17 @@ def polish_many(m, TH, its=60):          # polish() for every row of TH; the des
     q = Many(m); th = TH.detach().clone(); n, p = th.shape; f, g = q.grad(th); I = torch.eye(p, device=dev); H = (I*0.05)[None].repeat(n, 1, 1); d = torch.zeros_like(th); sl = torch.zeros(n, device=dev); a = torch.ones(n, device=dev); ls = torch.zeros(n, device=dev, dtype=torch.long); it = ls.clone(); run = torch.isfinite(f); ne = n
     def aim(i):                      # new direction of the descents i
         v = -(H[i] @ g[i][:, :, None])[:, :, 0]; mx = v.abs().amax(1); v = v*(1.5/mx.clamp(min=1e-30)).clamp(max=1)[:, None]; d[i] = v; sl[i] = (v*g[i]).sum(1); a[i] = 1.0; ls[i] = 0; run[i] = run[i] & (mx > 0) & (sl[i] <= -1e-7) & (it[i] < its)
-    aim(torch.arange(n, device=dev))
+    aim(torch.arange(n, device=dev)); report.descent(m, f, th, n)
     while bool(run.any()):
         i = torch.nonzero(run).ravel(); st = a[i][:, None]*d[i]; fn, gn = q.grad(th[i] + st); ne += len(i); ok = fn < f[i] + 1e-4*a[i]*sl[i]; j = i[~ok]; a[j] *= 0.35; ls[j] += 1; run[j] = ls[j] < 8; i, s, fn, gn = i[ok], st[ok], fn[ok], gn[ok]
         if not len(i): continue
-        y = gn - g[i]; ys = (y*s).sum(1); r = torch.where(ys > 1e-9, 1/ys.clamp(min=1e-9), torch.zeros_like(ys))[:, None, None]; V = I - r*(s[:, :, None]*y[:, None]); H[i] = V @ H[i] @ V.transpose(1, 2) + r*(s[:, :, None]*s[:, None]); dn = f[i] - fn; th[i] += s; f[i] = fn; g[i] = gn; it[i] += 1; run[i] = dn >= 1e-5; aim(i[dn >= 1e-5])
-    return th, f, ne
+        y = gn - g[i]; ys = (y*s).sum(1); r = torch.where(ys > 1e-9, 1/ys.clamp(min=1e-9), torch.zeros_like(ys))[:, None, None]; V = I - r*(s[:, :, None]*y[:, None]); H[i] = V @ H[i] @ V.transpose(1, 2) + r*(s[:, :, None]*s[:, None]); dn = f[i] - fn; th[i] += s; f[i] = fn; g[i] = gn; it[i] += 1; run[i] = dn >= 1e-5; aim(i[dn >= 1e-5]); report.descent(m, f, th, run.sum()) if report.DIR else None
+    report.descent(m, f, th, 0, last=True); return th, f, ne
 def polish_all(m, S, its=60, sub=None):          # list of starts -> [(misfit, end point)], in the same order
     if sub is None and Many.fits(m): th, f, ne = polish_many(m, torch.stack(S), its); m.ne = ne; return [(float(v), t) for v, t in zip(f, th)]
-    b = [polish(m, th, its, sub) for th in S]; m.ne = sum(q[2] for q in b); return [(q[1], q[0]) for q in b]
+    b = []
+    for i, th in enumerate(S): b.append(polish(m, th, its, sub)); report.descent(m, [q[1] for q in b], torch.stack([q[0] for q in b]), len(S) - 1 - i, last=i == len(S) - 1) if report.DIR else None
+    m.ne = sum(q[2] for q in b); return [(q[1], q[0]) for q in b]
 def distinct(b, stat, near=0.030, within=1.0):          # sorted [(misfit, start)] -> the different solutions [(misfit, start, how many starts found it)]; closer than 30 nm rms = the same
     K = []
     for f, th in b:

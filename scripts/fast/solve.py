@@ -19,7 +19,7 @@ if __name__ == '__main__' and int(os.environ.get('SATS', 1)):          # this pr
     sys.exit(r)
 import gc, copy, contextlib, json, time, types, math, numpy as np, torch
 sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/fast')
-import memory, rawio, camera, detector, zero, mfbd, image, fmfbd as fm, turb, airerror, aniso, motion, refraction, exchange, moons, speckle, provenance as prov; from fmfbd import dev; from detector import Detector
+import memory, rawio, camera, detector, zero, mfbd, image, fmfbd as fm, turb, airerror, aniso, motion, refraction, exchange, moons, speckle, report, provenance as prov; from fmfbd import dev; from detector import Detector
 f32 = torch.float32; E = os.environ
 def picture(ob, A, B, x0, lam, iters, sig2):         # best picture of one colour for the statistics A, B (image.solve: CUDA kernels); goes on from the state of the previous call of the same half
     if int(E.get('OLDPIC', 0)): return mfbd.solve_object_admm(ob, A.to(torch.complex128), B.double(), x0, lam, iters=iters, tol=0, sig2=sig2)
@@ -278,11 +278,12 @@ class Solve:
                 D = speckle.measure(c, c['o'], self.g, self.crop, gp, n=n, log=lambda *a: None)
                 if D is None: self.log(f'   {c["tag"]}: too faint, the turbulence cannot be seen in single frames'); continue
                 if src[k]: speckle.with_source(D, c, src[k][0], os_[k], self.g, gp, self.ost)
-                m = speckle.Model(os_[k], [D], self.tt.sd, M=1024); b, _ = speckle.multistart(m, ns, seed=k, its=40); nt = ns; one_ = lambda b: speckle.distinct(b, lambda th: torch.where(even & (float(m.split(th)[0][2]) < 0), -m.split(th)[0], m.split(th)[0]))
+                m = speckle.Model(os_[k], [D], self.tt.sd, M=1024); report.search(c['tag'], m); b, _ = speckle.multistart(m, ns, seed=k, its=40); nt = ns; one_ = lambda b: speckle.distinct(b, lambda th: torch.where(even & (float(m.split(th)[0][2]) < 0), -m.split(th)[0], m.split(th)[0]))
                 while not src[k] and not self.g.open and nt < 5*brute:          # enough starts?  only when one solution comes up again and again (5 times) and no other fits nearly as well
                     q_ = one_(b)
                     if q_[0][2] >= 5 and (len(q_) < 2 or q_[1][0] > q_[0][0] + 0.5): break
-                    b = sorted(b + speckle.multistart(m, brute, seed=k + 1000*(nt//brute), its=40)[0], key=lambda q: q[0]); nt += brute
+                    report.search(c['tag'], m); b = sorted(b + speckle.multistart(m, brute, seed=k + 1000*(nt//brute), its=40)[0], key=lambda q: q[0]); nt += brute
+                q_ = one_(b); report.emit('found', tag=c['tag'], starts=report.tried(), best=float(b[0][0]), agree=q_[0][2], second=float(q_[1][0]) if len(q_) > 1 else None, solutions=len(q_), first=report.physical(m, m.start()), now=report.physical(m, b[0][1])) if report.DIR else None; report.quiet()
                 fits.append((c, D, m, b, D['n']*D['p'])); self.log(f'   {c["tag"]}: {D["n"]} frames, {D["p"]} combinations, misfit after {nt} random starts ' + ' '.join(f'{q[0]:.2f}' for q in b[:4]) + f' .. {b[-1][0]:.2f} nats/frame')
                 if src[k]:              # does the source agree with the fluctuations of the target?  best fit with it against the fit without it, started at the same point
                     float(m.obj(b[0][1])); m0 = speckle.Model(os_[k], [{a: v for a, v in D.items() if a != 'src'}], self.tt.sd, M=1024); f0 = speckle.polish(m0, b[0][1][:m0.nth].clone(), 40)[1]; rest.append((D['src'][0].rest, b[0][0] - f0))
@@ -318,7 +319,7 @@ class Solve:
         out = one
         z0 = 0.                          # do the frames ask for any aberration at all?  In strong air (D/r0 above about 6) every answer fits the fluctuations about equally well: then the raw frames decide (contest)
         for (c, D, m, b, w), oe in zip(fits, os_): m2 = speckle.Model(oe, [D], self.tt.sd, M=3072, seed=4); m2.prior = m2.prior.clone(); m2.prior[:len(m2.js)] = 1e6; th = b[0][1].clone(); th[:len(m2.js)] = 0; z0 += w/W*float(speckle.polish(m2, th, 30)[1])
-        self.unsure = z0 - out[0][2] < UNSURE; self.log(f'   a perfect telescope fits {z0 - out[0][2]:.2f} nats/frame worse' + (': the fluctuations alone cannot tell' if self.unsure else ''))
+        report.emit('perfect', worse=float(z0 - out[0][2]), solutions=len(out)); self.unsure = z0 - out[0][2] < UNSURE; self.log(f'   a perfect telescope fits {z0 - out[0][2]:.2f} nats/frame worse' + (': the fluctuations alone cannot tell' if self.unsure else ''))
         self.own = []
         if self.g.open or self.unsure:                  # best fit of every capture on its own: candidates of contest()
             for (c, D, m, b, w), oe in zip(fits, os_): m2 = speckle.Model(oe, [D], self.tt.sd, M=3072, seed=4); f, th = speckle.polish_all(m2, [b[0][1]], 30)[0]; self.own.append((f'{c["tag"]} alone', up(m2.split(th)[0])))
@@ -405,7 +406,7 @@ class Solve:
         if verbose: self.log(f'      smoothness strength that predicts the other half best: {math.exp(u):.3f} (used in the solver: {self.lamo:.3f}); halves apart by {float(d[0]):+.2f} {float(d[1]):+.2f} px')
         return self.lamo
     def trial(self, q, use, nsub=256, rounds=8):         # how well does a start explain a few raw frames?  Not shorter: after 2 rounds a wrong one can still lead (Jupiter, C11: 5-7 nats/frame ahead, 12 behind once the picture had settled)
-        use(q); lg = self.log; self.log = lambda *a: None; g_ = self.gen.get_state(); self.learn(nsub, rounds, hold=True); v = sum(s.nll + s.prior + s.logd for s in self.sols)/2; self.log = lg; self.gen.set_state(g_); self.S = self.sols = self.x = None; self.AB = [None, None]; [c.pop(k, None) for c in self.caps for k in ('maps', 'lamt', 'U0', 'tr', 'sd0', 'r0x', 'r0x0', 'oe', 'fast', 'slow', 'r0h')]; self.ob[0]._admm = self.ob[1]._admm = None; torch.cuda.empty_cache(); return v
+        report.stage('trial', 'Competing solutions tried on raw frames'); use(q); lg = self.log; self.log = lambda *a: None; g_ = self.gen.get_state(); self.learn(nsub, rounds, hold=True); v = sum(s.nll + s.prior + s.logd for s in self.sols)/2; self.log = lg; self.gen.set_state(g_); self.S = self.sols = self.x = None; self.AB = [None, None]; [c.pop(k, None) for c in self.caps for k in ('maps', 'lamt', 'U0', 'tr', 'sd0', 'r0x', 'r0x0', 'oe', 'fast', 'slow', 'r0h')]; self.ob[0]._admm = self.ob[1]._admm = None; torch.cuda.empty_cache(); return v
     def learn(self, nsub=1024, rounds=8, hold=False):
         """learning stage on a subset: per half its own object; shared: static aberration, turbulence spectra, r0, halo, static map of every capture"""
         g = self.g; t0 = time.time(); S = [[self.session(c, self.segments(c, h, nsub), h) for c in self.caps] for h in (0, 1)]
@@ -441,7 +442,7 @@ class Solve:
             if rd in (3, 5) and not hold:                                                  # seeing from the learned spectra (orders 3-5) -> prior shape and halo
                 js = [j for j, q in enumerate(sols[0].ord) if q in (3, 4, 5)]; v = torch.stack([(c['lamt'].mean(0)[js]/self.tt.sd[js]**2).mean() for c in self.caps[:1]]).mean(); self.r0 = float(self.r0*v**(-3/5)); self.set_turb()
                 for h in (0, 1): sols[h].T = g.box*self.ost*g.band; sols[h].sd = self.sd
-            self.log(f'round {rd}: objective/frame ' + ' '.join(f'{v:.1f}' for v in o_) + '  s (nm): ' + ' '.join(f'Z{j} {float(self.o.dec(self.stat)[j - 2])*1e3:+.1f}' for j in (4, 5, 6, 7, 8, 9, 10, 11)) + f'  r0 {self.r0*100:.2f} cm   [{time.time() - t1:.1f}s: ' + ' '.join(f'{k} {(sols[0].tm.get(k, 0) + sols[1].tm.get(k, 0)):.1f}' for k in sols[0].tm) + ']'); self.log('      ' + '  '.join(f'{t}: nll {a:.0f} flux {b:.3f}' for t, a, b, _ in self.per[0])); [q.tm.clear() for q in sols]
+            report.round_(self, 'learn', rd, rounds, [q.nll for q in sols], frames=sum(s.n for q in S for s in q)); self.log(f'round {rd}: objective/frame ' + ' '.join(f'{v:.1f}' for v in o_) + '  s (nm): ' + ' '.join(f'Z{j} {float(self.o.dec(self.stat)[j - 2])*1e3:+.1f}' for j in (4, 5, 6, 7, 8, 9, 10, 11)) + f'  r0 {self.r0*100:.2f} cm   [{time.time() - t1:.1f}s: ' + ' '.join(f'{k} {(sols[0].tm.get(k, 0) + sols[1].tm.get(k, 0)):.1f}' for k in sols[0].tm) + ']'); self.log('      ' + '  '.join(f'{t}: nll {a:.0f} flux {b:.3f}' for t, a, b, _ in self.per[0])); [q.tm.clear() for q in sols]
         self.S, self.sols = S, sols; return self
     def held(self, c): return bool(self.cfg.get('night') or self.cfg.get('disk')) and (self.cfg.get('night') or {}).get('hold', True) and self.slow(c)          # exposures much longer than the coherence time, telescope and air known from a faster capture of the same night
     def outline(self, k, S):       # small planet of known apparent size, slow exposures: telescope and air from the mean of all frames (outline.py)
@@ -593,7 +594,7 @@ class Solve:
             self.share()
             if not all(c.get('known') for c in self.caps) and (rd in (1, 3, 5, 8) or rd % 6 == 5 or (long and rd > 1 and rd % 2)): old = [self.totals(h) for h in (0, 1)]; (self.halo(AB, lam, verbose=True) if long and rd > 1 else None); self.seeing(768 if rd + 6 < rounds else 4096, verbose=rd in (4, rounds - 1) or rd % 18 == 17); self.carry(old, AB)          # the last one stays for all frames: averaged over more wavefronts
             if probe and (rd % 5 == 4 or rd == rounds - 1): probe(self, rd, AB)
-            self.fit = float(o_[0] + o_[1])/2
+            self.fit = float(o_[0] + o_[1])/2; report.round_(self, 'sample', rd, rounds, o_, acceptance=[float(v) for v in self.sols[0].acc.values()], frames=sum(s.n for q in self.S for s in q))
             if rd % 5 == 4 or rd == rounds - 1: self.log(f'sampling round {rd}: nll {o_[0]:.1f} {o_[1]:.1f}  acceptance ' + ' '.join(f'{v:.2f}' for v in self.sols[0].acc.values()) + '  ' + '  '.join(f'{c["tag"]}: r0 {c.get("r0", 0)*100:.2f} Z4 {float(self.o.dec(c["stat"])[2])*1e3:+.0f} Z7 {float(self.o.dec(c["stat"])[5])*1e3:+.0f} Z8 {float(self.o.dec(c["stat"])[6])*1e3:+.0f} warp {float(self.gp_rms(c)):.2f}' for c in self.caps) + f'  geometry {self.bend(self.sols[0], 0):.2f} px   [{time.time() - t1:.1f}s]')
         self.AB = AB; [self.log(f'sampling stage {time.time() - t0:.0f}s: ' + ' '.join(f'{k} {v:.1f}' for k, v in q.tm.items())) for q in self.sols[:1]]; return self
     MERR = int(E.get('MODELERR', 1))
@@ -664,7 +665,7 @@ class Solve:
             if probe: probe(self, r)
             if r == 0 and self.slotAB: gone += memory.balance(work); self.sense(lam)
             if r == 0 and self.slotAB and not self.seen(): self.crossing(lam); self.addmoons(lam); X = [self.x[h].float() for h in (0, 1)]          # early: faint light on a dark sky is partly cut off by the camera, every round with the moon in its place brings it nearer to its true strength
-            self.log(f'all-frame round {r}: nll {o_[0]:.1f} {o_[1]:.1f}  ' + '  '.join(f'{c["tag"]}: Z4 {float(self.o.dec(c["stat"])[2])*1e3:+.0f} Z8 {float(self.o.dec(c["stat"])[6])*1e3:+.0f} layer r0 {self.gp.r0(c["av"])*100:.1f}' for c in self.caps if 'stat' in c and hasattr(self.gp, 'r0')) + f'  geometry {self.bend(self.sols[0], 0):.2f} px' + f'   [{time.time() - t1:.0f}s]')
+            report.round_(self, 'all', r, rounds, o_, acceptance=[float(v) for v in self.sols[0].acc.values()], frames=sum(s.n for q in S for s in q)); self.log(f'all-frame round {r}: nll {o_[0]:.1f} {o_[1]:.1f}  ' + '  '.join(f'{c["tag"]}: Z4 {float(self.o.dec(c["stat"])[2])*1e3:+.0f} Z8 {float(self.o.dec(c["stat"])[6])*1e3:+.0f} layer r0 {self.gp.r0(c["av"])*100:.1f}' for c in self.caps if 'stat' in c and hasattr(self.gp, 'r0')) + f'  geometry {self.bend(self.sols[0], 0):.2f} px' + f'   [{time.time() - t1:.0f}s]')
         self.log(f'   GPU memory: a half round needed {work/1e9:.2f} GB' + (f', {gone} blocks of frames had to leave the card' if gone else '')); gone += memory.balance(work)
         if self.slotAB:
             if getattr(self, 'doubt', False): self.cfg['derotate'] = self.asked; self.turning(); self.log('   the trial of the rotation was not clear; once more with the final wavefronts:'); self.sense(lam)          # the first trial comes early (all later rounds profit), when the blur is not known best yet
@@ -733,7 +734,7 @@ class Solve:
                             if at is None or abs(p - at).max() > .05: at = p; sol.move = self.moves[h].displaced(at); sol.move = sol.move if turns else sol.move.still(); self.log(f'channel {ch}: lies {at[0]:+.2f} {at[1]:+.2f} px (y, x) beside green')
                         chg = 100*float((x - xo).pow(2).mean().sqrt()/x.pow(2).mean().sqrt()); work = max(work, memory.used())
                     X.append(x); mv_.append(sol.move); self.log(f'   {sol.lot()} frames at a time, {4e-6*sol.FIELDS*g.Hf*g.Wf:.0f} MB each (measured)') if h == 0 else None; self.log(f'channel {ch} half {h}: ' + (f'{len(s0.draws)} draws per frame, distortion left (px^2, y x) ' + ' '.join(f'{s.vw_[0]:.2f},{s.vw_[1]:.2f}' for s in SC[h]) + '; ' if getattr(s0, 'vw_', None) else '') + ('wanders against green by (px rms, y x) ' + ' '.join('{:.3f},{:.3f}'.format(*s.wandered[0]) for s in SC[h] if getattr(s, 'wandered', None)) + ' (error of a slot {:.3f},{:.3f}); '.format(*s0.wandered[1]) if getattr(s0, 'wandered', None) else '') + 'nll (last shift y x, log flux) ' + '  '.join(msg) + f'   last change of the image {chg:.2f} %   [{time.time() - t1:.0f}s]')
-                self.col[ch] = dict(x=X, stats=st, sig2=SC[0][0].sig2, slots=sl, moves=mv_, ob=ob); (self.settle(self.col[ch], lam=lam, even=True) if sl else None)
+                report.emit('colour', channel=ch, change=float(chg)); self.col[ch] = dict(x=X, stats=st, sig2=SC[0][0].sig2, slots=sl, moves=mv_, ob=ob); (self.settle(self.col[ch], lam=lam, even=True) if sl else None)
                 if not turns or not sl or not mv_[0].maps or self.shows(ch, lam): break
             del SC, as0; torch.cuda.empty_cache()
         zero.now = [1]; memory.SHARE[0] = None; self.log(f'colour stage {time.time() - t0:.0f}s'); return self
@@ -773,14 +774,14 @@ if __name__ == '__main__':
     t0 = time.time(); memory.limit()
     cf = sys.argv[1]; cfg = json.load(open(cf)); files, syn = prov.captures(cfg['captures'], cf, cfg.get('seeing_capture')); prov.guard(files, cfg, syn); cfg = json.load(open(cf)); label = ('twin_' if syn and not sys.argv[2].startswith('tw') else '') + sys.argv[2]; print('inputs: ' + prov.S['kind']); P = Solve(cfg, log=lambda *a: print(*a, flush=True)); half = f'data/state_{label}.pt'; back = bool(int(E.get('RESUME', 0))) and os.path.exists(half)          # RESUME=1: a run that was interrupted after the sampling stage goes on from there
     if back: prov.guard({half: 'state of this run after the sampling stage'}, json.load(open(cf)), syn); P.restore(half)
-    else: P.startup(); (P.contest() if (P.g.open or getattr(P, 'unsure', False)) and getattr(P, 'own', None) and int(E.get('CONTEST', 1)) else None); P.learn(int(E.get('SUB', 512)), int(E.get('ROUNDS', 3)), hold=True)
-    if int(E.get('POST', 20)) and not back: P.sample(int(E.get('POST', 20)), int(E.get('BURN', 1000)), float(E['LAMS']) if E.get('LAMS') else None); P.dump(half)
+    else: report.stage('search', 'Global search for the telescope and the air'); P.startup(); (P.contest() if (P.g.open or getattr(P, 'unsure', False)) and getattr(P, 'own', None) and int(E.get('CONTEST', 1)) else None); report.stage('learn', 'First picture from a few frames'); P.learn(int(E.get('SUB', 512)), int(E.get('ROUNDS', 3)), hold=True)
+    if int(E.get('POST', 20)) and not back: report.stage('sample', 'Sampling: wavefronts of a few frames'); P.sample(int(E.get('POST', 20)), int(E.get('BURN', 1000)), float(E['LAMS']) if E.get('LAMS') else None); P.dump(half)
     memory.GOON[0] = True          # from here on a run that does not fit goes on by itself from the saved state
     if int(E.get('FULL', 1)):
-        fm.Solver.timing = bool(int(E.get('TIMING', 0))); P.whole(lam=float(E['LAMS']) if E.get('LAMS') else None, nmax=int(E['NMAX']) if E.get('NMAX') else None)
-        if int(E.get('COLOUR', 1)) and not P.mono: P.colours(lam=float(E['LAMS']) if E.get('LAMS') else None)
+        report.stage('all', 'All frames, green light'); fm.Solver.timing = bool(int(E.get('TIMING', 0))); P.whole(lam=float(E['LAMS']) if E.get('LAMS') else None, nmax=int(E['NMAX']) if E.get('NMAX') else None)
+        if int(E.get('COLOUR', 1)) and not P.mono: report.stage('colour', 'Red and blue light'); P.colours(lam=float(E['LAMS']) if E.get('LAMS') else None)
     if E.get('DUMP'): P.dump(E['DUMP'])
-    P.save(label)
+    report.stage('save', 'Saving, advice for the next night'); P.save(label)
     whole_ = P.g.open; del P; import gc; gc.collect(); memory.quiet()          # what follows reads the file: the card is free for it
     if not whole_ and int(E.get('ADVICE', 1)):
         try: import advise; advise.run(label, json.load(open(cf)), log=lambda *a: print(*a, flush=True))

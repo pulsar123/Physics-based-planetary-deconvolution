@@ -1,30 +1,8 @@
-"""gui: what both slider windows of post.py share (Engine), and the one in the browser of this computer.   post.py NAME browser      (env PORT, default 8765; stop with Ctrl-C)      Desktop window: window.py
+"""gui: what both slider windows of post.py share (Engine), and the one in the browser of this computer.   post.py NAME browser      (env PORT, default 8765; stop with Ctrl-C)      Desktop window: window.py.  The same page is the Finish tab of the application (app.py)
 Every slider shows its effect at once on the real picture; "Save" runs the same steps through post.py and writes the same files with a recipe, so a result can be repeated without the window.
 Only this computer can open it (127.0.0.1); nothing is sent anywhere.  Order of the steps: colours, contrast, saturation, repairs, display"""
 import os, json, time, threading, numpy as np, torch, cv2; from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; import tone, ringcolor, onefile; from astropy.io import fits
-PAGE = r'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Post-processing</title><style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:#141414;color:#e6e4df;display:grid;grid-template-columns:320px 1fr;height:100vh}
-aside{padding:16px;overflow:auto;border-right:1px solid #333}h1{font-size:16px;margin:0 0 2px}h2{font-size:13px;margin:18px 0 6px;color:#e6e4df}p,output,small{color:#a9a69e;margin:0}label{display:grid;grid-template-columns:1fr auto;margin:8px 0 0}label input[type=range]{grid-column:1/3;width:100%;accent-color:#6ea8e8}
-select,button,input[type=text]{font:inherit;color:inherit;background:#242424;border:1px solid #444;border-radius:6px;padding:6px 10px;width:100%}button{cursor:pointer;margin-top:8px}button.main{background:#2a5d96;border-color:#2a5d96}:focus-visible{outline:2px solid #6ea8e8;outline-offset:2px}
-main{overflow:auto;background:#000;position:relative}img{display:block;transform-origin:0 0;image-rendering:auto}#note{position:sticky;left:0;top:0;padding:6px 10px;background:#000b;color:#e6e4df;width:max-content;max-width:100%}#msg{white-space:pre-wrap;margin-top:10px;overflow-wrap:anywhere}
-@media(max-width:800px){body{grid-template-columns:1fr;grid-template-rows:55vh auto;height:auto}main{order:-1}aside{border:0}}</style>
-<aside><h1 id="name"></h1>
-<h2>Contrast</h2><label>Contrast, all sizes <output></output><input type="range" id="detail" min="0" max="1.5" step=".05" value="1"></label>
-<h2>Color</h2><select id="color" aria-label="Color reference"><option value="start">Colors of the finished picture</option><option value="published">Published color of the planet</option><option value="average">White balance over the averaged planet</option><option value="camera">White of the camera</option></select>
-<label>Saturation <output></output><input type="range" id="saturation" min="0" max="5" step=".05" value="2"></label><label>Color noise allowed <output></output><input type="range" id="noise" min=".1" max="2" step=".05" value="1"></label>
-<h2>Repairs</h2><label>Remove ringing <output></output><input type="range" id="ringing" min="0" max="1" step=".05" value="1"></label><label>Remove rings around satellites <output></output><input type="range" id="halo" min="0" max="1" step=".05" value="1"></label><label>Rebuild falloff at the limb <output></output><input type="range" id="limb" min="0" max="1" step=".05" value="0"></label><label>Width of the zone at the limb <output></output><input type="range" id="width" min=".4" max="3" step=".1" value="1"></label><label>Soften the edge <output></output><input type="range" id="edge" min="0" max="2" step=".05" value="1"></label>
-<h2>Satellites</h2><label>Brightness, evened out <output></output><input type="range" id="moons" min="0" max="1" step=".02" value="0"></label><p id="found"></p>
-<h2>Brightness</h2><select id="curve" aria-label="Brightness curve"><option value="asinh">Asinh curve</option><option value="gamma">Gamma</option></select><label>Gamma <output></output><input type="range" id="gamma" min=".5" max="4" step=".05" value="2.2"></label>
-<h2>Dithering</h2><label>Grain, % <output></output><input type="range" id="grain" min="0" max="3" step=".05" value="0"></label><label>Grain size, px <output></output><input type="range" id="size" min=".3" max="1.5" step=".05" value=".45"></label>
-<h2>View</h2><label>Zoom <output></output><input type="range" id="zoom" min=".5" max="4" step=".25" value="1"></label><button id="before">Hold to see before</button><button id="reset">Reset</button>
-<h2>Save</h2><input type="text" id="save" aria-label="Name of the result" maxlength="60"><select id="image" aria-label="File type"><option value="png16">PNG, 16 bit</option><option value="png8">PNG, 8 bit</option><option value="tif16">TIFF, 16 bit</option><option value="png16+fits">PNG, 16 bit, and linear FITS</option><option value="jpg">JPEG 100 %, 8 bit</option></select><button class="main" id="go">Save</button><p id="msg" role="status"></p></aside><main><div id="note"></div><img id="pic" alt="Preview of the picture"></main>
-<script>const $=i=>document.getElementById(i),I=["detail","ringing","halo","limb","width","edge","color","saturation","noise","moons","curve","gamma","grain","size"],first={};let busy=false,again=false,old=false;
-const val=()=>Object.fromEntries(I.map(i=>[i,$(i).value]));const texts=()=>{document.querySelectorAll("label").forEach(l=>l.querySelector("output").textContent=(i=>(+i.value).toFixed(2))(l.querySelector("input")));$("gamma").disabled=$("curve").value!="gamma";$("width").disabled=+$("limb").value==0};
-async function draw(){if(busy){again=true;return}busy=true;try{do{again=false;const r=await fetch("/view?"+new URLSearchParams({...val(),old:old?1:0}));if(!r.ok)throw Error(await r.text());const t=JSON.parse(decodeURIComponent(r.headers.get("X-Note")));const u=URL.createObjectURL(await r.blob()),p=$("pic"),o=p.src;p.onload=()=>{size();if(o)URL.revokeObjectURL(o)};p.src=u;$("note").textContent=t.note;if(!old)$("msg").textContent=t.text}while(again)}catch(e){$("msg").textContent="Preview failed: "+e.message}busy=false}
-const size=()=>{const p=$("pic");p.style.width=p.naturalWidth*$("zoom").value+"px"};I.forEach(i=>{first[i]=$(i).value;$(i).addEventListener("input",()=>{texts();draw()})});$("zoom").addEventListener("input",()=>{texts();size()});
-const hold=b=>{if(old!=b){old=b;draw()}};$("before").addEventListener("pointerdown",()=>hold(true));["pointerup","pointerleave","pointercancel","blur"].forEach(e=>$("before").addEventListener(e,()=>hold(false)));$("before").addEventListener("keydown",e=>{if(e.key==" "||e.key=="Enter")hold(true)});$("before").addEventListener("keyup",()=>hold(false));
-document.querySelectorAll("input[type=range]").forEach(i=>{const d=i.value,f=e=>{e.preventDefault();i.value=d;i.dispatchEvent(new Event("input"))};i.addEventListener("dblclick",f);i.addEventListener("contextmenu",f)});$("reset").onclick=()=>{I.forEach(i=>$(i).value=first[i]);texts();draw()};$("go").onclick=async()=>{$("go").disabled=true;$("msg").textContent="Saving...";try{const send=o=>fetch("/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...val(),name:$("save").value,image:$("image").value,over:o})});let r=await send(false);if(r.status==409){if(!confirm(await r.text())){$("msg").textContent="Not saved.";$("go").disabled=false;return}r=await send(true)}$("msg").textContent=await r.text()}catch(e){$("msg").textContent="Not saved: "+e.message}$("go").disabled=false};
-fetch("/info").then(r=>r.json()).then(t=>{$("name").textContent=t.name;$("save").value=t.save;if(t.rings)$("color").querySelector('[value=published]').textContent="Published color, globe and rings";$("found").textContent=t.found?t.found+" found":"None found beside the target";$("moons").disabled=!t.found;for(const o of [...$("color").options])if(t.colors.indexOf(o.value)<0)o.remove();if(t.colors.length<2)["color","saturation","noise"].forEach(i=>$(i).disabled=true);texts();draw()})</script></html>'''
+PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'finish.html')          # the page; the application (app.py) shows the same one in its Finish tab
 def steps(q):          # sliders -> steps of post.py, in the order in which they are done
     f = lambda k, d=0.: float(q.get(k, d)); o = []
     if q['color'] in ('published', 'average', 'camera'): o.append(('color', dict(to=q['color'])))
@@ -143,27 +121,54 @@ def sliders(recipe):          # -> source, slider values, what has no slider
         rest += [f'{n} {k}={x}' for k, x in a.items()]
     return d['source'], v, rest
 def tone_tag(q): return f"gamma{float(q['gamma']):g}" if q['curve'] == 'gamma' else 'asinh'
-def serve(P):
-    E = Engine(P); port = int(os.environ.get('PORT', 8765)); hosts = (f'127.0.0.1:{port}', f'localhost:{port}')
+def serve(P=None, port=None):          # P: picture that is open at the start; port: asked for by app.py, which ends this process by closing its standard input
+    import sys; inside = port is not None; port = port or int(os.environ.get('PORT', 8765)); hosts = (f'127.0.0.1:{port}', f'localhost:{port}'); B = dict(E=Engine(P) if P else None); turn = threading.Lock()
+    def open_(n, b):          # the picture before is given up first: two do not fit on a small card
+        import post
+        with turn:
+            if (n, b) not in [(a[0], a[1]) for a in available()] and which(n) is None: raise ValueError('This picture is no longer there')
+            B['E'] = None; free(); torch.set_grad_enabled(False); B['E'] = Engine(post.Planet(n, float(b)))
+    def info():
+        if not B['E']: return {}
+        i = B['E'].info(); r = B.get('recipe'); return dict(i, values=sliders(r)[1] if r else None, left=sliders(r)[2] if r else [])
     class H(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
         def log_message(s, *a): pass
         def send(s, code, body, kind, **h):
             s.send_response(code); s.send_header('Content-Type', kind); s.send_header('Content-Length', str(len(body))); s.send_header('Cache-Control', 'no-store'); [s.send_header(k.replace('_', '-'), v) for k, v in h.items()]; s.end_headers(); s.wfile.write(body)
+        def say(s, code, t): s.send(code, t.encode(), 'text/plain; charset=utf-8')
+        def ok(s): o = s.headers.get('Origin'); return s.headers.get('Host') in hosts and (o is None or o in ['http://' + q for q in hosts])
         def do_GET(s):
             from urllib.parse import urlsplit, parse_qsl, quote; u = urlsplit(s.path); q = dict(parse_qsl(u.query))
-            if s.headers.get('Host') not in hosts: return s.send(403, b'only from this computer', 'text/plain')
+            if not s.ok(): return s.say(403, 'only from this computer')
             try:
-                if u.path == '/': s.send(200, PAGE.encode(), 'text/html; charset=utf-8')
-                elif u.path == '/info': s.send(200, json.dumps(E.info()).encode(), 'application/json')
-                elif u.path == '/view': p, note, t = E.view(q); s.send(200, cv2.imencode('.png', p[..., ::-1], [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes(), 'image/png', X_Note=quote(json.dumps(dict(note=note, text=t))))
-                else: s.send(404, b'not found', 'text/plain')
-            except (BrokenPipeError, ConnectionResetError): pass
-            except Exception as e: s.send(500, f'{type(e).__name__}: {e}'.encode(), 'text/plain; charset=utf-8')
+                if u.path == '/': s.send(200, open(PAGE, 'rb').read(), 'text/html; charset=utf-8')
+                elif u.path == '/list': s.send(200, json.dumps([dict(name=n, budget=b, time=t, recipe=bool(r)) for n, b, t, r in available()]).encode(), 'application/json')
+                elif u.path == '/info': s.send(200, json.dumps(info()).encode(), 'application/json')
+                elif u.path == '/view':          # quick=1: at once a near picture (JPEG); the page asks for the exact one (PNG, no loss) when the slider rests
+                    E = B['E']
+                    if not E: return s.say(400, 'No picture is open')
+                    quick = q.pop('quick', '') == '1' and not E.ready(q); p, note, t = E.view(q, quick); f, o = ('.jpg', [cv2.IMWRITE_JPEG_QUALITY, 92]) if quick else ('.png', [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                    s.send(200, cv2.imencode(f, p[..., ::-1], o)[1].tobytes(), 'image/jpeg' if quick else 'image/png', X_Note=quote(json.dumps(dict(note=note, text=t, exact=not quick))))
+                else: s.say(404, 'not found')
+            except (BrokenPipeError, ConnectionResetError): s.close_connection = True
+            except Exception as e: s.say(500, f'{type(e).__name__}: {e}')
         def do_POST(s):
-            if s.headers.get('Host') not in hosts or s.path != '/save' or s.headers.get('Content-Type') != 'application/json': return s.send(403, b'refused', 'text/plain')
+            n = int(s.headers.get('Content-Length') or 0)
+            if not s.ok() or n > 10000 or s.headers.get('Content-Type') != 'application/json': s.close_connection = True; return s.say(403, 'refused')
             try:
-                q = json.loads(s.rfile.read(min(int(s.headers['Content-Length']), 10000))); ok, m = E.save(q, q['name'], q.get('image', 'png16'), q.get('over') is True); s.send(200 if ok else 409 if ok is None else 400, m.encode(), 'text/plain; charset=utf-8')
-            except Exception as e: s.send(500, f'Not saved: {type(e).__name__}: {e}'.encode(), 'text/plain; charset=utf-8')
-    S = ThreadingHTTPServer(('127.0.0.1', port), H); print(f'open http://127.0.0.1:{port} in the browser   (Ctrl-C ends it)', flush=True)
+                q = json.loads(s.rfile.read(n))
+                if s.path == '/open':
+                    r = next((a for a in available() if a[0] == q['name'] and a[1] == q['budget']), None)
+                    if not r: return s.say(400, 'This picture is no longer there')
+                    src = sliders(r[3])[0] if r[3] else r[0]; open_(src, r[1]); B['recipe'] = r[3]; s.send(200, json.dumps(info()).encode(), 'application/json')
+                elif s.path == '/save' and B['E']: ok, m = B['E'].save(q, q['name'], q.get('image', 'png16'), q.get('over') is True); s.say(200 if ok else 409 if ok is None else 400, m)
+                else: s.say(400, 'No picture is open')
+            except Exception as e: s.say(500, f'{type(e).__name__}: {e}')
+    S = ThreadingHTTPServer(('127.0.0.1', port), H); S.daemon_threads = True
+    if inside: threading.Thread(target=lambda: (sys.stdin.buffer.read(), os._exit(0)), daemon=True).start()
+    else: print(f'open http://localhost:{port} in the browser   (Ctrl-C ends it)', flush=True)
     try: S.serve_forever()
     except KeyboardInterrupt: print('ended')
+if __name__ == '__main__':          # started by app.py:  gui.py PORT
+    import sys; len(sys.argv) == 2 and sys.argv[1].isdigit() or sys.exit(__doc__); torch.set_grad_enabled(False); serve(port=int(sys.argv[1]))

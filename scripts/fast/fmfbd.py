@@ -10,7 +10,7 @@ One frame costs ~0.1-0.3 ms per round instead of ~7 ms, because the per-frame wa
   4. Statistics A = sum conj(H_i) Y'_i, B = sum |H_i|^2 for the object step, as in mfbd.py (same normalisation).
 The pupil carries a FIXED part: central obstruction and a static aberration s (nm OPD, common to all frames), which is estimated from the frames.
 Units: px = sensor pixels, k = cycles/px, OPD in um."""
-import os, math, time, ctypes, numpy as np, torch
+import report; import os, math, time, ctypes, numpy as np, torch
 import memory
 from concurrent.futures import ThreadPoolExecutor
 import rawio
@@ -589,6 +589,7 @@ class Solver:
             A = torch.zeros(g.Hh, g.qc, dtype=torch.complex128, device=dev); B_ = torch.zeros(g.Hh, g.qc, dtype=torch.float64, device=dev); m2 = 0; ns = 0
             gs = memory.fit(gsb)
             for a in range(0, len(segall), gs):
+                report.progress(a, len(segall), s.tag)
                 seg = segall[a:a + gs]; fl = seg.reshape(-1); eb = self.lot(); z = torch.cat([self.estep(s, Xq, fl[j:j + eb], wits)[1] for j in range(0, len(fl), eb)]); t0 = self.tick('E-step', t0)
                 if search:
                     C_, L_ = [s.c[fl].view(1, len(seg), T, -1)], [s.lf[fl].view(1, len(seg), T)]
@@ -656,6 +657,7 @@ class Solver:
             A = torch.zeros(g.Hh, g.qc, dtype=torch.complex128, device=dev); B_ = torch.zeros(g.Hh, g.qc, dtype=torch.float64, device=dev); m2 = 0; ns = 0; ac = 0; nl1 = 0.0
             gs = memory.fit(gsb)
             for a in range(0, len(segall), gs):
+                report.progress(a, len(segall), s.tag)
                 seg = segall[a:a + gs]; fl = seg.reshape(-1); eb = self.lot(); _, z, q = zip(*[(None, *self.estep(s, Xq, fl[j:j + eb], wits if warps else 0, gen=gen if warps else None)[1:]) for j in range(0, len(fl), eb)]); z = torch.cat(z); nl1 += float(torch.cat(q).sum()); more = [(q.o, beta*torch.cat([self.estep(q, q.keptc[3], fl[j:j + eb], 0)[1] for j in range(0, len(fl), eb)]), beta*q.keptc[4]) for q in s.cols if q.fit]; t0 = self.tick('E-step', t0)
                 q = self.hmc(s, seg, z if beta == 1.0 else beta*z, R if beta == 1.0 else beta*R, beta*Hd, s.lamt, nprop, L, s.eps, gen=gen, more=more); ac += q*len(seg); m2 = m2 + (self.th.double()**2).sum(0); ns += len(seg); self.prior += float(0.5*(self.th.double()**2/s.lamt.double()).sum()); t0 = self.tick('sample', t0)
             ac /= ns; self.acc[s.tag] = ac; s.eps = float(np.clip(s.eps*math.exp(0.7*(ac - 0.7)), 0.02, 0.8))
