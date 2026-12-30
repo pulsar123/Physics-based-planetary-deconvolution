@@ -66,10 +66,10 @@ bash scripts/fast/build.sh
 mkdir -p data/scratch_s15 data/scratch_s16 out/s15
 ```
 
-`uv venv` downloads Python 3.12 if it is missing; Tk for the post-processing window is part of it. `source` makes the two `uv pip` lines install into it. Run them all in the main folder and
+`uv venv` downloads Python 3.12 if it is missing. `source` makes the two `uv pip` lines install into it. Run them all in the main folder and
 keep the name `.venv`, with the dot: the commands below use it. If they still report an old Python, `.venv` was made with it: make it again with `uv venv --clear --python 3.12 .venv`. (With the Python of the system instead, 3.12 or
-newer, use `--python /usr/bin/python3` and install `python3-tk` with `apt`.) `build.sh` compiles for the GPU in the computer; for another one
-set for example `CUDA_ARCH=sm_86`. WSL2 shows the window by itself on Windows 11. On another computer without a screen, use the browser page (see below).
+newer, use `--python /usr/bin/python3`.) `build.sh` compiles for the GPU in the computer; for another one
+set for example `CUDA_ARCH=sm_86`.
 
 ### The application
 
@@ -80,20 +80,23 @@ set for example `CUDA_ARCH=sm_86`. WSL2 shows the window by itself on Windows 11
 Open `http://localhost:8765` in your browser. With WSL2 that is the browser of Windows; nothing has to be installed for it. Only the same computer can open the page, and nothing is sent anywhere.
 The tabs, from left to right:
 
-- **Captures** makes the settings file (step 1 below). Choose the captures; the page shows their mean picture, single frames, exposure, time and light level. Fill in the telescope and whether the picture is mirrored,
+- **Captures** makes the settings file (step 1 below; the whole-frame Moon runs from here to its finished picture, 20 to 40 minutes). Choose the captures; the page shows their mean picture, single frames, exposure, time and light level. Fill in the telescope and whether the picture is mirrored,
   press *Prepare*, and check the list of numbers that appears.
 - **Orientation** draws the calculated planet over the mean picture: outline, night side, rings, shadow of the globe on the rings, north, and satellites. Turn it with the mouse until it fits, or let the page measure scale and axis;
   *Save* writes both to the settings file and keeps a copy of the old one in `data/settings_old/`. Only needed if something looks wrong, or if the program could not find north.
 - **Solve** starts the steps 2 to 6 below with one button, and shows them while they run: every start of the global search with its misfit over time, all its parameters (start value and present value),
   the wavefront of the telescope, the blur of a few frames, and the picture so far. A line at the top says how many starts agree and whether the misfit is still falling. *Quick test* runs the solution with 600 frames.
 - **Picture** compares finished pictures. A slider goes through the noise levels already calculated, all with the same brightness curve; more levels can be calculated from here. A divider lays two pictures over each other
-  (for example with and without the last correction of the telescope, step 4). You can look at the two halves of the frames separately, and at their difference, which is the noise. Below: measured noise, finest edge, and the contrast kept for each size of detail.
+  (for example with and without the last correction of the telescope, step 3). You can look at the two halves of the frames separately, and at their difference, which is the noise. Below: measured noise, finest edge, and the contrast kept for each size of detail.
+  For the Moon, its last step (contrast) is done here.
 - **Satellites** shows the whole sensor with every known satellite at its predicted place, and a list: magnitude, signal to noise, found or too faint, and the faintest magnitude that would have been seen. The search can be started from here
   (positions come from JPL Horizons). A satellite with a sharp picture of its own can be switched off and on in the finished pictures.
-- **Finish** is the post-processing: the sliders of the window, and a divider with *before* on the left and *after* on the right.
+- **Finish** is the post-processing: sliders, and a divider with *before* on the left and *after* on the right.
+- **Report** shows what the frames say about telescope, air, mount and camera, and what to change for the next recording. It also makes a result folder to keep or to give away: picture (PNG, TIFF, JPEG), linear data, the average of
+  the frames beside the result, reports, and a text that explains the files (`folder.py`). An existing folder is never changed.
 
 A run goes on when the page or the application is closed; start the application again to watch it. Only one run at a time, and the sliders rest while it uses the graphics card. The logs are in `data/jobs/`.
-The Moon can be prepared here, but is still solved in the terminal.
+A run of the Moon that was stopped goes on where it was when it is started again with the same name and captures.
 Every step also works in the terminal, as before:
 
 ### Use
@@ -119,7 +122,7 @@ In the commands, replace the words in capitals: `TARGET` (name of the settings f
 TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 # 6. optional: report on telescope, air, mount, refraction and camera
 .venv/bin/python scripts/fast/physics.py RUN scripts/fast/TARGET.json
-# 7. optional: post-processing, in a window with sliders or as a chain of steps
+# 7. optional: post-processing, with sliders in the browser or as a chain of steps
 .venv/bin/python scripts/fast/post.py
 .venv/bin/python scripts/fast/post.py PICTURE detail ringing halo color saturation:amount=2 name=NEW
 ```
@@ -155,7 +158,7 @@ direction on frames that were not used for the picture, and warns if they prefer
 shows, the same for a plain stack and for a perfect telescope, and the real detail against the noise. The true contrast comes from the product of
 two independent halves of the frames, in which the noise drops out. An error of the blur common to both halves cannot be seen this way.
 
-**`out/s15/PICTURE_n0.44_fine.fits` is complete in itself.** It can be copied, renamed and opened in the window on any computer: *Open...*, *Browse files...*, or `post.py FILE.fits`. Numbers (telescope, pixel scale, colours, orientation) are
+**`out/s15/PICTURE_n0.44_fine.fits` is complete in itself.** It can be copied, renamed and opened on any computer: *Open a file from another folder* in the Finish tab, or `post.py FILE.fits`. Numbers (telescope, pixel scale, colours, orientation) are
 header keywords; the arrays that the sliders need are further blocks of the file, because a header can only hold numbers and texts. The first block is the plain linear picture for every other program.
 For pictures made before 2026-12-29: `.venv/bin/python scripts/fast/onefile.py out/s15/PICTURE_n0.44_fine.fits NEW.fits` (Moon: `onefile.py moon NAME SETTINGS.json NEW.fits`).
 
@@ -173,39 +176,42 @@ network and with nothing but the raw frames in sight: `RENDER="0.44 PICTURE" bas
   blur is then calibrated on the known apparent size of the planet. Leave out step 3. The way the picture ends at the finest scales (`FADE=1`)
   did not help these two: write `FADE=0` in front of step 4.
 - **Targets larger than the sensor** (Moon): `moonchain.py NAME --D 0.2 --eps 0.465 --pix 0.105 [ref=data/fast_EARLIER.npz] TAG=CAPTURE ...` (with your telescope's numbers) goes from the raw frames to the finished picture of
-  the whole frame (27 min with `ref`, the telescope's aberrations from an earlier solution). It solves the frame in small windows, each with its own
+  the whole frame (about half an hour; less with `ref`, the telescope's aberrations from an earlier solution). It solves the frame in small windows, each with its own
   wavefronts. It needs 8-bit SER or `.npy` captures of a colour camera (at least 512 rows, 150 frames) and λ/D between 4.4 and 8.3 pixels.
 
 ## Post-processing
 
-### The window
+### The sliders
+
+They are the Finish tab of the application. The same page opens on its own with:
 
 ```bash
-.venv/bin/python scripts/fast/post.py            # choose the picture in the window
+.venv/bin/python scripts/fast/post.py            # choose the picture in the page
 .venv/bin/python scripts/fast/post.py PICTURE    # open this one at once
 ```
 
-![The post-processing window](images/window.png)
+Then open `http://localhost:8765` in the browser. (Until December 2026 there was a separate window as well; the page does all that it did.)
 
-*The window with the Saturn above, contrast 1, saturation 2, limb rebuilt. Non-linear brightness (asinh).*
+![The post-processing page](images/finish.png)
 
-1. Choose a picture from the list (double click), or press **Browse files...** The list has every picture of step 4 and everything saved in this window.
+*The Finish tab with the Saturn above: before on the left, after on the right. Non-linear brightness (asinh).*
+
+1. Choose a picture from the list, or a file under **Open a file from another folder**. The list has every picture of step 4 and everything saved here.
    A saved picture opens with its source and its slider positions, so you can go on where you stopped.
 2. Move the sliders. The picture follows at once with a quick preview. When you stop, the exact picture replaces it after 1 to 6 seconds.
 3. Enter a name, choose the file type and press **Save**. The picture and `..._recipe.json` (all settings) are written to `out/`. An existing file is only replaced after a question.
 
-It works for planets in three colours. For the Moon use the terminal (below).
+It works for planets in three colours. For the Moon use the Picture tab or the terminal (below).
 
 | Control | Range, default | Meaning |
 |---|---|---|
-| **Open...** (Ctrl+O) | | choose another picture |
 | **Contrast, all sizes** | 0-1.5, 1 | raises the contrast of clouds and belts on all sizes at once and darkens the middle tones, as published pictures do. 0: as it is. 1: about the contrast of the best amateur pictures and of Hubble's. 1.5: stronger still. Raised less where the noise is as strong as the detail; not raised on hard edges (limb, ring gaps), so they get no bright seams. Every colour gets the same factor. Only what both halves of the frames show is raised, tested for each direction, so noise lying on a strong belt stays low. Satellites in front of the planet and shadows get stronger too, without rings. A planet that the telescope hardly resolves (Uranus, Neptune with 200 mm) is left as it is |
 | **Remove ringing** | 0-1, 1 | takes out faint waves that run beside the outline of globe and rings. Cleans the sky; on the disk it does little |
 | **Remove rings around satellites** | 0-1, 1 | takes out the false dark or bright rings (ringing at the telescope's limit) around satellites, also in front of the planet, and around their shadows on it. The spot itself and all detail that is not a ring around it stay. Does nothing if no satellite is known |
 | **Rebuild falloff at the limb** | 0-1, 0 | rebuilds how the globe gets darker towards its edge, from the law of light scattering and the position of Sun and Earth. Takes out wide false bands along Saturn's limb. Storms close to the limb can suffer. Where the wide correction does not hold (Jupiter), it only takes out a narrow bright rim just inside the sunlit limb, if there is one. Does nothing where the law does not fit the limb |
 | **Width of the zone at the limb** | 0.4-3, 1 | how far in from the limb the rebuilding reaches. Wider if a band is left inside the limb, narrower if storms close to the limb suffer |
 | **Soften the edge** | 0-2, 1 | makes the outline of the disk no sharper than its detail. The solver can place an outline against a dark sky much more sharply than it can show a cloud, which looks cut out. The width of the edge is measured at every place and only what is missing is blurred. 1: as wide as the smallest spots. Saturn's rings are left alone |
-| **Color** (list) | as in the finished picture | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White balance over the averaged planet*: the average of the whole planet, rings included, becomes neutral grey. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
+| **Color** (list) | published color of the planet | *As in the finished picture*: the colours of step 5. *Published color of the planet*: the planet gets the mean colour measured by astronomers. For Saturn, *globe and rings*: the mean of the corrections for the globe and for the B ring. *White balance over the averaged planet*: the average of the whole planet, rings included, becomes neutral grey. *White of the camera*: colours as in sunlight, from a measurement of moonlight; only if the settings file has `"white"` |
 | **Saturation** | 0-5, 2 | how far the colours differ from the average colour of the planet (globe and rings). The average colour and the brightness stay exactly as they are. 0: one colour everywhere, 1: unchanged. Jupiter needs 2-3 to look like most published pictures |
 | **Color noise allowed** | 0.1-2, 1 | how much colour noise may remain, compared with the finished picture. Lower: smoother colours. Matters most with strong saturation |
 | **Brightness, evened out** (satellites) | 0-1, 0 | 0: satellites beside the planet have their measured ratios (contrast makes them all brighter by one factor). To the right they get brighter and their ratios smaller. 1: the brightest is just below white and the others come close (one of 1 % of its light is shown at 63 %). Each satellite is multiplied by one number; its picture is not bent. Grey if none was found |
@@ -213,39 +219,17 @@ It works for planets in three colours. For the Moon use the terminal (below).
 | **Gamma** | 0.5-4, 2.2 | only with *Gamma*: shown brightness = brightness^(1/gamma). 1: linear, higher: dark areas brighter |
 | **Grain, %** | 0-3, 0 | fine random grain made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information |
 | **Grain size, px** | 0.3-1.5, 0.45 | width of the grains |
-| **Before (hold)** | | shows the picture without any step while held |
-| **Reset** | | all controls back to their defaults |
-| **Fit** | | whole picture in the window |
-| **A-**, **A+** (Ctrl - and Ctrl +) | automatic | size of text and controls, kept for the next time. Ctrl 0: automatic again |
+| **Compare** | off | divider in the picture: before on the left, after on the right. Drag it |
+| **Hold: before** | | shows the picture without any step while held |
+| **Whole picture** | | fits the picture into the page |
+| **Reset sliders** | | all controls back to their defaults |
 | File type | PNG 16 bit | PNG or TIFF with 16 bit (best for further editing), PNG 8 bit, JPEG 8 bit at quality 100. *And linear FITS*: also the data with linear brightness, after contrast, saturation and repairs. **For measuring**, use the file from before the post-processing, or set contrast to 0 and saturation to 1 |
 
-- **One slider back to its default:** double click or right click on it. Arrow keys move the slider used last.
-- **In the picture:** mouse wheel zooms, dragging moves, double click fits.
+- **One slider back to its default:** double click or right click on it. Arrow keys move the slider used last. Text too small or too large: Ctrl + and Ctrl - of the browser.
+- **In the picture:** mouse wheel zooms, dragging moves.
 - The text below **Save** says what every step did, with numbers.
 - The steps run in this order: color, contrast, saturation, repairs, satellites, brightness, grain. So the repairs also clean what the first ones made visible.
 - Contrast, color, saturation, satellites, brightness and grain are for the eye. Do not measure on such a picture.
-
-**Sharp window on a 4K screen.** Text and controls follow the resolution of the screen; **A-** and **A+** change them. If the text still looks coarse:
-
-1. *Bitmap fonts.* The Python that `uv` installed before December 2026 cannot draw smooth text. This prints `xft` if yours can, `x11` if not:
-   ```bash
-   .venv/bin/python -c "import tkinter; print(tkinter.Tk().tk.call('::tk::pkgconfig', 'get', 'fontsystem'))"
-   ```
-   If it prints `x11`, get a newer build, then test again:
-   ```bash
-   uv self update
-   uv python install --reinstall 3.12
-   ```
-   If it still prints `x11`, make `.venv` again (`uv venv --clear --python 3.12 .venv` and the two `uv pip` lines of the installation).
-2. *Windows enlarges the window* (WSL2 with a display scaling of 200 % or more). The program says so when it starts. Put this into the file `.wslgconfig` in your Windows user folder, then run `wsl --shutdown` in Windows, which ends everything that runs in WSL:
-   ```ini
-   [system-distro-env]
-   WESTON_RDP_HI_DPI_SCALING=false
-   ```
-   This setting comes from reports of other users and was not tested here.
-3. The browser page is always sharp:
-
-**In the browser:** `post.py PICTURE browser` shows a similar page at `http://127.0.0.1:8765`, for computers without Tk. It can be reached from the same computer only.
 
 ### In the terminal
 
@@ -254,9 +238,9 @@ It works for planets in three colours. For the Moon use the terminal (below).
 .venv/bin/python scripts/fast/post.py moon NAME SETTINGS.json contrast name=NEW
 ```
 
-The steps are those of the window: `detail` (contrast on all sizes, `amount` 0-1.5), `contrast` (only here: puts back contrast that the smoothing of the solver took away, from the frames; the honest step for measuring, and the only one of the two for the Moon), `ringing`, `halo` (rings around satellites), `limb`, `color` (`to=published`, `average`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
+The steps are those of the sliders: `detail` (contrast on all sizes, `amount` 0-1.5), `contrast` (only here: puts back contrast that the smoothing of the solver took away, from the frames; the honest step for measuring, and the only one of the two for the Moon), `ringing`, `halo` (rings around satellites), `limb`, `color` (`to=published`, `average`, `camera`, `start`), `saturation` (`amount`, `noise`), `satellites` (`boost`),
 `gamma` (`value`), `dither` (`amount`, `size`). `halo:at=X/Y` also cleans around a place that you give, in px from the upper left corner (`X/Y+X/Y` for several), for a satellite or shadow that the program does not know.
-`image` is `png16`, `tif16`, `png8` or `jpg`; `image=tif16+fits` also writes the linear data. Without a value: detail 1, saturation 2, satellites level 1, gamma 2.2, grain 0.8 %, and `color` takes the camera's white if it is known, otherwise the published colour.
+`image` is `png16`, `tif16`, `png8` or `jpg`; `image=tif16+fits` also writes the linear data. Without a value: detail 1, saturation 2, satellites level 1, gamma 2.2, grain 0.8 %, and without a `color` step the planet gets its published colour (`color:to=start`: the colours of the finished picture).
 The Moon's settings file is `scripts/fast/NAME_full.json`, written by `moonchain.py`. Besides picture and recipe, this writes a plot of the measured contrast before and after.
 
 ## Satellites

@@ -1,5 +1,5 @@
 """app: one application for all steps, as a page in the browser of this computer.          app.py [PORT]          then open http://localhost:8765
-Tabs so far: Captures (choose captures, make the settings file: newtarget.py), Orientation (calculated planet over the picture), Solve (start a run, watch it), Picture (noise levels compared), Satellites (map and list) and Finish (post-processing).  This process only serves the page: runs are started through jobs.py and go on when the application is closed;
+Tabs: Captures (choose captures, make the settings file: newtarget.py), Orientation (calculated planet over the picture), Solve (start a run, watch it), Picture (noise levels compared; the last step of the Moon), Satellites (map and list), Finish (post-processing) and Report (physics, advice, result folder).  The whole-frame Moon runs from the Captures tab (moonchain.py).  This process only serves the page: runs are started through jobs.py and go on when the application is closed;
 the pictures of the Finish tab are calculated by a second process (gui.py), which is ended before a run starts, so that the graphics card is free.
 Only this computer can open the page (127.0.0.1, and only under its own address); nothing is sent anywhere.  Standard library only"""
 import os, sys, json, time, glob, re, socket, subprocess, threading, http.client
@@ -29,7 +29,30 @@ def job(q):          # what the page asks for -> job for jobs.py
     return dict(run=run, settings=s['file'], test=test, planet=s['planet'], budgets=budget.split(','), values=q.get('values') or {}, steps=st)
 def outputs(i):          # finished pictures of a job
     j = jobs.read(jobs.folder(i), 'job.json', {}); t = time.mktime(time.strptime(i[:15], '%Y%m%d-%H%M%S')); return [] if j.get('test') or not j else [b for b in j['budgets'] if os.path.exists(final(j, b)) and os.path.getmtime(final(j, b)) >= t]
-def final(j, b): return os.path.join(ROOT, 'out', f'final_{j["planet"] + "_" if j["planet"] else ""}{j["run"]}_n{float(b):g}_asinh.png')
+def final(j, b): return MOON(j['run']) if b == 'moon' else os.path.join(ROOT, 'out', f'final_{j["planet"] + "_" if j["planet"] else ""}{j["run"]}_n{float(b):g}_asinh.png')
+MOON = lambda n: os.path.join(ROOT, 'out', f'final_moon_full_{n}_asinh.png')
+def moon(q):          # form of the Captures tab, target Moon -> job that runs moonchain.py from the raw frames to the picture; a run that was stopped goes on where it was
+    name = str(q.get('name', '')).strip(); C = [look.full(str(p)) for p in q.get('captures') or []]; import rawio
+    if not C: raise ValueError('Choose at least one capture')
+    if len(set(C)) < len(C): raise ValueError('A capture is in the list twice')
+    C = sorted(map(os.path.realpath, C))          # the same names for the same captures, whatever their order in the page
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,40}', name): raise ValueError('Name: letters, digits, _ and -, beginning with a letter')
+    D, eps, pix = float(number(q, 'D', 'Aperture in mm', 20, 10000, True))/1000, number(q, 'eps', 'Central obstruction', 0, .9, True), number(q, 'pix', 'Image scale', .005, 5, True); ld = 535e-9/D*206264.8/float(pix)
+    if not 4.4 <= ld <= 8.3: raise ValueError(f'The picture has {ld:.1f} pixels per λ/D. The whole-frame Moon works from 4.4 to 8.3')
+    for p in C:
+        _, A = look.opened(p)
+        if os.path.isdir(p) or p.lower().endswith(('.fit', '.fits')): raise ValueError(f'{os.path.basename(p)}: the Moon needs SER or .npy files')
+        if str(A.dtype) != 'uint8' or 'M' in rawio.pattern(p).upper(): raise ValueError(f'{os.path.basename(p)}: the Moon needs a colour camera and 8-bit frames')
+        if len(A) < 150 or min(A.shape[1:]) < 512: raise ValueError(f'{os.path.basename(p)}: at least 150 frames of 512 rows are needed')
+    a = ['--D', f'{D:.8g}', '--eps', eps, '--pix', pix]
+    for k, o, w, lo, hi in (('texp', '--texp', 'Exposure', .01, 60000), ('dt', '--dt', 'Time between frames', .01, 60000), ('gain', '--gain', 'Gain', 1e-4, 1e5), ('read', '--read', 'Read noise', 0, 1000)):
+        v = number(q, k, w, lo, hi); a += [o, v] if v else []
+    T = [chr(65 + i) if i < 26 else f'c{i}' for i in range(len(C))]; d = os.path.join(ROOT, 'data', f'chain_{name}.txt'); begun = open(d).read().split('\n') if os.path.exists(d) else []; same = False
+    try: w = json.load(open(os.path.join(ROOT, 'data', f'chain_{name}', 'asked.json'))); same = w['captures'] == [[p, t] for p, t in zip(C, T)] and w['options'] == dict(zip(a[::2], a[1::2]))
+    except (OSError, ValueError, KeyError): pass
+    whole = os.path.exists(MOON(name)); go = same and not whole
+    if (whole or begun and not same or os.path.exists(os.path.join(ROOT, 'data', f'fast_{name}.npz')) and not go) and q.get('over') is not True: raise FileExistsError(f'A run named "{name}" already exists. Replace it?')
+    return dict(run=name, kind='moon', settings='', test=False, planet='moon', budgets=['moon'], values=q, steps=[dict(name='moon', title='Moon', args=[os.path.join(jobs.FAST, 'moonchain.py'), name, *a, *([] if go else ['fresh=1']), *[f'{t}={p}' for t, p in zip(T, C)]], env={})])
 def number(q, k, what, lo, hi, need=False):          # field of the form -> text for the command line, '' if empty
     v = str(q.get(k) if q.get(k) is not None else '').strip().replace(',', '.')
     if not v and not need: return ''
@@ -114,6 +137,23 @@ def seek(q):          # search for satellites -> job
     if not s['settings'] or not os.path.exists(cfg) or not s['path']: raise ValueError('The settings file or the capture of this solution is gone')
     a = [f('beside.py'), run, f(s['settings'])] if not s['searched'] else [f('faint.py'), run, '--wide', *(['--clock', clock] if clock else [])] if s['slots'] else [f('faint.py'), run, '--wide-only', '--settings', f(s['settings']), *(['--clock', clock] if clock else [])]
     return dict(run=run, kind='satellites', settings=s['settings'], test=False, planet=s['planet'], budgets=[], values={}, steps=[dict(name='satellites', title='Search for satellites', args=a, env={})])
+def moonpost(q):          # contrast of a finished Moon -> job
+    n = str(q.get('name', '')); s = results.moonone(n)['source']; new = str(q.get('save', '')).strip(); amount = number(q, 'amount', 'Contrast', 0, 1, True)
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,50}', new) or new == s: raise ValueError('Name of the result: letters, digits, _ and -, and not the name of the run')
+    if os.path.exists(os.path.join(ROOT, 'out', f'post_{new}_recipe.json')) and q.get('over') is not True: raise FileExistsError(f'A result named "{new}" already exists. Replace it?')
+    return dict(run=new, kind='picture', settings='', test=False, planet='moon', budgets=[], values={}, steps=[dict(name='post', title='Contrast of the Moon', args=[os.path.join(jobs.FAST, 'post.py'), 'moon', s, os.path.join(jobs.FAST, f'{s}_full.json'), f'contrast:amount={amount}', 'ringing', f'name={new}', 'image=png16+fits', 'overwrite=1'], env={})])
+def report(q):          # physics.py and, if its table is missing, advise.py -> job
+    run = str(q.get('run', '')); F = results.facts(run); f = lambda n: os.path.join(jobs.FAST, n)
+    if not F['settings'] or not os.path.exists(os.path.join(ROOT, F['settings'])): raise ValueError('The settings file of this run is gone')
+    return dict(run=run, kind='report', settings=os.path.basename(F['settings']), test=False, planet=str(F['motion'].get('planet') or ''), budgets=[], values={}, steps=[dict(name='advise', title='Advice', args=[f('advise.py'), run, F['settings']], env={})]*(not os.path.exists(os.path.join(ROOT, 'data', f'advice_{run}.json'))) + [dict(name='physics', title='Physics', args=[f('physics.py'), run, F['settings']], env={})])
+def folder(q):          # result folder -> job
+    r = results.report(str(q.get('run', ''))); p = next((p for p in r['pictures'] if p['id'] == q.get('picture')), None); n = str(q.get('name', '')).strip(); d = look.full(str(q.get('parent', '')).strip() or r['parent']); note = str(q.get('note', ''))[:4000]
+    if not p: raise ValueError('Choose a picture')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}', n): raise ValueError('Name of the folder: letters, digits, _ - and .')
+    if os.path.exists(os.path.join(d, n)): raise ValueError(f'{os.path.join(d, n)} exists already. Choose another name: an existing folder is never changed.')
+    if os.path.exists(d) and not os.path.isdir(d): raise ValueError(f'{d} is not a folder')
+    return dict(run=re.sub(r'[^A-Za-z0-9_-]', '-', n)[:50], kind='folder', settings='', test=False, planet='', budgets=[], values=dict(out=os.path.join(d, n)), steps=[dict(name='folder', title='Result folder', args=[os.path.join(jobs.FAST, 'folder.py'), p['id'], os.path.join(d, n), 'note=' + note], env={})])
+MAKE = {'/api/more': more, '/api/seek': seek, '/api/moon': moon, '/api/moonpost': moonpost, '/api/report': report, '/api/folder': folder}
 known = lambda f: any(f == s['file'] for s in settings())
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -137,12 +177,14 @@ class H(BaseHTTPRequestHandler):
         if p.startswith('/finish/'): return s.proxy()
         if p == '/api/start': return s.out(200, dict(settings=settings(), params=params.P, jobs=jobs.all_()[:50]))
         if p == '/api/jobs': return s.out(200, jobs.all_()[:50])
-        if p in ('/tabs.js', '/gallery.js'): return s.file(os.path.join(HERE, p[1:]), 'text/javascript; charset=utf-8')
-        if p == '/api/pictures': return s.out(200, dict(pictures=results.names(), runs=results.runs()))
+        if p in ('/tabs.js', '/gallery.js', '/report.js'): return s.file(os.path.join(HERE, p[1:]), 'text/javascript; charset=utf-8')
+        if p == '/api/pictures': return s.out(200, dict(pictures=sorted(results.names() + results.moons(), key=lambda q: -q['time']), runs=results.runs(), moons=[m['name'] for m in results.moons() if m['name'].startswith('moon:')]))
         if p == '/api/picture': return s.out(200, results.info(q.get('name', '')))
         if p == '/api/level': return s.out(200, results.picture(q.get('name', ''), q.get('level', ''), q.get('view', 'all')), 'image/jpeg')
         if p == '/api/moons': return s.out(200, results.satellites(q.get('run', '')))
         if p == '/api/sheet' and re.fullmatch(results.NAME, q.get('run', '')) and os.path.exists(os.path.join(ROOT, 'out', f'faint_{q["run"]}.png')): return s.file(os.path.join(ROOT, 'out', f'faint_{q["run"]}.png'), 'image/png')
+        if p == '/api/report': return s.out(200, results.report(q.get('run', '')))
+        if p == '/api/physics' and re.fullmatch(results.NAME, q.get('run', '')) and os.path.exists(os.path.join(ROOT, 'out', f'physics_{q["run"]}.png')): return s.file(os.path.join(ROOT, 'out', f'physics_{q["run"]}.png'), 'image/png')
         if p == '/api/browse': return s.out(200, look.browse(q.get('folder', '')))
         if p == '/api/tools': return s.out(200, tools())
         if p == '/api/capture': return s.out(200, look.info(q.get('path', '')))
@@ -155,7 +197,11 @@ class H(BaseHTTPRequestHandler):
         d = jobs.folder(q.get('id'))
         if d and p == '/api/events': return s.events(q['id'], d)
         if d and p == '/api/file' and re.fullmatch(r'[a-z]+_\d+_\d+\.png', q.get('name', '')) and os.path.exists(os.path.join(d, q['name'])): return s.file(os.path.join(d, q['name']), 'image/png')
-        if d and p == '/api/final' and q.get('budget') in outputs(q['id']): return s.file(final(jobs.read(d, 'job.json'), q['budget']), 'image/png')
+        if d and p in ('/api/made', '/api/beside'):          # what folder.py has written
+            o = (jobs.read(d, 'job.json', {}).get('values') or {}).get('out', ''); n = os.path.basename(o).removesuffix('_result'); f = os.path.join(o, n + '_before_after.png')
+            if p == '/api/beside' and os.path.exists(f): return s.file(f, 'image/png')
+            if p == '/api/made' and os.path.exists(os.path.join(o, 'README.txt')): return s.out(200, dict(folder=o, files=sorted([g, os.path.getsize(os.path.join(o, g))] for g in os.listdir(o)), text=open(os.path.join(o, 'README.txt')).read(), beside=os.path.exists(f)))
+        if d and p == '/api/final' and q.get('budget') in outputs(q['id']): f = final(jobs.read(d, 'job.json'), q['budget']); return s.out(200, results.moonjpeg(f), 'image/jpeg') if q['budget'] == 'moon' else s.file(f, 'image/png')
         s.out(404, b'not found', 'text/plain')
     def post(s):
         n = int(s.headers.get('Content-Length') or 0); body = s.rfile.read(n) if n <= 100000 else b''
@@ -168,8 +214,8 @@ class H(BaseHTTPRequestHandler):
         if s.path == '/api/prepare':
             with GO: b = jobs.busy(); j = prepare(q) if not b else None; b or W.down(); i = jobs.start(j)
             return s.out(200, dict(id=i))
-        if s.path in ('/api/more', '/api/seek'):
-            with GO: b = jobs.busy(); j = (more if s.path == '/api/more' else seek)(q) if not b else None; b or W.down(); i = jobs.start(j)
+        if s.path in MAKE:
+            with GO: b = jobs.busy(); j = MAKE[s.path](q) if not b else None; b or W.down(); i = jobs.start(j)
             return s.out(200, dict(id=i))
         if s.path == '/api/switch':
             b = jobs.busy()

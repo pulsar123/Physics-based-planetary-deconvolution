@@ -787,4 +787,4 @@ if __name__ == '__main__':
         try: import advise; advise.run(label, json.load(open(cf)), log=lambda *a: print(*a, flush=True))
         except Exception as e: print(f'no advice: {type(e).__name__}: {e}')
     print('\n'.join(prov.lines(prov.record()))); print(f'total {time.time() - t0:.0f}s, GPU memory peak {memory.peak()/1e9:.1f} GB')
-    if os.path.exists(half): os.remove(half)          # last: the record above names it
+    if os.path.exists(half) and os.path.abspath(half) != os.path.abspath(E.get('DUMP') or '-'): os.remove(half)          # last: the record above names it; asked for with DUMP (moonchain.py): it stays

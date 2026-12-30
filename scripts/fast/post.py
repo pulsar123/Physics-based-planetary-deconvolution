@@ -1,8 +1,8 @@
-"""post: last improvements of a finished picture (any result of render.py or of the whole-frame Moon).  A chain of independent steps with plain parameters, so that a window with sliders can be put on top later.
+"""post: last improvements of a finished picture (any result of render.py or of the whole-frame Moon).  A chain of independent steps with plain parameters, so that sliders can be put on top (gui.py).
    post.py NAME[:BUDGET] [step:key=value,...] ...               planet: out/s15/NAME_nBUDGET_*.fits
    post.py FILE.fits [step:key=value,...] ...                   the same from one file (planet or Moon) in any folder: NAME_nBUDGET_fine.fits, final_moon_full_NAME_linear.fits, or a copy with another name; it holds everything that is needed (onefile.py)
    post.py moon NAME SETTINGS.json [step:key=value,...] ...     Moon:   out/s15/final_moon_full_NAME_linear.fits (made before onefile.py: also data/scratch_s16/moon_NAME.npz, data/patches_NAME.npz)
-   post.py: desktop window with sliders, choose the picture there (window.py; needs the Ubuntu package python3-tk);   post.py NAME[:BUDGET]: the same with this picture;   post.py NAME browser: the same as a page in the browser (gui.py)
+   post.py: page with sliders in the browser, choose the picture there (gui.py);   post.py NAME[:BUDGET] or FILE.fits: the same with this picture.  The same page is the Finish tab of the application (app.py)
    Without steps but with name= or image=: detail ringing halo;   name=NEW: name of the result (default NAME_post);   image=png16 (default), tif16, png8 or jpg (8 bit, quality 100): file of the picture to look at; image=png16+fits, tif16+fits ...: the linear data as well;   existing files are only replaced after a question, or with overwrite=1
 Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.half and returns a line of text):
   contrast   most = largest noise allowed (%): the point moves to coarser sizes until it is kept (default: MOST x the budget of the picture for the three automatic points, no limit for a size in arcsec)
@@ -16,8 +16,8 @@ Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.
   ringing    amount = 0..1: leftover waves beside the outline, found by themselves and taken out (waves.py)
   halo       amount = 0..1: false rings around satellites and around their shadows on the planet (halo.py);  at=X/Y or X/Y+X/Y...: also around these places of the picture, px from the upper left corner
   limb       amount = 0..1: brightness towards the limb rebuilt from the scattering law (falloff.py); takes out wide bands along the limb; only when asked for
-  color, detail, saturation, satellites, gamma, dither: only for the picture to look at (tone.py).  detail: contrast on all sizes, the slider of the window
-Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again in the window), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  linear.fits (only with image=...+fits).  The linear data before all steps stay in the files of render.py (self-contained), those after are marked: they cannot be processed twice
+  color, detail, saturation, satellites, gamma, dither: only for the picture to look at (tone.py).  color: without this step the published overall colour of the planet is set (color:to=start: colours of the finished picture).  detail: contrast on all sizes, the slider of the page
+Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again with the sliders), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  linear.fits (only with image=...+fits).  The linear data before all steps stay in the files of render.py (self-contained), those after are marked: they cannot be processed twice
 Chosen by hand: GENTLE, STEEP, BESIDE, SOFT, LOCAL, AROUND, WORTH, MOST, ROLL (below)"""
 import sys, os, json, math, time, numpy as np, torch
 sys.path[:] = ['scripts/fast', 'scripts'] + [q for q in sys.path if q not in ('scripts/fast', 'scripts')]          # always in this order
@@ -48,7 +48,8 @@ def write(P, o, p):          # picture to look at, p: 0..1, RGB; P.image: kind o
 def linear(P, o, v):          # image=...+fits: the picture after all steps but colour, saturation, satellites' brightness, curve and grain; v: (R G B, H, W)
     if not getattr(P, 'image', '').endswith('+fits'): return
     h = fits.Header(); h['CONTENT'] = ('linear brightness', 'no curve, colours as the camera gave them')
-    if getattr(P, 'eye', None): h['PD_EYE'] = (' '.join(P.eye), 'made for the eye: do not measure on it'); h['CTYPE3'] = ('RGB', 'planes: red, green, blue'); h['PIXSCALE'] = (round(float(P.pix), 6), 'arcsec per pixel'); h['PD_POST'] = (True, 'post-processing done'); fits.writeto(o + 'linear.fits', np.asarray(v, np.float32), h, overwrite=True)
+    if getattr(P, 'eye', None): h['PD_EYE'] = (' '.join(P.eye), 'made for the eye: do not measure on it')
+    h['CTYPE3'] = ('RGB', 'planes: red, green, blue'); h['PIXSCALE'] = (round(float(P.pix), 6), 'arcsec per pixel'); h['PD_POST'] = (True, 'post-processing done'); fits.writeto(o + 'linear.fits', np.asarray(v, np.float32), h, overwrite=True)
 def existing(P, name):          # -> files of an earlier result with this name.  Finished renders are never replaced
     import glob
     if isinstance(P, Moon): assert name != P.name, f'{name} is the name of a finished picture, choose another'; return sorted(f for t in ('recipe.json', 'contrast.png', 'linear.fits', 'asinh.*', 'gamma*') for f in glob.glob(f'out/post_{glob.escape(name)}_{t}'))
@@ -238,22 +239,22 @@ if __name__ == '__main__':
     if far and a[0] == far and onefile.ours(far) == 'moon': a = ['moon'] + a
     top = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if not os.path.isdir('out/s15') and os.path.isdir(top + '/out/s15'): os.chdir(top)          # started from another folder
-    a = [v for v in a if v != 'gui']
-    if not a or (len(a) == 1 and a[0] != 'moon' and not name and not opt):          # no steps: window
-        import importlib.util as iu, gui
+    a = [v for v in a if v not in ('gui', 'browser')]
+    if not a or (len(a) == 1 and a[0] != 'moon' and not name and not opt):          # no steps: page with sliders
+        import gui
         pick = gui.which(far) or sys.exit(gui.refused(far)) if far else tuple((a[0].split(':') + ['0.44'])[:2]) if a else None
         pick = pick if far else pick and (gui.which(f'{pick[0]}_n{float(pick[1]):g}_') or pick)
-        if pick and len(pick) < 3: sys.exit(f'No finished picture "{pick[0]}" with a noise of {pick[1]} % in {os.path.abspath("out/s15")}.   Without a name, the window lets you choose one')
-        if not iu.find_spec('tkinter'): sys.exit('The window needs one Ubuntu package. Install it with:   sudo apt install python3-tk\nUntil then, the same sliders open as a page in the browser:   post.py NAME browser')
-        import window; window.open_window(pick); sys.exit()
+        if pick and len(pick) < 3: sys.exit(f'No finished picture "{pick[0]}" with a noise of {pick[1]} % in {os.path.abspath("out/s15")}.   Without a name, you choose one in the page')
+        gui.serve(Planet(gui.sliders(pick[2])[0] if pick[2] else pick[0], float(pick[1])) if pick else None, recipe=pick[2] if pick else None); sys.exit()
     import gui
     w = None if a[0] == 'moon' else gui.which(far) or sys.exit(gui.refused(far)) if far else gui.which('{}_n{:g}_'.format(*(lambda n, b='.44': (n, float(b)))(*a[0].split(':'))))
     if a[0] != 'moon' and (w is None or w[2]): sys.exit(f'No finished picture "{a[0]}" in {os.path.abspath("out/s15")}' if w is None else f'{w[0]} was made from {json.load(open(w[2]))["source"]}: give the steps for that one')
     if a[0] == 'moon': n = a[1]; cfg = a[2] if len(a) > 2 and a[2].endswith('.json') else None; P = Moon(n, cfg); a = a[2:] if cfg else a[1:]
     else: n, b = w[:2] if far else (a[0].split(':') + ['0.44'])[:2]; P = Planet(n, float(b))
     n = P.name if far else n
-    if a[1:] == ['browser']: import gui; gui.serve(P); sys.exit()
-    st = [parse(v) for v in a[1:]] or [('contrast' if isinstance(P, Moon) else 'detail', {}), ('ringing', {}), ('halo', {})] + [('edge', {})]*(not isinstance(P, Moon)); name = name or n + '_post'; P.image = opt.get('image', 'png16')
+    st = [parse(v) for v in a[1:]] or [('contrast' if isinstance(P, Moon) else 'detail', {}), ('ringing', {}), ('halo', {})] + [('edge', {})]*(not isinstance(P, Moon))
+    if not isinstance(P, Moon) and P.planet in tone.ALBEDO and len(P.cols) == 3 and P.dist is not None and not any(q == 'color' for q, _ in st): st = [('color', dict(to='published'))] + st          # the planet's own colour, unless another one is asked for (color:to=start: as the camera gave it)
+    name = name or n + '_post'; P.image = opt.get('image', 'png16')
     try: there = existing(P, name)
     except AssertionError as e: sys.exit(f'Nothing written: {e}')
     if there and opt.get('overwrite') != '1':

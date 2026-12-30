@@ -38,6 +38,7 @@ def ephemeris(planet, a, b, log=print):
 class Way:                        # place of a satellite relative to the planet's centre in the picture (px down, px right); north: degrees clockwise from up, m: -1 mirrored
     def __init__(s, q, start, t0, pix, north, m): w = np.array(q['way']); s.t = w[:, 0]*60 + (dt.datetime.fromisoformat(start) - t0).total_seconds(); s.x, s.y = w[:, 1]/pix, w[:, 2]/pix; s.name, s.mag = q['name'], q['mag']; s.n, s.m = math.radians(north), m
     def __call__(s, t): e, n = np.interp(t, s.t, s.x), np.interp(t, s.t, s.y); u = -s.m*e; return -(n*math.cos(s.n) - u*math.sin(s.n)), u*math.cos(s.n) + n*math.sin(s.n)
+SEEN = .3          # share of the stretches of time that must have seen a place, if the planet wandered
 def clean(z): return 1.4826*float(np.median(np.abs(z - np.median(z)))) if len(z) else float('nan')
 class Slots:
     """what the frames of every slot saw beyond the planet, on the grid of the solution"""
@@ -79,35 +80,40 @@ def judge(I, ok, mid, halves, dist, slip, skip=()):          # -> signal/noise o
     near = far & (d < 45); sd = max(sd, clean(I[near])) if near.sum() > 300 else sd; m = float(np.median(v)); h = [(float(q[y, x]) - float(np.median(q[n])))/max(clean(q[n]), 1e-30) for q in halves]
     return dict(z=(float(I[y, x]) - m)/sd, light=float(I[y, x]) - m, noise=sd, halves=h, off=(float(y - mid[0]), float(x - mid[1])), at=(y, x))
 class Wide:
-    """raw frames of the whole sensor in stretches of time, in the planet's frame, without its glow"""
+    """raw frames of the whole sensor in stretches of time, in the planet's frame, without its glow.  A planet that wanders over the sensor (no or poor tracking) shows more sky than one frame holds: the canvas
+    is the sensor and a border P (rows, columns) as wide as it wandered; every place counts with the stretches that saw it"""
     def __init__(s, caps, tref, zoom, minutes=2., log=print):
-        import rawio; from concurrent.futures import ThreadPoolExecutor; s.B = []; P = 40; t0 = time.time(); s.caps = caps
+        import rawio; from concurrent.futures import ThreadPoolExecutor; s.B = []; t0 = time.time(); s.caps = caps; R_ = {}
+        for c in caps: r = np.load(f'data/reg_{c["tag"]}.npz')['shift'].mean(1)[:c['N']]; R_[c['tag']] = np.round(r - r.mean(0)).astype(int)
+        far = np.max([np.percentile(np.abs(d), 99.9, 0) for d in R_.values()], 0); s.P = tuple(max(40, int(v) + 2) for v in far[::-1]); s.wander = max(s.P) > 40; PY, PX = s.P; go = max(np.ptp(np.percentile(d, (.1, 99.9), 0), 0).max() for d in R_.values())
         for c in caps:
-            A = rawio.open_raw(c.get('path') or f'data/{c["tag"]}.npy'); N, H, W = A.shape; r = np.load(f'data/reg_{c["tag"]}.npz')['shift'].mean(1)[:N]; ce = r.mean(0); d = np.round(r - ce).astype(int); import memory; nb = int(np.clip(round(N*c['dt']/6e4/minutes), 2, np.clip(.5*memory.main()/len(caps)/(56*(H + 2*P)*(W + 2*P)), 2, 12))); e = np.linspace(0, N, 2*nb + 1).astype(int)
+            A = rawio.open_raw(c.get('path') or f'data/{c["tag"]}.npy'); N, H, W = A.shape; d = R_[c['tag']]; import memory; nb = int(np.clip(max(round(N*c['dt']/6e4/minutes), math.ceil(go/200) if s.wander else 0), 2, np.clip(.5*memory.main()/len(caps)/(56*(H + 2*PY)*(W + 2*PX)), 2, 12))); e = np.linspace(0, N, 2*nb + 1).astype(int)
             def one(b):
-                a = np.zeros((H + 2*P, W + 2*P), np.float32); w = np.zeros_like(a)
+                a = np.zeros((H + 2*PY, W + 2*PX), np.float32); w = np.zeros_like(a)
                 for i in range(e[b], e[b + 1]):
-                    dx, dy = P - d[i]
-                    if 0 <= dx <= 2*P and 0 <= dy <= 2*P: a[dy:dy + H, dx:dx + W] += A[i]; w[dy:dy + H, dx:dx + W] += 1
+                    dx, dy = PX - d[i][0], PY - d[i][1]
+                    if 0 <= dx <= 2*PX and 0 <= dy <= 2*PY: a[dy:dy + H, dx:dx + W] += A[i]; w[dy:dy + H, dx:dx + W] += 1
                 return a, w, (c.get('start', 0.) + (e[b] + e[b + 1])/2*c['dt']/1000) - tref
             with ThreadPoolExecutor(6) as ex: s.B += [(k % 2, *q) for k, q in enumerate(ex.map(one, range(2*nb)))]          # neighbours: the two independent halves
-        log(f'whole sensor: {sum(c["N"] for c in caps)} frames in {len(s.B)} stretches [{time.time() - t0:.0f}s]'); s.L = []; s.F = []
+        log(f'whole sensor: {sum(c["N"] for c in caps)} frames in {len(s.B)} stretches' + (f'; the planet wandered over {go:.0f} px, so {s.B[0][1].shape[1]} x {s.B[0][1].shape[0]} px of sky were seen' if s.wander else '') + f' [{time.time() - t0:.0f}s]'); s.L = []; s.F = []
         M = [q[1]/np.maximum(q[2], 1) for q in s.B]; K = [q[2] > .5*q[2].max() for q in s.B]; b = ndi.gaussian_filter(M[0], 2); on = b > .3*np.percentile(b, 99.8); s.c0 = ndi.center_of_mass(on); s.total = []
         for (h, _, w, t), m, k in zip(s.B, M, K): g = ndi.gaussian_filter(m, 2); on = g > .3*np.percentile(g, 99.8); c = ndi.center_of_mass(on); bg = np.median(m[k]); tot = float((m - bg)[ndi.binary_dilation(on, iterations=10)].sum()); s.F.append(m/tot); s.L.append((h, t, np.where(k, s.flat(m, k, *c), 0)/tot, k, c, 1.))
         s.on = on; s.H, s.W = M[0].shape; g, E, R = camera(caps[0]); s.tot_e = float(np.median([float((m - np.median(m[k]))[ndi.binary_dilation(s.on, iterations=10)].sum()) for m, k in zip(M, K)]))/g; s.g, s.E, s.R = g, E, R
-    def bright(s, way, at, pix):          # light within 1.3 arcsec of a moon that is clear without any filter (the big ones are small disks)
-        num = 0; mid = np.array(way(np.median([q[1] for q in s.L])))
-        for (hh, t, _, k, c, w), m in zip(s.L, s.F): num = num + ndi.shift(m, mid - np.array(way(t)) + s.c0 - np.array(c), order=1)/len(s.L)
-        y, x = np.indices(num.shape); r = np.hypot(y - at[0], x - at[1])*pix; return float((num[r < 1.3] - np.median(num[(r > 1.6) & (r < 2.2)])).sum())
+    def bright(s, way, at, pix):          # light within 1.3 arcsec (more if the blur is wide) of a moon that is clear without any filter (the big ones are small disks)
+        num = 0; den = 0; mid = np.array(way(np.median([q[1] for q in s.L])))
+        for (hh, t, _, k, c, w), m in zip(s.L, s.F): d = mid - np.array(way(t)) + s.c0 - np.array(c); num = num + ndi.shift(np.where(k, m, 0) if s.wander else m, d, order=1); den = den + (ndi.shift(k.astype(np.float32), d, order=1) if s.wander else 1.)
+        num = num/np.maximum(den, 1e-3)
+        y, x = np.indices(num.shape); r = np.hypot(y - at[0], x - at[1])*pix; q = num - np.median(num[(r > 1.6) & (r < 2.2)]); wide = 2*pix*math.sqrt((q[r < 1.3] > .5*q[r < 1.3].max()).sum()/math.pi); k = max(1., wide/1.05)          # small telescope, bad air: the circle grows with the width of the blur
+        return float((num[r < 1.3*k] - np.median(num[(r > 1.6*k) & (r < 2.2*k)])).sum())
     def true(s, f, sig, ratio=np.geomspace(1e-7, .1, 240)):          # share of the planet's light that a point must have to show as the share f in raw numbers, through the camera
         n = int(4*sig) + 1; y, x = np.mgrid[-n:n + 1, -n:n + 1]; k = np.exp(-(y*y + x*x)/2/sig**2); k /= k.sum(); o = np.array([(np.interp(q*s.tot_e*k, s.E, s.R)*k).sum() for q in ratio])*4*math.pi*sig**2/s.g/s.tot_e; o = np.maximum.accumulate(o + np.arange(len(o))*1e-18); return float(np.exp(np.interp(f, o, np.log(ratio))))
     def flat(s, M, K, cy, cx, step=5, nt=24):          # without what is smooth in distance and direction from the planet
-        yy, xx = np.indices(M.shape); r = np.hypot(yy - cy, xx - cx); th = np.arctan2(yy - cy, xx - cx); nr = int(r.max()/step) + 2; j = (r/step).astype(int)*nt + ((th + np.pi)/(2*np.pi)*nt).astype(int) % nt; v, l = M[K], j[K]; o = np.argsort(l); v, l = v[o], l[o]; e = np.searchsorted(l, np.arange(nr*nt + 1)); T = np.array([np.median(v[a:b]) if b - a > 8 else np.nan for a, b in zip(e[:-1], e[1:])]).reshape(nr, nt); m = np.array([np.nanmedian(q) if np.isfinite(q).any() else 0. for q in T]); T = np.where(np.isnan(T), m[:, None], T); T = ndi.median_filter(T, (1, 5), mode='wrap'); return M - ndi.map_coordinates(np.hstack([T[:, -2:], T, T[:, :2]]), [np.clip(r/step - .5, 0, nr - 1), (th + np.pi)/(2*np.pi)*nt + 1.5], order=1)
+        yy, xx = np.indices(M.shape); r = np.hypot(yy - cy, xx - cx); th = np.arctan2(yy - cy, xx - cx); nr = int(r.max()/step) + 2; j = (r/step).astype(int)*nt + ((th + np.pi)/(2*np.pi)*nt).astype(int) % nt; v, l = M[K], j[K]; o = np.argsort(l); v, l = v[o], l[o]; e = np.searchsorted(l, np.arange(nr*nt + 1)); T = np.array([np.median(v[a:b]) if b - a > 8 else np.nan for a, b in zip(e[:-1], e[1:])]).reshape(nr, nt); m = np.array([np.nanmedian(q) if np.isfinite(q).any() else np.nan for q in T]); on = np.flatnonzero(np.isfinite(m)); m = np.interp(np.arange(nr), on, m[on]); T = np.where(np.isnan(T), m[:, None], T); T = ndi.median_filter(T, (1, 5), mode='wrap'); return M - ndi.map_coordinates(np.hstack([T[:, -2:], T, T[:, :2]]), [np.clip(r/step - .5, 0, nr - 1), (th + np.pi)/(2*np.pi)*nt + 1.5], order=1)
     def map(s, way, sig, h=(0, 1)):
         num = np.zeros((s.H, s.W)); den = np.zeros_like(num); mid = np.array(way(np.median([q[1] for q in s.L]))); p0, p1 = [np.array(way(f([q[1] for q in s.L]))) for f in (min, max)]
         for hh, t, m, k, c, w in s.L:
             if hh in h: d = np.array(way(t)) - mid + np.array(c) - s.c0; num += w*ndi.shift(m, -d, order=1); den += w*ndi.shift(k.astype(np.float32), -d, order=1)
-        ok = ndi.binary_erosion(den > .9*den.max(), iterations=8); I = np.where(den > 0, num/np.maximum(den, 1e-9), 0); return ndi.gaussian_filter(I, sig)*4*math.pi*sig**2, ok, mid + s.c0, float(np.hypot(*(p1 - p0)))          # light of a point whose blur is sig
+        ok = ndi.binary_erosion(den > (SEEN if s.wander else .9)*den.max(), iterations=8); I = np.where(den > 0, num/np.maximum(den, 1e-9), 0); return ndi.gaussian_filter(I, sig)*4*math.pi*sig**2, ok, mid + s.c0, float(np.hypot(*(p1 - p0)))          # light of a point whose blur is sig
 def camera(c):                    # what the camera makes of dim light in the dark sky: electrons per pixel -> mean raw number, by simulated frames.  A sky that is clipped at 0 swallows most of it, and a hot-pixel filter more
     if 'setting' in c: g, r, b, thr, sh = 1.76*10**((c['setting'] - 484)/200)*(c.get('wb') or 128)/128, .8, (c.get('be') or 2.6), 4.*(c.get('wb') or 128)/128 if c.get('hotfilter', True) else None, (c.get('share') or {}).get('1', .1)
     else: q = c['cam']; g, r, b, thr, sh = q['gain']['1'], q['read_e']['1'], q['b']['1']/q['gain']['1'], None, 0.

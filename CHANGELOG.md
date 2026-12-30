@@ -1,5 +1,36 @@
 # Change log
 
+## 2026-12-30, eighth part: wandering planets, real colors
+
+### Added
+- **A planet that wanders over the sensor** (no or poor tracking): the search for satellites works on a canvas as large as the sky that was seen, and the window of a satellite goes along with it. Tested with a Jupiter that drifted by 986 pixels.
+
+### Changed
+- **The planet's own published color is now the default of the post-processing**, in the Finish tab and in `post.py`. `color:to=start` gives the colors of the finished picture. Saved results open as they were saved.
+- The blind search for satellites goes much deeper: it no longer drops everything below 50 electrons per frame. With planted moons in that Jupiter capture, all of magnitude 12.5 are found (before: about 9.4 was the limit).
+- Satellites get a picture of their own from 500 electrons per frame on (before: 2000).
+
+### Fixed
+- The light of a bright satellite was measured in a circle that was too small for small telescopes.
+- False spots at the rim of the searched sky.
+- A Moon run from scratch stopped at the pieces of the frame, because the solver had removed a file they need.
+
+## 2026-12-30, seventh part: Moon and reports in the application, one place for the sliders
+
+### Added
+- The whole-frame **Moon** runs from the Captures tab, from the raw frames to the finished picture; its last step (contrast) is in the Picture tab. A stopped run is continued.
+- Tab **Report**: physics, advice for the next recording, and a **result folder** to keep or to give away (`folder.py`, also in the terminal).
+- The Finish page opens a finished FITS file from any folder.
+
+### Changed
+- `post.py` without steps opens the page with the sliders in the browser. `moonchain.py` refuses to continue a run that was begun with other captures or options.
+
+### Fixed
+- `post.py ... image=png16+fits` wrote no linear FITS file, and said nothing, when neither contrast (`detail`), saturation nor edge softening was among the steps; so never for the Moon.
+
+### Removed
+- The separate desktop window (`window.py`) and with it the need for Tk.
+
 ## 2026-12-30, sixth part: pictures and satellites in the application
 
 ### Added

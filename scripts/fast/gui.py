@@ -1,11 +1,11 @@
-"""gui: what both slider windows of post.py share (Engine), and the one in the browser of this computer.   post.py NAME browser      (env PORT, default 8765; stop with Ctrl-C)      Desktop window: window.py.  The same page is the Finish tab of the application (app.py)
+"""gui: the sliders of post.py as a page in the browser of this computer.   post.py [NAME]      (env PORT, default 8765; stop with Ctrl-C)      The same page is the Finish tab of the application (app.py)
 Every slider shows its effect at once on the real picture; "Save" runs the same steps through post.py and writes the same files with a recipe, so a result can be repeated without the window.
 Only this computer can open it (127.0.0.1); nothing is sent anywhere.  Order of the steps: colours, contrast, saturation, repairs, display"""
 import os, json, time, threading, numpy as np, torch, cv2; from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; import tone, ringcolor, onefile; from astropy.io import fits
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'finish.html')          # the page; the application (app.py) shows the same one in its Finish tab
 def steps(q):          # sliders -> steps of post.py, in the order in which they are done
     f = lambda k, d=0.: float(q.get(k, d)); o = []
-    if q['color'] in ('published', 'average', 'camera'): o.append(('color', dict(to=q['color'])))
+    if q['color'] in ('start', 'published', 'average', 'camera'): o.append(('color', dict(to=q['color'])))
     if f('detail') > 0: o.append(('detail', dict(amount=f('detail'))))
     if f('saturation', 1) != 1 or f('noise', 1) < 1: o.append(('saturation', dict(amount=f('saturation', 1), noise=f('noise', 1))))
     o += [(n, dict(amount=f(n))) for n in ('ringing', 'halo') if f(n) > 0]; o += [('limb', dict(amount=f('limb'), width=f('width', 1)))]*(f('limb') > 0) + [('edge', dict(amount=f('edge')))]*(f('edge') > 0)
@@ -18,10 +18,10 @@ def free():          # plans of the Fourier transforms stay on the card for ever
     import gc; gc.collect()
     if torch.cuda.is_available(): torch.backends.cuda.cufft_plan_cache.clear(); torch.cuda.empty_cache()
 FAST = ('color', 'detail', 'saturation'); REPAIR = ('ringing', 'halo', 'limb', 'edge')
-class Engine:          # finished picture + slider values -> picture to look at; used by the window and by the browser page
+class Engine:          # finished picture + slider values -> picture to look at; used by the page
     """the steps form a chain; the picture after each one is kept, so a slider repeats only what comes after it.  While a slider moves (quick) the repairs are not looked for again: those found last are put on top"""
     def __init__(s, P):
-        assert P.dist is not None and len(P.cols) == 3, 'the window works for planets in three colours'
+        assert P.dist is not None and len(P.cols) == 3, 'the sliders work for planets in three colours'
         free()
         with torch.no_grad(): s.big = P.v[0].numel() > BIG; s.P = P; P.keep = True; s.lock = threading.Lock(); s.base = (P.v.cpu(), P.half.cpu()) if s.big else (P.v.clone(), P.half.clone()); s.C = {}; s.last = {}; s.found = len(tone.places(P)) + len(tone.far(P))
     def state(s): P = s.P; return s.away(P.v), s.away(P.half), P.gain, getattr(P, 'deep', None), getattr(P, 'raised', False), getattr(P, 'lift', None), getattr(P, 'ringed', '')
@@ -80,7 +80,7 @@ class Engine:          # finished picture + slider values -> picture to look at;
                 if o is None: s.spare(); s.clean(); o = post.run(P, steps(q), n)
             finally: s.clean()
         return True, f'Saved: {os.path.abspath(o)}{tone_tag(q)}.{post.IMAGES[image.removesuffix("+fits")][0]}' + (', and the linear data (.fits)' if image.endswith('+fits') else '')
-def available():          # -> [(name, budget, time, recipe or None)], newest first: finished pictures whose statistics are still there, and what was made from them in the window
+def available():          # -> [(name, budget, time, recipe or None)], newest first: finished pictures whose statistics are still there, and what was made from them with the sliders
     import glob; o = {}
     for f in glob.glob('out/s15/*_fine.fits') + glob.glob('out/post_*_recipe.json'):
         t = which(f)
@@ -89,7 +89,7 @@ def available():          # -> [(name, budget, time, recipe or None)], newest fi
 def refused(f):          # why which() said no
     try: k = onefile.ours(f)
     except ValueError as e: return f'{e}.'
-    n = os.path.basename(f); return f'{n} was post-processed already: open the file from before the post-processing.' if k == 'done' else f'{n} is the whole-frame Moon. It has no window; in a terminal:  post.py moon {f} contrast' if k == 'moon' else f'{n} does not hold the data for the post-processing, and the working files of its run are not here. A file written by the present version of render.py holds everything; onefile.py completes an older one in the folder where it was made.'
+    n = os.path.basename(f); return f'{n} was post-processed already: open the file from before the post-processing.' if k == 'done' else f'{n} is the whole-frame Moon. It has no sliders: use the Picture tab of the application, or in a terminal:  post.py moon {f} contrast' if k == 'moon' else f'{n} does not hold the data for the post-processing, and the working files of its run are not here. A file written by the present version of render.py holds everything; onefile.py completes an older one in the folder where it was made.'
 def which(f):          # any file of a result (out/s15/NAME_n0.44_..., out/post_NAME_n0.44_..., out/final_PLANET_NAME_n0.44_...) -> name, budget, recipe (None: finished picture); None: not one that can be opened
     import re
     if f.lower().endswith(('.fits', '.fit')) and os.path.dirname(os.path.abspath(f)) != os.path.abspath('out/s15'):          # one file with everything in it, anywhere
@@ -121,8 +121,12 @@ def sliders(recipe):          # -> source, slider values, what has no slider
         rest += [f'{n} {k}={x}' for k, x in a.items()]
     return d['source'], v, rest
 def tone_tag(q): return f"gamma{float(q['gamma']):g}" if q['curve'] == 'gamma' else 'asinh'
-def serve(P=None, port=None):          # P: picture that is open at the start; port: asked for by app.py, which ends this process by closing its standard input
-    import sys; inside = port is not None; port = port or int(os.environ.get('PORT', 8765)); hosts = (f'127.0.0.1:{port}', f'localhost:{port}'); B = dict(E=Engine(P) if P else None); turn = threading.Lock()
+def folders(d=''):          # folders and FITS files in a folder, for the page
+    d = os.path.abspath(os.path.expanduser(d or ('External_data' if os.path.isdir('External_data') else '.')))
+    if not os.path.isdir(d): raise ValueError(f'{d}: no such folder')
+    L = sorted((e for e in os.scandir(d) if not e.name.startswith('.')), key=lambda e: e.name.lower()); return dict(folder=d, up=os.path.dirname(d), folders=[e.name for e in L if e.is_dir()], files=[e.name for e in L if e.is_file() and e.name.lower().endswith(('.fits', '.fit'))])
+def serve(P=None, port=None, recipe=None):          # P: picture that is open at the start, recipe: slider values for it; port: asked for by app.py, which ends this process by closing its standard input
+    import sys; inside = port is not None; port = port or int(os.environ.get('PORT', 8765)); hosts = (f'127.0.0.1:{port}', f'localhost:{port}'); B = dict(E=Engine(P) if P else None, recipe=recipe); turn = threading.Lock()
     def open_(n, b):          # the picture before is given up first: two do not fit on a small card
         import post
         with turn:
@@ -144,6 +148,7 @@ def serve(P=None, port=None):          # P: picture that is open at the start; p
             try:
                 if u.path == '/': s.send(200, open(PAGE, 'rb').read(), 'text/html; charset=utf-8')
                 elif u.path == '/list': s.send(200, json.dumps([dict(name=n, budget=b, time=t, recipe=bool(r)) for n, b, t, r in available()]).encode(), 'application/json')
+                elif u.path == '/browse': s.send(200, json.dumps(folders(q.get('folder', ''))).encode(), 'application/json')
                 elif u.path == '/info': s.send(200, json.dumps(info()).encode(), 'application/json')
                 elif u.path == '/view':          # quick=1: at once a near picture (JPEG); the page asks for the exact one (PNG, no loss) when the slider rests
                     E = B['E']
@@ -159,13 +164,19 @@ def serve(P=None, port=None):          # P: picture that is open at the start; p
             try:
                 q = json.loads(s.rfile.read(n))
                 if s.path == '/open':
-                    r = next((a for a in available() if a[0] == q['name'] and a[1] == q['budget']), None)
+                    if q.get('path'):          # a file from any folder
+                        f = os.path.abspath(str(q['path'])); r = which(f) if os.path.isfile(f) else None
+                        if not r: return s.say(400, refused(f) if os.path.isfile(f) else f'{f} is not there')
+                        r = (r[0], r[1], 0, r[2])
+                    else: r = next((a for a in available() if a[0] == q['name'] and a[1] == q['budget']), None)
                     if not r: return s.say(400, 'This picture is no longer there')
                     src = sliders(r[3])[0] if r[3] else r[0]; open_(src, r[1]); B['recipe'] = r[3]; s.send(200, json.dumps(info()).encode(), 'application/json')
                 elif s.path == '/save' and B['E']: ok, m = B['E'].save(q, q['name'], q.get('image', 'png16'), q.get('over') is True); s.say(200 if ok else 409 if ok is None else 400, m)
                 else: s.say(400, 'No picture is open')
             except Exception as e: s.say(500, f'{type(e).__name__}: {e}')
-    S = ThreadingHTTPServer(('127.0.0.1', port), H); S.daemon_threads = True
+    try: S = ThreadingHTTPServer(('127.0.0.1', port), H)
+    except OSError: sys.exit(f'Port {port} is in use: the application (app.py) may be running, then use its Finish tab.  Another port: PORT={port + 1} before the command')
+    S.daemon_threads = True
     if inside: threading.Thread(target=lambda: (sys.stdin.buffer.read(), os._exit(0)), daemon=True).start()
     else: print(f'open http://localhost:{port} in the browser   (Ctrl-C ends it)', flush=True)
     try: S.serve_forever()

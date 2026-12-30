@@ -1,6 +1,7 @@
 """results: finished pictures and satellites for the tabs Picture and Satellites of the application (app.py), without the graphics card.  Nothing is solved here; the pictures come from render.py, the satellites from beside.py and faint.py
   names()                      pictures with a noise series: name, planet, noise levels          info(name)        numbers of every level, sizes, contrast table (contrast.py)
   picture(name, level, view)   JPEG; view: all | even | odd | noise.  One brightness scale for all levels, so that they can be compared
+  moons(), names of the Moon begin with moon: or post:moon: (whole frame, moonchain.py and post.py)          report(run)  texts of physics.py and advise.py, pictures for a result folder (folder.py)
   satellites(run)              found, followed and too faint ones, their places on the sensor     switch(run, label, on)   a satellite with a window of its own in or out of the pictures"""
 import os, sys, re, json, math, glob, csv, functools, datetime as dt, threading, numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(HERE)); sys.path[:0] = [HERE, os.path.join(HERE, '..')]
@@ -56,22 +57,76 @@ def _picture(n, b, view, stamp):
     if view == 'noise': return look.jpeg((255*np.clip(.5 + (v[:, 1] - v[:, 2]).transpose(1, 2, 0)/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 94)
     return look.jpeg((255*show.curve(np.moveaxis(v[:, 1 if view == 'even' else 2], 0, -1), m, top, soft=.5) + .5).astype(np.uint8), 94)
 def picture(n, b, view='all'):
+    if 'moon:' in n: return moonview(n, view)
     q = one(n)
     if b not in q['levels'] or view not in ('all', 'even', 'odd', 'noise'): raise ValueError('There is no such picture')
     r = reference(q)
     with ONE: return _picture(n, b, view, (os.path.getmtime(fine(n, b)), os.path.getmtime(fine(n, r))))
 def contrast(n, b):          # table of contrast.py: size of the detail (arcsec), contrast kept, its error, plain stack, perfect telescope (%); green
-    f = at('out', f'contrast_{n}_n{b}.csv'); num = lambda v: float(v) if v else None
+    f = at('out', f'contrast_{n}_n{b}.csv' if b else f'contrast_{n}.csv'); num = lambda v: float(v) if v else None
     try: R = [r for r in csv.reader(open(f)) if len(r) > 6]
     except OSError: return []
     return [[num(r[1]), num(r[2]), num(r[3]), num(r[4]), num(r[6])] for r in R if r[0] == 'G' and r[1]]
 def info(n):
+    if 'moon:' in n: return mooninfo(n)
     q = one(n); L = []
     for b in q['levels']:
         h = head(n, b); s = (h['NAXIS2'], h['NAXIS1']); o = (0, 0); S = onefile.sats(fine(n, b)); F = 2.
         if S: import beside; v, o = beside.paste(np.zeros((3, *s), np.float32), S)
         m = re.fullmatch(r'G([\d.]+)w?', str(h.get('BEAM', ''))); num = lambda k: float(h[k]) if isinstance(h.get(k), (int, float)) else None; pix = num('CAMPIX'); L.append(dict(level=b, noise=num('NOISE'), beam=float(m[1])*pix if m and pix else None, ringing=num('RINGING'), beyond=num('BEYOND'), contrast=contrast(n, b), origin=[int(o[0]), int(o[1])], satellites=[d['name'] for d, _ in S], solution=solution(n, b)))
     q.update(items=L, height=s[0], width=s[1], pixscale=num('PIXSCALE'), D=num('TELDIAM')); r = L[0]['solution'].removesuffix('_c'); q.update(run=r, corrected=os.path.exists(at('data', f'fast_{r}_c.npz')) and os.path.exists(at('data', f'fast_{r}.npz'))); return q
+# ---- whole-frame Moon (moonchain.py, post.py)
+@functools.lru_cache(3)
+def _moonjpeg(f, stamp): import cv2; a = cv2.imread(f, cv2.IMREAD_UNCHANGED); return cv2.imencode('.jpg', (a/257. + .5).astype(np.uint8) if a.dtype == np.uint16 else a, [cv2.IMWRITE_JPEG_QUALITY, 93])[1].tobytes()
+def moonjpeg(f): return _moonjpeg(f, os.path.getmtime(f))
+def moons():          # like names(): finished pictures of the whole-frame Moon and what was made from them; newest first
+    o = []
+    for f in glob.glob(at('out', 'final_moon_full_*_asinh.png')):
+        n = os.path.basename(f)[16:-10]
+        if os.path.exists(os.path.join(HERE, f'{n}_full.json')) and os.path.exists(moonfile(n)): o.append(dict(name=f'moon:{n}', planet='moon', levels=['0.44'], time=os.path.getmtime(f), source=n))
+    have = {q['source'] for q in o}
+    for f in glob.glob(at('out', 'post_*_recipe.json')):
+        n = os.path.basename(f)[5:-12]
+        try: s = json.load(open(f)).get('source')
+        except (OSError, ValueError): continue
+        if s in have and os.path.exists(at('out', f'post_{n}_asinh.png')): o.append(dict(name=f'post:moon:{n}', planet='moon', levels=['0.44'], time=os.path.getmtime(f), source=s))
+    return sorted(o, key=lambda q: -q['time'])
+def moonfile(n): return next((f for f in (at('out', 's15', f'final_moon_full_{n}_linear.fits'), at('out', f'final_moon_full_{n}_linear.fits')) if os.path.exists(f)), at('out', 's15', f'final_moon_full_{n}_linear.fits'))
+def moonone(n):
+    q = next((q for q in moons() if q['name'] == n), None)
+    if not q: raise ValueError('This picture of the Moon is no longer there')
+    return q
+def mooninfo(n):
+    q = moonone(n); f = moonfile(q['source']); h = fits.getheader(f); t = json.load(open(os.path.join(HERE, f'{q["source"]}_full.json')))['telescope']; c = contrast(n.split(':')[-1], None); q.update(items=[dict(level='0.44', noise=None, beam=None, ringing=None, beyond=None, contrast=c, origin=[0, 0], satellites=[], solution=q['source'])], height=h['NAXIS2'], width=h['NAXIS1'], pixscale=t['pix'], D=t['D'], run=q['source'], corrected=False, halves=onefile.ours(f) == 'moon' and n.startswith('moon:')); return q
+def moonview(n, view):
+    q = moonone(n)
+    if view == 'all': return moonjpeg(at('out', f'post_{n.split(":")[-1]}_asinh.png' if n.startswith('post:') else f'final_moon_full_{q["source"]}_asinh.png'))
+    f = moonfile(q['source'])
+    if onefile.ours(f) != 'moon' or n.startswith('post:'): raise ValueError('The two halves of this picture are not stored')
+    with ONE: return _moonhalf(f, view, os.path.getmtime(f))
+@functools.lru_cache(3)
+def _moonhalf(f, view, stamp):          # green light, all | even | odd
+    with fits.open(f) as H: L = H['MOON_L'].data.astype(np.float32)
+    top = float(np.percentile(L[0, ::4, ::4], 99.95)); return look.jpeg((255*np.clip(.5 + (L[1] - L[2])/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 92) if view == 'noise' else look.jpeg((255*np.clip(show.curve(np.repeat(L[1 if view == 'even' else 2][..., None], 3, -1), float(np.median(L[0, ::4, ::4])), top), 0, 1) + .5).astype(np.uint8), 92)
+# ---- report
+def saved():          # pictures of planets made with the sliders: name, level, picture they were made from
+    o = []
+    for f in glob.glob(at('out', 'post_*_recipe.json')):
+        m = re.fullmatch(rf'post_({NAME})_n([\d.]+)_recipe\.json', os.path.basename(f))
+        try: s = json.load(open(f)).get('source') if m else None
+        except (OSError, ValueError): s = None
+        if s and (glob.glob(at('out', f'post_{glob.escape(m[1])}_n{m[2]}_asinh.*')) or glob.glob(at('out', f'post_{glob.escape(m[1])}_n{m[2]}_gamma*'))): o.append(dict(name=m[1], level=m[2], source=s, time=os.path.getmtime(f)))
+    return o
+def report(r):
+    import folder, rawio
+    if r.startswith('moon:'):
+        n = r[5:]; moonone(r); P = [dict(id=q['name'], text=('saved: ' if q['name'].startswith('post:') else 'as finished: ') + q['name'].split(':')[-1], time=q['time'], post=q['name'].startswith('post:')) for q in moons() if q['source'] == n]; cfg = json.load(open(os.path.join(HERE, f'{n}_full.json'))); c = max(cfg.get('all') or cfg['captures'], key=lambda c: c.get('frames') or 0); p = folder.look_path(c); utc = c.get('middle') or (rawio.middle(p) if p else '') or ''; what = 'Moon'; o = dict(physics='', picture=False, advice='', moon=True)
+    else:
+        F = facts(r); mo = F['motion']; N = {q['name'] for q in names() if any(solution(q['name'], b).removesuffix('_c') == r for b in q['levels'])}; P = [dict(id=f'{q["name"]}:{b}', text=f'as finished: {q["name"]}, noise {b} %', time=os.path.getmtime(fine(q['name'], b)), post=False) for q in names() if q['name'] in N for b in q['levels']] + [dict(id=f'post:{q["name"]}:{q["level"]}', text=f'saved: {q["name"]}, noise {q["level"]} %', time=q['time'], post=True) for q in saved() if q['source'] in N]
+        utc = folder.when(mo); what = str(mo.get('planet') or 'target').capitalize(); read = lambda f: open(f).read() if os.path.exists(f) else ''; f = at('out', f'physics_{r}'); p = look.full(F['capture']) if F['capture'] else ''; o = dict(physics=read(f + '.md'), picture=os.path.exists(f + '.png'), advice=read(at('out', f'advice_{r}.txt')), moon=False, settings=bool(F['settings']) and os.path.exists(at(F['settings'])))
+    P.sort(key=lambda q: (not q['post'], -q['time'])); d = os.path.dirname(p) if p else ''; d = d if d.startswith(ROOT + os.sep) and d != at('data') else at('results'); n = f'{what}_{utc[:10]}_{utc[11:13]}{utc[14:16]}UT_result' if utc else f'{what}_{r.split(":")[-1]}_result'; k = 1; b = n
+    while os.path.exists(os.path.join(d, n)): k += 1; n = b.replace('_result', f'_{k}_result')
+    return dict(o, run=r, pictures=P, parent=d, folder=n)
 # ---- satellites
 def runs():          # solutions of planets whose captures and settings are known, newest first
     o = []; have = {q['name']: q for q in names()}
@@ -93,7 +148,7 @@ def satellites(r):
     import faint, ephem; F = facts(r); mo = F['motion']; get = lambda k: json.load(open(at('data', f'{k}_{r}.json'))) if os.path.exists(at('data', f'{k}_{r}.json')) else None; B, A = get('beside'), get('faint'); planet = str(mo.get('planet', '')).lower(); path = look.full(F['capture']) if F['capture'] else ''
     if path.endswith('_codes.npy'): s = path[:-10] + '.source.json'; path = json.load(open(s)).get('path', path) if os.path.exists(s) else path
     if not planet: raise ValueError('This solution does not know its planet')
-    pix = F['pix']*F['zoom']; y0, x0, H, W = F['crop']; H, W = [v/F['zoom'] for v in (H, W)]; S = json.load(open(at(F['settings']))) if F['settings'] and os.path.exists(at(F['settings'])) else {}; w = (B or {}).get('window') or S.get('crop') or [y0, x0, H, W]
+    pix = F['pix']*F['zoom']; y0, x0, H, W = [v/F['zoom'] for v in F['crop']]; S = json.load(open(at(F['settings']))) if F['settings'] and os.path.exists(at(F['settings'])) else {}; w = (B or {}).get('window') or S.get('crop') or [y0, x0, H, W]
     c = mo.get('centre'); C = [w[i] + (c[i] - F['pad'][i] + .5)/F['zoom'] - .5 for i in (0, 1)] if c else None; O = {}
     utc = (A or {}).get('utc') or (dt.datetime.fromisoformat(mo['utc']) + dt.timedelta(seconds=(mo.get('tref') or 0) - (mo.get('mid') or 0))).isoformat(); mir = mo.get('mirror') or 1; north = (A or {}).get('north'); north = north if north is not None else mo['tilt'] + mir*ephem.geometry(planet, utc)['pole_PA'] if mo.get('tilt') is not None else None
     D = way(planet, utc); t0 = dt.datetime.fromisoformat(utc); kinds = {}

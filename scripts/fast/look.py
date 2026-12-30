@@ -9,6 +9,7 @@ import cv2, rawio, limbsmooth as ls; from scipy import ndimage as ndi
 from concurrent.futures import ThreadPoolExecutor
 FILES = ('.ser', '.npy', '.fit', '.fits'); PICS = ('.png', '.tif', '.tiff', '.fit', '.fits'); RINGS = (1.239, 1.526, 1.951, 2.027, 2.2694); ONE = threading.Lock()          # ring edges: ringsize.EDGES
 WORDS = dict(mercury='mercury|merkur', venus='venus|ven', mars='mars|mar', jupiter='jupiter|jup', saturn='saturn|sat', uranus='uranus|ura', neptune='neptune|neptun|nep')
+MOON = r'(?<![a-z])(moon|mond|lune|luna|lunar)(?![a-z])'          # in the name of the file or of its folder: the whole-frame Moon
 full = lambda p: os.path.normpath(os.path.join(ROOT, os.path.expanduser(p)))
 def pictures(d):          # names of the single frames in a folder, in order; [] if it is not a capture
     try: f = [q for q in os.listdir(d) if q.lower().endswith(PICS)]
@@ -68,7 +69,7 @@ def info(path):
     if 'texp' not in s: W_.append('No exposure time found beside the capture: enter it below, or it is taken from the time stamps')
     if s.get('texp', 0) > 60: W_.append('Long exposures average over the air: less detail can be found')
     if s.get('gaps', 0) > .02: W_.append(f'{100*s["gaps"]:.0f} % of the frames came late (dropped frames)')
-    mid = rawio.middle(p); pl = planet(p); W_ += [] if mid else ['No date and time found: enter the middle of the capture (UTC)']
+    mid = rawio.middle(p); pl = planet(p) or 'moon'*bool(re.search(MOON, os.path.basename(p).lower()) or re.search(MOON, os.path.basename(os.path.dirname(p)).lower())); W_ += [] if mid else ['No date and time found: enter the middle of the capture (UTC)']
     return dict(path=p, name=os.path.basename(p), tag=tag(p), frames=N, height=H, width=W, bits=b, depth=depth, pattern=c, camera=rawio.camera_name(p) or s.get('camera', ''), pixel_um=rawio.pixel_um(p) if p.lower().endswith('.ser') else None, texp=s.get('texp'), dt=s.get('dt'), filter=s.get('filter', ''), middle=mid, planet=pl, level=top/unit, warnings=W_, textfile=os.path.basename(rawio.textfile(p).get('[file]', '')))
 def jpeg(a, q=90): return cv2.imencode('.jpg', a[..., ::-1] if a.ndim == 3 else a, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
 def show(a, faint=False):          # non-linear brightness (asinh); faint: what is a few thousandths of the target

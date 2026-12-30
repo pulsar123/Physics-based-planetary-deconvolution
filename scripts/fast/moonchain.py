@@ -1,13 +1,14 @@
 """moonchain: full-frame Moon (or any target that fills the sensor), raw captures -> finished picture out/final_moon_full_NAME_asinh.png.  One step after another, time of every step in data/chain_NAME.txt; started again after a
 stop, finished steps are skipped (delete the list to start afresh).  Nothing about the captures has to be typed in: main capture = the one with most frames; place of the pictures on each other and usable area from the shifts that
 stack.py measured; reference patch = the piece with most detail; telescope's aberrations, seeing, blur of the stack from that patch, solved from the same frames.
+A list that belongs to other captures or another telescope is not continued (message); fresh=1 begins again.
 usage: moonchain.py NAME --D 0.2 --eps 0.465 --pix 0.105 [ref=data/fast_X.npz r0=cm,cm..] [patch=y,x,H,W] [mosaic options, e.g. share=.4 rounds=2] [newtarget options: --filter --texp ...] tag=capture [tag=capture ...]
   ref: earlier solution of the same telescope and night: its aberrations are taken over and the start stage (15 min) is saved; r0: seeing of the captures in the order given, default: from ref
   patch: reference patch (px of the main capture's mean frame), default: chosen from the stack
 Limits (said with a message, not found out by a bad picture): colour camera with a Bayer pattern and 8 bits; lambda/D between 4.4 and 8.3 px of the sensor"""
 import sys, os, json, math, time, subprocess, numpy as np
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'); os.chdir(ROOT); sys.path[:0] = ['scripts/fast', 'scripts']
-import rawio
+import rawio, report
 BAND = 535e-9
 def rectangle(m):          # largest rectangle of ones: y, x, h, w
     best = (0, 0, 0, 0, 0); H = np.zeros(m.shape[1] + 1, int)
@@ -34,13 +35,17 @@ def main(argv):
     assert caps, 'no capture named: tag=file'; o = dict(zip(new[::2], new[1::2])); miss = [k for k in ('--D', '--eps', '--pix') if k not in o]; assert not miss, f'telescope: give {" and ".join(miss)} (aperture in m, central obstruction / aperture, arcsec per px)'; assert all(os.path.isfile(f) for _, f in caps), 'the full-frame chain needs SER or .npy files, not folders'; D, pix = float(o['--D']), float(o['--pix']); ld = BAND/D/math.radians(pix/3600); assert 4.4 <= ld <= 8.3, f'lambda/D is {ld:.1f} px here; the full-frame chain works between 4.4 and 8.3 px (use newtarget.py with --window and solve.py for a piece of the target)'
     for t, f in caps:
         A = rawio.open_raw(f); b = o.get('--bayer') or rawio.pattern(f); assert A.dtype == np.uint8 and 'M' not in b.upper(), f'{f}: the full-frame chain needs 8-bit frames of a colour camera ({A.dtype}, {b})'; assert min(A.shape[1:]) >= 512 and len(A) >= 150, f'{f}: at least 512 rows and 150 frames'
-    r0 = dict(zip([t for t, _ in caps], opt.pop('r0').split(','))) if 'r0' in opt else {}; ref = opt.pop('ref', None); pt = [int(v) for v in opt.pop('patch').split(',')] if 'patch' in opt else None; caps = sorted(caps, key=lambda q: -len(rawio.open_raw(q[1]))); T = f'data/chain_{N}.txt'; os.makedirs(f'data/chain_{N}', exist_ok=True); open(T, 'a').close(); env = dict(os.environ, PATH=os.environ['PATH'] + ':/usr/local/cuda/bin', PYTHONPATH='scripts/fast', PYTHONUNBUFFERED='1'); py = sys.executable; tags = [f'{N}{t}' for t, _ in caps]; say = lambda s: print(s, flush=True)
+    r0 = dict(zip([t for t, _ in caps], opt.pop('r0').split(','))) if 'r0' in opt else {}; ref = opt.pop('ref', None); pt = [int(v) for v in opt.pop('patch').split(',')] if 'patch' in opt else None; caps = sorted(caps, key=lambda q: -len(rawio.open_raw(q[1]))); T = f'data/chain_{N}.txt'; os.makedirs(f'data/chain_{N}', exist_ok=True); told = f'data/chain_{N}/asked.json'; ask = dict(captures=sorted([os.path.realpath(f), t] for t, f in caps), options=o, more=dict(opt, ref=ref or '', patch=pt or ''))
+    if opt.pop('fresh', '') == '1' and os.path.exists(T): os.remove(T)
+    ask['more'].pop('fresh', None); was = json.load(open(told)) if os.path.exists(told) else None; assert was is None or was == ask or not os.path.exists(T) or not open(T).read().strip(), f'"{N}" was begun with other captures or options: choose another name, or add fresh=1 to begin again'; json.dump(ask, open(told, 'w'), indent=1); open(T, 'a').close(); env = dict(os.environ, PATH=os.environ['PATH'] + ':/usr/local/cuda/bin', PYTHONPATH='scripts/fast', PYTHONUNBUFFERED='1'); py = sys.executable; tags = [f'{N}{t}' for t, _ in caps]; say = lambda s: print(s, flush=True)
     def step(name, *a, **e):
-        if any(l.startswith(name + ' ') for l in open(T)): return
-        t0 = time.time()
+        if any(l.startswith(name + ' ') for l in open(T)): say(f'{name}: done before'); return report.emit('chain', step=name, state='done')
+        t0 = time.time(); report.emit('chain', step=name, state='now')
         with open(f'data/chain_{N}/{name}.log', 'w') as f: r = subprocess.run([py, *map(str, a)], stdout=f, stderr=subprocess.STDOUT, env=dict(env, **e)).returncode
-        if r: say(f'STOPPED at {name}, see data/chain_{N}/{name}.log'); sys.exit(1)
-        l = f'{name} {time.time() - t0:.0f} s'; say(l); open(T, 'a').write(l + '\n')
+        if r: say(''.join(open(f'data/chain_{N}/{name}.log', errors='replace').readlines()[-15:])); say(f'STOPPED at {name}, see data/chain_{N}/{name}.log'); sys.exit(1)
+        l = f'{name} {time.time() - t0:.0f} s'; say(l); open(T, 'a').write(l + '\n'); report.emit('chain', step=name, state='done')
+    L = open(T).read().splitlines(); k = next((i for i, l in enumerate(L) if l.startswith('reference ')), None)
+    if k is not None and not os.path.exists(f'data/state_{N}.pt'): say('the state of the solver that the pieces of the frame start from is missing: repeated from the step reference on'); open(T, 'w').write(''.join(l + '\n' for l in L[:k]))
     pat = o.get('--bayer', '')
     step('stack', '-c', f"""
 import torch, stack; ref = None
