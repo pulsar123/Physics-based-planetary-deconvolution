@@ -1,5 +1,13 @@
 # Change log
 
+## 2026-12-30, tenth part: first full-size test of the application
+
+### Fixed
+- The pixel size of Player One cameras named after planets (Uranus-C, Neptune-C, Neptune-C II, Mars-C, Saturn-C) is known now, so f-ratio and focus error in mm appear in the reports.
+- Reports show the plain name of the camera, without maker and temperature.
+- **Captures** tab: the numbers to check come into view when the settings are ready.
+- **Report** tab: another place chosen for a result folder is remembered only for captures from the same folder. Before, it was used for every later target.
+
 ## 2026-12-30, ninth part: the application after an independent review
 
 ### Added

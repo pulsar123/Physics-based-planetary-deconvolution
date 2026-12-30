@@ -24,9 +24,12 @@ def header(path):
 PIXEL = {120: 3.75, 130: 3.75, 174: 5.86, 178: 2.4, 183: 2.4, 224: 3.75, 226: 1.85, 249: 5.86, 287: 6.9, 290: 2.9, 294: 4.63, 385: 3.75, 432: 9., 455: 3.76, 462: 2.9, 464: 2.9, 482: 5.8, 485: 2.9, 533: 3.76, 571: 3.76, 585: 2.9, 662: 2.9, 664: 2.9, 676: 2., 678: 2., 715: 1.45, 1600: 3.8, 2600: 3.76, 6200: 3.76}          # size of the pixels (micrometres) by the number of the sensor in the camera's name (Sony IMX..., ZWO ASI..., QHY5III...)
 def camera_name(path):              # as the capture program wrote it into the file
     if not path.lower().endswith('.ser'): return ''
-    with open(path, 'rb') as f: f.seek(82); return f.read(40).decode('latin1').strip('\0 ')
+    import re          # SharpCap and others write MAKER=NAMEtemp=19.3
+    with open(path, 'rb') as f: f.seek(82); return re.sub(r'\s*temp=.*$', '', re.sub(r'^\w+=', '', f.read(40).decode('latin1').strip('\0 ')))
+NAMED = {'uranus': 585, 'neptune-c ii': 464, 'neptune-m ii': 464, 'neptune': 178, 'mars': 462, 'saturn': 533}          # Player One names its cameras after planets: the sensor in them
 def pixel_um(path):                 # None: not known
-    import re; return next((PIXEL[int(n)] for n in re.findall(r'(?<!\d)\d{3,4}(?!\d)', re.sub(r'(?i)5III', ' ', camera_name(path))) if int(n) in PIXEL), None)
+    import re; c = camera_name(path).lower(); n = next((v for k, v in NAMED.items() if re.search(rf'(?<![a-z]){k}(?![a-z])', c.replace('_', '-'))), None)
+    return PIXEL[n] if n else next((PIXEL[int(n)] for n in re.findall(r'(?<!\d)\d{3,4}(?!\d)', re.sub(r'(?i)5III', ' ', camera_name(path))) if int(n) in PIXEL), None)
 def open_raw(path):
     if not path.lower().endswith('.ser'):
         if not path.lower().endswith('.npy'): sys.exit(f'{path}: this kind of file is not read.  Captures are SER files, .npy arrays, FITS cubes, or folders of single raw frames (PNG, TIFF, FITS).  AVI and other video files are not suitable')
