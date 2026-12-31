@@ -6,7 +6,20 @@
 #   RENDER="0.44 name"   also makes the final images in there (render.py with this noise budget and name; they appear in out/s15/)
 #   ONLYRENDER=1         makes only the images, from the statistics data/fast_LABEL.npz of an earlier run (name no tags)
 set -e; P=$(cd "$(dirname "$0")/../.." && pwd); CFG=$(realpath "$1"); LABEL=$2; shift 2; TAGS="$*"; ROOM=$P/room_$LABEL; rm -rf "$ROOM"; mkdir -p "$ROOM"/{scripts/fast,data,out,.venv}
-for f in solve fmfbd detector motion refraction turb aniso exchange moons speckle outline provenance rawio image render zero coarse fade show derotate satellites edgering limbsmooth memory camera airerror advise framepower contrast beside onefile faint; do cp "$P/scripts/fast/$f.py" "$ROOM/scripts/fast/"; done; cp "$P/scripts/ephem.py" "$ROOM/scripts/fast/"; cp "$P"/scripts/fast/*.so "$ROOM/scripts/fast/"; cp "$P/scripts/mfbd.py" "$P/scripts/psfmodel.py" "$ROOM/scripts/" 2>/dev/null || true; 
+# program files: solve.py, render.py and whatever they import or start, found in the programs themselves
+"$P/.venv/bin/python" - "$P" "$ROOM" <<'PY'
+import ast, os, shutil, sys
+P, room = sys.argv[1:]; todo, seen = ['solve', 'render'], set(); path = lambda m: next((f for f in (f'scripts/fast/{m}.py', f'scripts/{m}.py') if os.path.exists(os.path.join(P, f))), None)
+while todo:
+    m = todo.pop(); f = path(m)
+    if not f or m in seen: continue
+    seen.add(m); shutil.copyfile(os.path.join(P, f), os.path.join(room, f))
+    for n in ast.walk(ast.parse(open(os.path.join(P, f), encoding='utf-8').read())):
+        if isinstance(n, ast.Import): todo += [a.name for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and n.module: todo.append(n.module)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith('.py'): todo.append(os.path.basename(n.value)[:-3])          # a program started by name
+PY
+cp "$P"/scripts/fast/*.so "$ROOM/scripts/fast/"
 # captures lie at their own places (SER files on a data drive, .npy in data/): in the room each one is data/TAG.EXTENSION
 FILES=$("$P/.venv/bin/python" - "$CFG" "$ROOM/config.json" "$P" $TAGS <<'PY'
 import json, os, sys
@@ -30,4 +43,4 @@ unshare -rnm bash -c '
   echo "every file of the project, the data drives and the temporary folders that exist in here:"; (find "$P" /mnt /tmp /home /root -path "*/.venv" -prune -o -type f -printf "   %p  %s bytes\n" 2>/dev/null || true) | sort -u
   echo "picture or array files anywhere else on this system (outside installed packages):"; (find / \( -path /proc -o -path /sys -o -path /usr -o -path "$P" -o -path /snap -o -path /var/lib \) -prune -o -type f \( -name "*.fits" -o -name "*.fit" -o -name "*.tif*" -o -name "*.np[yz]" -o -name "*.pt" -o -name "*.png" \) -print 2>/dev/null || true) | head -20; echo "   (end of list)"
   '"${CLEAN_CMD:-if [ -z \"\$ONLYRENDER\" ]; then .venv/bin/python -u scripts/fast/solve.py config.json \"\$LABEL\"; fi; if [ -n \"\$RENDER\" ]; then .venv/bin/python -u scripts/fast/render.py \"\$LABEL\" \$RENDER; fi}"'
-' || echo "clean room: the program stopped with an error"; mkdir -p "$P/out/s15"; mv "$ROOM"/out/s15/* "$P/out/s15/" 2>/dev/null || true; mv "$ROOM"/out/contrast_* "$P/out/" 2>/dev/null || true; mv "$ROOM"/data/render_*.npy "$P/data/" 2>/dev/null || true; [ -n "$ONLYRENDER" ] && rm -f "$ROOM"/data/fast_*.npz; mv "$ROOM"/data/fast_*.npz "$P/data/" 2>/dev/null || true; mv "$ROOM"/data/*.pt "$P/data/" 2>/dev/null || true; rm -rf "$ROOM"
+' || echo "clean room: the program stopped with an error"; mkdir -p "$P/out/s15"; mv "$ROOM"/out/s15/* "$P/out/s15/" 2>/dev/null || true; mv "$ROOM"/out/contrast_* "$P/out/" 2>/dev/null || true; mv "$ROOM"/out/advice_* "$P/out/" 2>/dev/null || true; mv "$ROOM"/data/advice_* "$P/data/" 2>/dev/null || true; mv "$ROOM"/data/render_*.npy "$P/data/" 2>/dev/null || true; [ -n "$ONLYRENDER" ] && rm -f "$ROOM"/data/fast_*.npz; mv "$ROOM"/data/fast_*.npz "$P/data/" 2>/dev/null || true; mv "$ROOM"/data/*.pt "$P/data/" 2>/dev/null || true; rm -rf "$ROOM"
