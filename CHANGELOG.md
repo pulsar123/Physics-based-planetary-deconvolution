@@ -4,6 +4,8 @@
 
 ### Changed
 - White paper: Claude is the first author, Sergey Mashchenko the second, as supervisor.
+- White paper corrected after an independent review: post-processing described (new section 6.5), what the Moon takes from the stack and the size of its contrast factor, the spectral prior for turning globes, the definition of the noise, the different aberrations found on the Moon and on Saturn, tables of the solutions and of all constants chosen by hand, 17 more references, and more careful claims.
+- README: the same disclosures in short.
 
 ## 2026-12-30, eleventh part: white paper
 

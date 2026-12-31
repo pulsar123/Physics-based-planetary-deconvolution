@@ -272,9 +272,9 @@ The physics, the equations and the numerical methods, with references and two wo
 1. **Prepare:** measure the camera, the position of the target in every frame, scale and orientation.
 2. **Global search:** aberrations of the telescope and seeing, from many random starts at once. The picture need not be known for this.
 3. **Solution:** wavefront of every frame and the picture, in turns, first on some frames, then on all; separately for two halves of the frames. Green first, then red and blue.
-4. **Picture:** on a grid finer than the camera's, with only two rules: light is never negative, and neighbouring slopes are alike except at edges. As much detail as the allowed noise permits is then put back from the frames.
+4. **Picture:** on a grid finer than the camera's, with two rules: light is never negative, and neighbouring slopes are alike except at edges. On a turning globe the finest scales are also damped a little where the noise is stronger than the detail expected there. As much detail as the allowed noise permits is then put back from the frames.
 
-A guard stops the solver if it opens anything but the raw captures and its own data. Detail finer than the telescope's limit can only come from the two rules, not from the frames; its share is measured and kept small.
+A guard stops the solver and the renderer if they open anything but the raw captures and their own data; it does not cover the remaining-aberrations step, the post-processing and the Moon. The Moon's brightness on large scales (above about 11″), its outer border and its color come from the sharpened stack of the same frames. Detail finer than the telescope's limit can only come from the two rules, not from the frames; its share is measured and kept small.
 
 <details>
 <summary><b>Physical effects in the model</b></summary>
@@ -300,7 +300,7 @@ Not in the model: shadows of satellites on the rings, satellites behind the ring
 
 ## Example: Saturn
 
-The same evening, a 200 mm telescope. Above: one capture, the best 25 % of 25 000 frames stacked with AutoStakkert!4 and sharpened with BlurXTerminator. Below: this program, all four captures (95 000 frames), post-processed, with grain.
+The same evening, a 200 mm telescope. Above: one capture, the best 25 % of 25 000 frames stacked with AutoStakkert!4 and sharpened with BlurXTerminator. Below: this program, all four captures (95 000 frames), post-processed: contrast restored, waves beside edges removed, falloff at the limb rebuilt from the law of light scattering (up to 5 %), and artificial grain (about 1 %).
 
 ![Saturn, AutoStakkert!4 and BlurXTerminator](images/saturn_as4_bxt.png)
 
