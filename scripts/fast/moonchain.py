@@ -4,6 +4,7 @@ stack.py measured; reference patch = the piece with most detail; telescope's abe
 A list that belongs to other captures or another telescope is not continued (message); fresh=1 begins again.
 usage: moonchain.py NAME --D 0.2 --eps 0.465 --pix 0.105 [ref=data/fast_X.npz r0=cm,cm..] [patch=y,x,H,W] [mosaic options, e.g. share=.4 rounds=2] [newtarget options: --filter --texp ...] tag=capture [tag=capture ...]
   ref: earlier solution of the same telescope and night: its aberrations are taken over and the start stage (15 min) is saved; r0: seeing of the captures in the order given, default: from ref
+       Better: the telescope as a planet of the same night showed it, turned by the angle of the camera (turned.py makes the file); the Moon alone can give a wrong telescope
   patch: reference patch (px of the main capture's mean frame), default: chosen from the stack
 Limits (said with a message, not found out by a bad picture): colour camera with a Bayer pattern and 8 bits; lambda/D between 4.4 and 8.3 px of the sensor"""
 import sys, os, json, math, time, subprocess, numpy as np
