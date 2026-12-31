@@ -2,6 +2,10 @@
 
 ## 2026-12-30, tenth part: first full-size test of the application
 
+### Changed
+- New README: the application and its features first, new installation steps, help for common problems. Terminal commands and methods are shorter and folded.
+- `build.sh` makes the folders the programs need, and finds the CUDA compiler in its usual place without a change of `PATH`.
+
 ### Fixed
 - The pixel size of Player One cameras named after planets (Uranus-C, Neptune-C, Neptune-C II, Mars-C, Saturn-C) is known now, so f-ratio and focus error in mm appear in the reports.
 - Reports show the plain name of the camera, without maker and temperature.

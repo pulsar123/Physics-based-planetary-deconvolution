@@ -4,7 +4,7 @@ Turns raw video frames of a planet or the Moon into a sharp picture, by modellin
 
 ![Saturn with Enceladus and Tethys](images/saturn_satellites.png)
 
-*Saturn with its satellites Enceladus and Tethys, 200 mm telescope. Non-linear brightness (asinh); contrast raised, and both satellites shown much brighter than they are.*
+*Saturn with its satellites Enceladus and Tethys, 200 mm telescope. Non-linear brightness (asinh, a curve that lifts dark areas); contrast raised, and both satellites shown much brighter than they are.*
 
 **Contents:** [What it does](#what-it-does) · [What you need](#what-you-need) · [Installation](#installation) · [Quick start](#quick-start) · [The application, tab by tab](#the-application-tab-by-tab) · [The sliders](#the-sliders-of-the-finish-tab) ·
 [Your files](#where-your-files-are) · [Recording good captures](#recording-good-captures) · [Terminal](#using-the-terminal) · [How it works](#how-it-works) · [Example](#example-saturn) · [Limits](#known-limits) · [Problems](#if-something-goes-wrong)
@@ -15,8 +15,8 @@ The usual way is to stack the best frames and to sharpen the stack with an estim
 and finds the one picture that explains all frames at once (multi-frame blind deconvolution).
 
 **The picture**
-- One main choice: how much noise the picture may have. The program goes as fine as that noise allows.
-- No invented detail: no trained network, and no picture of the planet, takes part. The noise is measured honestly: two halves of the frames are solved separately, and what only one of them shows is noise.
+- One main choice: how much noise the picture may have, in percent of its brightest place. The program goes as fine as that noise allows.
+- No invented detail: no trained network, and no picture of the planet, takes part (one exception: at slow exposures of Uranus and Neptune the known size of the planet is used, see [Known limits](#known-limits)). The noise is measured honestly: two halves of the frames are solved separately, and what only one of them shows is noise.
 - The rotation of the planet during the captures is taken out (derotation). Satellites and their shadows in front of the planet are followed on their own paths.
 - Several captures of one evening can be combined.
 - The Moon can be solved over the whole frame.
@@ -66,7 +66,7 @@ Everything that follows is typed in this Ubuntu window.
 nvidia-smi
 ```
 
-**3. Basic tools:**
+**3. Basic tools.** `sudo` asks for your Ubuntu password; nothing is shown while you type it.
 
 ```bash
 sudo apt update && sudo apt install -y build-essential git curl
@@ -90,7 +90,7 @@ git clone ADDRESS planets
 cd planets
 ```
 
-Keep it inside Linux (your home folder), not under `/mnt/c`, which is much slower.
+Keep the program inside Linux (your home folder), not under `/mnt/c`, which is much slower. This concerns the program only: your captures can stay on a Windows drive.
 
 **7. Python packages** (about 3 GB to download):
 
@@ -116,22 +116,26 @@ bash scripts/fast/build.sh
 **To update later**, in the main folder. Your captures, settings and results stay:
 
 ```bash
-git pull && bash scripts/fast/build.sh
+git pull
+source .venv/bin/activate
+uv pip install -r requirements.txt
+bash scripts/fast/build.sh
 ```
 
 ## Quick start
 
-Start the application in the main folder of the program:
+Open the Ubuntu (Linux) window, go to the main folder of the program, and start the application. Leave the window open while you use it.
 
 ```bash
+cd ~/planets
 .venv/bin/python scripts/fast/app.py
 ```
 
 Open **http://localhost:8765** in your browser. With WSL2 that is your normal browser in Windows. Then:
 
-1. **Captures:** find your capture and click it. A Windows path such as `D:\Jupiter` can be typed into the field. Choose the planet, say whether the picture is mirrored, enter aperture and obstruction, and press *Prepare* (about a minute).
+1. **Captures:** find your capture and click it. A Windows path such as `D:\Jupiter` can be typed into the field, then press Enter. Choose the planet, say whether the picture is mirrored, enter aperture and obstruction, and press *Prepare* (about a minute).
 2. **Check the list of numbers** that appears. The result rests on them. If something looks odd, the *Orientation* tab shows the calculated planet over your picture.
-3. **Solve:** press *Quick test* first if this is a new telescope or camera. It usually takes 3 to 10 minutes and gives a rough picture. Then press *Start full run*.
+3. **Solve:** press *Quick test* first if this is a new telescope or camera. It usually takes 3 to 10 minutes and shows a rough picture in green light on the same tab, only to see whether the settings are right. Then press *Start full run*.
 4. **Finish:** move the sliders until you like the picture, and press *Save*.
 5. **Report:** read what to change next time, and press *Make the folder* to get everything in one place.
 
@@ -139,7 +143,7 @@ To end the application, press *Quit* in the page. A run goes on without it; star
 
 ## The application, tab by tab
 
-What is running stands at the top of every tab, with a *Stop* button. One run at a time: each needs the whole graphics card, so the sliders of the Finish tab rest meanwhile and keep their positions.
+What is running stands at the top of every tab, with a *Stop* button. A planet run that is stopped begins again from the start; a Moon run goes on where it was. One run at a time: each needs the whole graphics card, so the sliders of the Finish tab rest meanwhile and keep their positions.
 
 Only your own computer can open the page. Nothing is sent anywhere, except the questions about satellites described [below](#satellites).
 
@@ -151,9 +155,9 @@ Choose one or more captures of one target from one night. The page shows their m
 - **Obstruction** is the diameter of the secondary mirror divided by the aperture: 0 for a refractor, about 0.34 for a Schmidt-Cassegrain.
 - **Image scale** can stay empty for Jupiter, Saturn, Mars and Venus: it is measured. It is needed for Uranus, Neptune and the Moon: 206 × pixel size in µm / focal length in mm, Barlow included.
 - **Filter** is needed only for a camera without color filters.
-- *Used before* fills in a telescope from earlier settings. *Expert settings* holds what is rarely needed, such as exposure (if no text file tells it), a window on the sensor, or the direction of north.
+- *Used before* fills in a telescope from earlier settings. *Expert settings* holds what is rarely needed, such as exposure (if no text file tells it), a window on the sensor (*Draw it* with the mouse), the direction of north, or a *faster capture of the same night*, which helps with the slow exposures of Uranus and Neptune.
 
-*Prepare* measures the camera and the position of the target in every frame, and writes a settings file. For the **Moon** the button starts the whole way to the finished picture instead (20 to 40 minutes). A Moon run that was stopped goes on where it was when it is started again with the same name.
+*Prepare* measures the camera and the position of the target in every frame, and writes a settings file. For the **Moon** the button starts the whole way to the finished picture instead (20 to 40 minutes). To continue a stopped Moon run, start it again with the same name and captures.
 
 ### Orientation
 
@@ -168,10 +172,10 @@ The calculated outline, night side, rings, north and satellites, drawn over the 
 *Start full run* does everything up to the finished picture and the report. While it works you see:
 
 - **Goodness of fit:** every start of the global search, as a line that falls. Many lines ending at the same lowest level mean a reliable solution. A sentence at the top says how clear it is.
-- **Parameters:** all numbers of the model, with start value and present value.
+- **Parameters:** the numbers shared by all frames (errors of the telescope, seeing), with start value and present value.
 - **Wavefront of the telescope**, the **blur of single frames**, and the **picture so far**.
 
-**Noise allowed in the picture** is the main choice. 0.44 % is a good value; a short capture at a very fine scale can look better with 0.7 %. Several values, separated by commas, give several pictures.
+**Noise allowed in the picture** is the main choice. 0.44 % of the brightest place is a good value; a short capture at a very fine scale can look better with 0.7 %. Several values, separated by commas, give several pictures.
 
 ### Picture
 
@@ -186,10 +190,10 @@ More noise levels can be calculated here without solving again. For the Moon, th
 
 The whole sensor, with every known satellite at its predicted place, and a list: magnitude, signal to noise, found or too faint, and the faintest magnitude that would have been seen.
 
-- After every solution the whole frames are searched by themselves: they are added up along every possible path, so a satellite need not be visible in any single frame.
+- After every full run the whole frames are searched automatically: they are added up along every possible path, so a satellite need not be visible in any single frame.
 - A bright enough satellite outside the planet's window gets a sharp picture of its own and is put at its place. You can switch it off here. Fainter ones are listed only.
 - Known satellites are also looked for at their predicted places, which goes deeper. Their places come from [JPL Horizons](https://ssd.jpl.nasa.gov/horizons/). Only the numbers of the bodies and the time are sent; *Prepare* asks there too. Without internet everything else works, but a satellite or shadow that crosses the planet is then blurred.
-- If all satellites sit beside their places, the clock of the capture computer was wrong. Enter the difference and search again.
+- If all satellites sit beside their places, the clock of the capture computer was wrong. Enter by how many seconds it was slow (negative if it was fast) and search again.
 
 ### Finish
 
@@ -197,14 +201,15 @@ The whole sensor, with every known satellite at its predicted place, and a list:
 
 *Before on the left, after on the right.*
 
-Post-processing with sliders, for planets taken in color. The picture follows at once with a preview, and the exact one replaces it after a few seconds. *Compare* shows the divider, *Hold: before* the original while you press it. *Save* writes the picture and the slider positions; choose it in the list later to go on where you stopped.
+Post-processing with sliders, for planets taken in color. The picture follows at once with a preview, and the exact one replaces it after a few seconds. *Compare* shows the divider, *Hold: before* the original while you press it. *Save* writes the picture and the slider positions; choose it in the list later to go on where you stopped. *Undo* takes back the last change, *Reset sliders* all of them.
 You can also open a `_fine.fits` or `_linear_before_post.fits` file that somebody gave you. All sliders are explained [below](#the-sliders-of-the-finish-tab).
 
 ### Report
 
 - **What to change for the next recording**, most rewarding first, with what each fault cost: focus, collimation, dispersion corrector, exposure, focal length, camera settings.
 - **What the frames say** about telescope, air, mount and camera.
-- **Result folder:** picture (PNG, TIFF, JPEG), linear data (FITS), average of the frames beside the result, reports, and a text that explains the files. An existing folder is never changed.
+- **Result folder:** picture (PNG, TIFF, JPEG), linear data (FITS), average of the frames beside the result, reports, and a text that explains the files, with your own remarks at the top. An existing folder is never changed.
+- For the Moon this tab makes only the result folder.
 
 ### In every picture
 
@@ -226,8 +231,8 @@ The default positions are a good start. Double click on a slider sets it back.
 | **Width of the zone at the limb** | 0.4-3, 1 | how far in from the limb the rebuilding reaches |
 | **Soften the edge** | 0-2, 1 | makes the outline no sharper than the detail inside, so that the disk does not look cut out |
 | **Brightness, evened out** (satellites) | 0-1, 0 | 0: true ratios between the satellites. To the right: brighter and more alike |
-| **Brightness** | asinh curve | *Asinh curve:* lifts dark areas, keeps bright ones from burning out. *Gamma:* the usual power law, with a slider of its own |
-| **Grain, %** and **Grain size** | 0-3, 0 | fine random grain, made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information; try 1.6 for a large Jupiter |
+| **Brightness** | asinh curve | *Asinh curve:* lifts dark areas, keeps bright ones from burning out. *Gamma:* the usual power law, with a slider of its own (0.5-4, 2.2) |
+| **Grain, %** and **Grain size, px** | 0-3, 0 and 0.3-1.5, 0.45 | fine random grain, made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information; try 1.6 for a large Jupiter |
 | **File type** | PNG 16 bit | PNG or TIFF with 16 bit, PNG or JPEG with 8 bit. *And linear FITS* also saves the data with linear brightness |
 
 A note below a slider says when it has no effect on this picture. *What the steps did*, below the sliders, lists every step with numbers. These steps are for the eye: **for measuring, use the file from before the post-processing.**
@@ -238,7 +243,7 @@ Everything stays in the main folder of the program. `RUN` is the name you gave t
 
 | Place | What |
 |---|---|
-| `out/final_PLANET_RUN_n0.44_asinh.png` | finished picture, before the Finish tab |
+| `out/final_PLANET_RUN_n0.44_asinh.png` | finished picture, before the Finish tab (Moon: `final_moon_full_RUN_asinh.png`) |
 | `out/post_NAME_n0.44_asinh.png` | pictures saved in the Finish tab, with `..._recipe.json` (slider positions) |
 | `out/s15/RUN_n0.44_fine.fits` | linear picture with all that the sliders need. Complete in itself: it can be copied and opened on another computer |
 | `out/advice_RUN.txt`, `out/physics_RUN.md` | the reports |
@@ -252,7 +257,8 @@ Your captures are only read, never changed. With WSL2 you find the main folder i
 
 - **Raw frames:** SER, FITS cube, `.npy`, or a folder of single PNG, TIFF or FITS frames, 8 to 16 bit. For a color camera save the raw Bayer frames (RAW8 or RAW16). No AVI or other video, no debayering, stacking or sharpening.
 - **Many short exposures:** 5 to 30 ms, 10 000 frames or more for Jupiter and Saturn. A few thousand work too, with more noise or less detail.
-- **Fine image scale:** a focal ratio of about 6 to 10 times the pixel size in µm (f/17 to f/29 for 2.9 µm pixels). The whole-frame Moon needs 8 to 15 times, at least 512 rows, and 8-bit frames of a color camera.
+- **Fine image scale:** best 4 to 6 pixels per λ/D (the page shows this number), which is a focal ratio of about 7.5 to 11 times the pixel size in µm (f/22 to f/32 for 2.9 µm pixels). Coarser captures, down to about 3 pixels, work too but lose some detail.
+- **The whole-frame Moon** needs 4.4 to 8.3 pixels per λ/D (about 8.3 to 15 times), and SER or `.npy` files with 8-bit frames of a color camera, at least 150 frames of 512 rows.
 - **Keep the text file** of the capture program (SharpCap, FireCapture) beside the capture, with the same name. Exposure and time are read from it.
 - **Set the clock** of the computer. The time (UTC) is needed for rotation and satellites.
 - Keep the whole planet in the frame. It may wander over the sensor.
