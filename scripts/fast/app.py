@@ -20,13 +20,15 @@ def job(q):          # what the page asks for -> job for jobs.py
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,50}', run): raise ValueError('Name of the run: use letters, digits, _ and -')
     if not s: raise ValueError('Choose a settings file')
     if os.path.exists(os.path.join(ROOT, 'data', f'fast_{run}.npz')) and q.get('over') is not True: raise FileExistsError(f'A solution named "{run}" already exists. Replace it?')
+    return solving(q, run, s['file'], s['planet'], s['utc'], test)
+def solving(q, run, file, planet, utc, test=False):          # everything from the settings file to the report
     env, budget = params.check(q.get('values') or {}); env = {**env, **params.TEST} if test else env; f = lambda n: os.path.join(jobs.FAST, n)
-    st = [dict(name='solve', title='Solve', args=[f('solve.py'), f(s['file']), run], env=env)]
+    st = [dict(name='solve', title='Solve', args=[f('solve.py'), f(file), run], env=env)]
     if not test:
-        if s['planet'] and s['utc']: st.append(dict(name='aberr', title='Remaining aberrations', args=[f('aberr.py'), run, run + '_c', s['planet'], s['utc']], optional=True))
+        if planet and utc: st.append(dict(name='aberr', title='Remaining aberrations', args=[f('aberr.py'), run, run + '_c', planet, utc], optional=True))
         st += [dict(name='render', title='Picture', args=[f('render.py'), '{solution}', budget, run], env={'SATS': env['SATS']} if 'SATS' in env else {})]
-        st += [dict(name='final', title='Finished picture' + (f' {b} %' if ',' in budget else ''), args=[f('saturnfinal.py'), f'{run}:{b}'], env={'TARGET': s['planet']} if s['planet'] else {}) for b in budget.split(',')] + [dict(name='physics', title='Report', args=[f('physics.py'), run, f(s['file'])], optional=True)]
-    return dict(run=run, settings=s['file'], test=test, planet=s['planet'], budgets=budget.split(','), values=q.get('values') or {}, steps=st)
+        st += [dict(name='final', title='Finished picture' + (f' {b} %' if ',' in budget else ''), args=[f('saturnfinal.py'), f'{run}:{b}'], env={'TARGET': planet} if planet else {}) for b in budget.split(',')] + [dict(name='physics', title='Report', args=[f('physics.py'), run, f(file)], optional=True)]
+    return dict(run=run, settings=file, test=test, planet=planet, budgets=budget.split(','), values=q.get('values') or {}, steps=st)
 def outputs(i):          # finished pictures made by this job, not by a later run of the same name
     j = jobs.read(jobs.folder(i), 'job.json', {}); s = jobs.state(i)
     if j.get('test') or not j or j.get('kind', 'solve') not in ('solve', 'moon'): return []
@@ -62,7 +64,7 @@ def number(q, k, what, lo, hi, need=False):          # field of the form -> text
     try: x = float(v); assert lo <= x <= hi
     except (ValueError, AssertionError): raise ValueError(f'{what}: a number from {lo:g} to {hi:g} is needed')
     return f'{x:.8g}'
-def prepare(q):          # form of the Captures tab -> job that runs newtarget.py
+def prepare(q, tag=None):          # form of the Captures tab -> job that runs newtarget.py
     name = str(q.get('name', '')).strip(); C = [look.full(str(p)) for p in q.get('captures') or []]; f = os.path.join(HERE, name + '.json')
     if not C: raise ValueError('Choose at least one capture')
     if len(C) > 40 or len(set(C)) < len(C): raise ValueError('A capture is in the list twice')
@@ -95,10 +97,29 @@ def prepare(q):          # form of the Captures tab -> job that runs newtarget.p
         if q.get('over') is not True: raise FileExistsError(f'Settings named "{name}" already exist. Replace them? A copy of the old ones is kept.')
         look.keep(f)
         if not newer(f, C): os.remove(f)          # for other captures: newtarget.py would refuse
-    T = [look.tag(p) for p in C]; n = 1
+    T = [tag] if tag else [look.tag(p) for p in C]; n = 1
     for i, t in enumerate(T):          # two new captures of the same minute
         while T[i] in T[:i]: n += 1; T[i] = f'{t}_{n}'
     return dict(run=name, kind='prepare', settings=name + '.json', test=False, planet=planet, budgets=[], values=q, steps=[dict(name='prepare', title='Prepare the captures', args=[os.path.join(jobs.FAST, 'newtarget.py'), name, *a, *[f'{t}={p}' for t, p in zip(T, C)]], env={})])
+def batch(q):          # form of the Captures tab, every capture for itself -> jobs from the raw frames to the picture
+    P = [look.full(str(p)) for p in q.get('captures') or []]; pre = str(q.get('name', '')).strip(); is_moon = str(q.get('planet', '')).lower() == 'moon'; T = []; import rawio
+    if len(P) < 2 or len(P) > 40 or len(set(P)) < len(P): raise ValueError('A batch needs 2 to 40 different captures')
+    if pre and not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,19}', pre): raise ValueError('Beginning of the names: up to 20 letters, digits, _ and -, beginning with a letter')
+    for p in P:
+        look.opened(p); t = b = look.tag(p); n = 1; used = T + [v['run'] for v in jobs.waiting()]
+        while t in used: n += 1; t = f'{b}_{n}'
+        if q.get('planet') and not is_moon and not rawio.middle(p): raise ValueError(f'{os.path.basename(p)}: no date and time found beside the capture. Solve it alone, with the time typed in.')
+        T.append(t)
+    N = [(f'{pre}_{t}' if pre else t)[:41] for t in T]; b = jobs.busy(); taken = {v['run'] for v in jobs.waiting()} | ({b['run'], b['settings'][:-5]} if b else set()); bad = [n for n in N if n in taken]
+    if bad: raise ValueError(f'"{bad[0]}" is running or waiting already')
+    if len(set(N)) < len(N): raise ValueError('Two names would be the same: choose a shorter beginning')
+    there = [n for n in N if any(os.path.exists(f) for f in (os.path.join(HERE, n + '.json'), os.path.join(ROOT, 'data', f'fast_{n}.npz'), MOON(n)))]
+    if there and q.get('over') is not True: raise FileExistsError(f'There are settings or results with these names already: {", ".join(there)}. Replace them? Copies of old settings are kept.')
+    if is_moon: return [moon({**q, 'captures': [p], 'name': n}) for p, n in zip(P, N)]
+    params.check(q.get('values') or {}); J = []
+    for p, n, t in zip(P, N, T):
+        a = prepare({**q, 'captures': [p], 'name': n, 'utc': ''}, t); planet = a['planet'] if q.get('derotate') is not False else ''; s = solving(q, n, a['settings'], planet, '{utc}'); J.append({**s, 'steps': a['steps'] + s['steps']})
+    return J
 def newer(f, C):          # settings file of the same captures?
     try: return [q['tag'] for q in json.load(open(f))['captures']] == [look.tag(p) for p in C]
     except (OSError, ValueError, KeyError, TypeError): return False
@@ -181,7 +202,7 @@ class H(BaseHTTPRequestHandler):
         if p.startswith('/finish/'): return s.proxy()
         if p == '/api/start': return s.out(200, dict(settings=settings(), params=params.P, jobs=jobs.all_()[:50]))
         if p == '/api/jobs': return s.out(200, jobs.all_()[:50])
-        if p == '/api/busy': return s.out(200, jobs.busy() or {})
+        if p == '/api/busy': w = jobs.waiting(); return s.out(200, {**(jobs.busy() or {}), 'waiting': [dict(number=v['number'], run=v['run']) for v in w]})
         if p == '/api/alike': return s.out(200, results.alike(q.get('name', '')))
         if p in ('/tabs.js', '/gallery.js', '/report.js'): return s.file(os.path.join(HERE, p[1:]), 'text/javascript; charset=utf-8')
         if p == '/api/pictures': return s.out(200, dict(pictures=sorted(results.names() + results.moons(), key=lambda q: -q['time']), runs=results.runs(), moons=[m['name'] for m in results.moons() if m['name'].startswith('moon:')]))
@@ -215,8 +236,17 @@ class H(BaseHTTPRequestHandler):
         if s.path.startswith('/finish/'): return s.proxy(body)
         q = json.loads(body or b'{}')
         if s.path == '/api/start':
-            with GO: j = job(q); b = jobs.busy(); b or W.down(); i = jobs.start(j)
+            with GO: j = job(q); b = jobs.busy(); b or W.down(); i = jobs.add([j])
             return s.out(200, dict(id=i))
+        if s.path == '/api/batch':
+            with GO: J = batch(q); b = jobs.busy(); b or W.down(); i = jobs.add(J)
+            return s.out(200, dict(id=i, runs=[j['run'] for j in J]))
+        if s.path == '/api/queue':
+            with GO:
+                if q.get('do') == 'go': b = jobs.busy(); b or W.down(); jobs.go()
+                elif q.get('do') == 'clear': jobs.drop(None)
+                elif type(q.get('number')) is int: jobs.drop(q['number'])
+            return s.out(200, {})
         if s.path == '/api/prepare':
             with GO: b = jobs.busy(); j = prepare(q) if not b else None; b or W.down(); i = jobs.start(j)
             return s.out(200, dict(id=i))

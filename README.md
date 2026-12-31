@@ -154,7 +154,7 @@ To end the application, press *Quit* in the page. A run goes on without it; star
 
 ## The application, tab by tab
 
-What is running stands at the top of every tab, with a *Stop* button. A planet run that is stopped begins again from the start; a Moon run goes on where it was. One run at a time: each needs the whole graphics card, so the sliders of the Finish tab rest meanwhile and keep their positions.
+What is running stands at the top of every tab, with a *Stop* button. A planet run that is stopped begins again from the start; a Moon run goes on where it was. One run at a time: each needs the whole graphics card, so the sliders of the Finish tab rest meanwhile and keep their positions. A run started while another one is busy waits in a queue.
 
 Only your own computer can open the page. Nothing is sent anywhere, except the questions about satellites described [below](#satellites).
 
@@ -170,6 +170,16 @@ Choose one or more captures of one target from one night. The page shows their m
 
 *Prepare* measures the camera and the position of the target in every frame, and writes a settings file. For the **Moon** the button starts the whole way to the finished picture instead (20 to 40 minutes). To continue a stopped Moon run, start it again with the same name and captures.
 
+#### Batch: many captures, a result from each
+
+Choose the captures (*+ all captures here* takes a whole folder), select *Batch: a result from each* at the top of the form, and press *Start the batch*. Every capture then goes by itself from the raw frames to the finished picture and the report, one after the other, also when the page is closed.
+
+- One form is used for all: same planet, telescope, camera position and mirroring. The date and time come from each capture. For another planet or telescope, start a second batch: it joins the queue.
+- A batch does not stop for the check of the numbers. Prepare one of the captures alone first, and look at them.
+- Noise level and expert settings are taken from the *Solve* tab.
+- If a capture fails, the batch goes on with the next one. *Waiting* in the *Solve* tab shows what is still to come; the cross takes a run off the list. *Stop* ends only the present run, and the next one starts. After a power cut press *Go on with the queue* there.
+- Captures of the same target from one night usually give more *together* than one by one, because more frames mean less noise. A batch is for different nights, for comparing captures, or for a series in time.
+
 ### Orientation
 
 ![Orientation tab](images/tab_orientation.png)
@@ -180,7 +190,7 @@ The calculated outline, night side, rings, north and satellites, drawn over the 
 
 ![Solve tab](images/tab_solve.png)
 
-*Start full run* does everything up to the finished picture and the report. While it works you see:
+*Start full run* does everything up to the finished picture and the report. If something is running already, the button reads *Add to the queue*. While it works you see:
 
 - **Goodness of fit**, with three views. *Global search*: every random start is a falling line; many lines ending at the same lowest level mean a reliable solution. *A few frames* and *All frames*: the later rounds, one line for each half of the frames; they fall, then stay level with small ups and downs.
   A sentence at the top sums it up. "A clear minimum for 0 of 4 captures" is not an error: the raw frames then decide between the candidates.
@@ -361,6 +371,20 @@ TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 .venv/bin/python scripts/fast/physics.py RUN scripts/fast/SETTINGS.json
 # 7. post-processing as a chain of steps
 .venv/bin/python scripts/fast/post.py PICTURE detail ringing halo edge saturation:amount=2 name=NEW image=tif16
+```
+
+Many captures, a result from each. Put your folder and telescope into the first lines; `N` becomes the name of settings and result:
+
+```bash
+PY=.venv/bin/python; PLANET=jupiter
+for F in /mnt/d/Jupiter/*.ser; do
+  N=$(basename "$F" .ser | tr -c 'A-Za-z0-9\n' _); S=scripts/fast/$N.json
+  $PY scripts/fast/newtarget.py $N --planet $PLANET --D 0.2794 --eps 0.34 --mirrored no "$N=$F" || continue
+  $PY scripts/fast/solve.py $S $N || continue
+  UTC=$($PY -c "import json, sys; print(json.load(open(sys.argv[1]))['derotate']['utc'])" $S)
+  $PY scripts/fast/aberr.py $N ${N}_c $PLANET $UTC && L=${N}_c || L=$N
+  $PY scripts/fast/render.py $L 0.44 $N && TARGET=$PLANET $PY scripts/fast/saturnfinal.py $N && $PY scripts/fast/physics.py $N $S
+done
 ```
 
 - Here `--D` is in **metres**. `newtarget.py --help` lists all options.

@@ -3,6 +3,9 @@
 ## 2026-12-31
 
 ### Added
+- **Batch mode** in the application: with two or more captures chosen, the *Captures* tab offers *Batch: a result from each*, from the raw frames to the finished picture and the report. *+ all captures here* takes a whole folder.
+- **Queue:** a run started while another one is busy waits for its turn (list *Waiting* in the *Solve* tab). The next run starts by itself, also when the page or the application is closed, and also after a run that failed.
+- README: a loop for the terminal that does the same.
 - `turned.py`: the telescope's aberrations as a planet showed them, turned by the angle of the camera, for a Moon recorded on the same night (`ref=` of `moonchain.py`).
 
 ### Changed
