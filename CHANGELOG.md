@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-31
+
+### Changed
+- White paper: Claude is the first author, Sergey Mashchenko the second, as supervisor.
+
 ## 2026-12-30, eleventh part: white paper
 
 ### Added
