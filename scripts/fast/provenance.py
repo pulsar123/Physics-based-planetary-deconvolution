@@ -33,6 +33,9 @@ def _hook(ev, args):
     S['read'][p] = S['allowed'][p]
 def guard(files, config=None, synthetic=False):      # files: {path: role}
     S['allowed'].update({os.path.realpath(k): v for k, v in files.items()}); S['config'] = config or S['config']; S['kind'] = 'SYNTHETIC TEST, not a result' if synthetic else 'measured frames only'
+    try: import matplotlib.font_manager          # the first use of matplotlib on a computer asks another program for the fonts and stores the list: now, while that is allowed
+    except Exception as e: print(f'   (no plots: {type(e).__name__}: {e})', flush=True)
+    sys.dont_write_bytecode = True          # Python would store the compiled form of a module imported from here on under a temporary name and rename it: forbidden below, and it is only a cache
     if not S['on']: sys.addaudithook(_hook); S['on'] = True
     for m in list(sys.modules):
         if m in TESTS: raise RuntimeError(f'provenance guard: module {m} is already loaded')

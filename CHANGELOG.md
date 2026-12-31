@@ -8,6 +8,10 @@
 - README: a loop for the terminal that does the same.
 - `turned.py`: the telescope's aberrations as a planet showed them, turned by the angle of the camera, for a Moon recorded on the same night (`ref=` of `moonchain.py`).
 
+### Fixed
+- **Quick test stopped with "provenance guard: a result must not use the network, start other programs or rename files (os.rename)"** on a new installation, for planets with satellites. Python stores the compiled form of a module when it is first imported, and renames a file to do so; the guard took that for a forbidden action. The guard now switches this storing off for the programs it watches. What it forbids is unchanged.
+- **The contrast plot was missing on a new installation** ("no contrast plot: ... subprocess.Popen"): matplotlib asks another program for the list of fonts when it is used for the first time. This now happens before the guard is switched on.
+
 ### Changed
 - White paper: the Moon solved again with the telescope found from Saturn, turned by the angle of the camera. It fits the raw frames better than both searches on the Moon alone; the inconsistency named before is explained. New table of the comparison; all numbers and pictures of the Moon renewed.
 - White paper: Claude is the first author, Sergey Mashchenko the second, as supervisor.
