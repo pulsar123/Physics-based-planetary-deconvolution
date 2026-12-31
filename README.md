@@ -6,8 +6,8 @@ Turns raw video frames of a planet or the Moon into a sharp picture, by modellin
 
 *Saturn with its satellites Enceladus and Tethys, 200 mm telescope. Non-linear brightness (asinh, a curve that lifts dark areas); contrast raised, and both satellites shown much brighter than they are.*
 
-**Contents:** [What it does](#what-it-does) · [What you need](#what-you-need) · [Installation](#installation) · [Quick start](#quick-start) · [The application, tab by tab](#the-application-tab-by-tab) · [The sliders](#the-sliders-of-the-finish-tab) ·
-[Your files](#where-your-files-are) · [Recording good captures](#recording-good-captures) · [Terminal](#using-the-terminal) · [How it works](#how-it-works) · [Example](#example-saturn) · [Limits](#known-limits) · [Problems](#if-something-goes-wrong)
+**Contents:** [What it does](#what-it-does) · [What you need](#what-you-need) · [Recording good captures](#recording-good-captures) · [Installation](#installation) · [Quick start](#quick-start) · [The application, tab by tab](#the-application-tab-by-tab) · [The sliders](#the-sliders-of-the-finish-tab) ·
+[Your files](#where-your-files-are) · [How it works](#how-it-works) · [Example](#example-saturn) · [Limits](#known-limits) · [Problems](#if-something-goes-wrong) · [Terminal](#using-the-terminal) · [White paper](paper/white_paper.pdf)
 
 ## What it does
 
@@ -16,14 +16,14 @@ and finds the one picture that explains all frames at once (multi-frame blind de
 
 **The picture**
 - One main choice: how much noise the picture may have, in percent of its brightest place. The program goes as fine as that noise allows.
-- No invented detail: no trained network, and no picture of the planet, takes part (one exception: at slow exposures of Uranus and Neptune the known size of the planet is used, see [Known limits](#known-limits)). The noise is measured honestly: two halves of the frames are solved separately, and what only one of them shows is noise.
+- No invented detail: no trained network, and no picture of the planet, takes part (one exception: at slow exposures of Uranus and Neptune the known size of the planet is used, see [Known limits](#known-limits)). Published values set only the overall color, in the Finish tab. The noise is measured honestly: two halves of the frames are solved separately, and what only one of them shows is noise.
 - The rotation of the planet during the captures is taken out (derotation). Satellites and their shadows in front of the planet are followed on their own paths.
 - Several captures of one evening can be combined.
 - The Moon can be solved over the whole frame.
 
 **Found out by itself**
 - Focus error, collimation and other errors of the telescope, seeing, vibration, and colors spread by the air.
-- Gain, noise and black level of the camera, image scale (for most planets), and the direction of north.
+- Gain, noise and black level of the camera, image scale (Jupiter, Saturn, large Mars), and the direction of north.
 - Satellites, on the whole sensor, even ones that no single frame shows.
 
 **The application**
@@ -44,9 +44,20 @@ and finds the one picture that explains all frames at once (multi-frame blind de
 | Main memory | 8 GB for Linux. WSL2 gives Linux half of the computer's memory unless you change it, so 16 GB in the computer |
 | Disk | 15 GB for the software, plus your captures. Folders of single frames and 16-bit captures are converted once and take extra space |
 | Your telescope | aperture, central obstruction, and whether the picture is mirrored |
-| Your captures | raw frames, see [Recording good captures](#recording-good-captures). None come with this repository |
+| Your captures | **raw** frames: SER files (also FITS, `.npy`, or a folder of single frames). **AVI and other video, and frames already turned into color, cannot be used.** In SharpCap or FireCapture choose SER and RAW8 or RAW16. None come with this repository |
 
 A run takes about 10 to 40 minutes on the laptop card, depending on the number of frames and the size of the planet. Internet is needed for the installation. Later it is used only to ask for the places of satellites, see [Satellites](#satellites).
+
+## Recording good captures
+
+- **Raw frames:** SER, FITS cube, `.npy`, or a folder of single PNG, TIFF or FITS frames, 8 to 16 bit. For a color camera save the raw Bayer frames (RAW8 or RAW16). No AVI or other video, no debayering, stacking or sharpening.
+- **Many short exposures:** 5 to 30 ms, 10 000 frames or more for Jupiter and Saturn. A few thousand work too, with more noise or less detail.
+- **Fine image scale:** best 4 to 6 pixels per λ/D (the page shows this number), which is a focal ratio of about 7.5 to 11 times the pixel size in µm (f/22 to f/32 for 2.9 µm pixels). Coarser captures, down to about 3 pixels, work too but lose some detail.
+- **The whole-frame Moon** needs 4.4 to 8.3 pixels per λ/D (about 8.3 to 15 times), and SER or `.npy` files with 8-bit frames of a color camera, at least 150 frames of 512 rows.
+- **Keep the text file** of the capture program (SharpCap, FireCapture) beside the capture, with the same name. The exposure is read from it, and with SharpCap the time too. SER files usually carry the time themselves. If none is found, enter the middle of the capture in the Captures tab.
+- **Set the clock** of the computer. The time (UTC) is needed for rotation and satellites.
+- Keep the whole planet in the frame. It may wander over the sensor.
+- If you switched off the hot-pixel removal in the camera, say so under *Expert settings*.
 
 ## Installation
 
@@ -58,7 +69,7 @@ About half an hour, most of it downloads.
 wsl --install
 ```
 
-Everything that follows is typed in this Ubuntu window.
+Everything that follows is typed in this Ubuntu window. To paste into it, click the right mouse button or press Ctrl+Shift+V.
 
 **2. Graphics driver**, version 580 or newer, from [NVIDIA](https://www.nvidia.com/drivers). **With WSL2 install it in Windows, never inside Ubuntu.** To check, run this in the Linux window. It must show your card:
 
@@ -113,7 +124,7 @@ bash scripts/fast/build.sh
 .venv/bin/python -c "import torch; print(torch.cuda.is_available())"
 ```
 
-**To update later**, in the main folder. Your captures, settings and results stay:
+**To update later**, press *Quit* in the application, then run this in the main folder. Your captures, settings and results stay:
 
 ```bash
 git pull
@@ -124,7 +135,7 @@ bash scripts/fast/build.sh
 
 ## Quick start
 
-Open the Ubuntu (Linux) window, go to the main folder of the program, and start the application. Leave the window open while you use it.
+Open the Ubuntu (Linux) window, go to the main folder of the program, and start the application. Leave the window open while you use it. (λ/D, which the page mentions, is the smallest detail a telescope can show: about 0.55″ for 200 mm.)
 
 ```bash
 cd ~/planets
@@ -133,13 +144,13 @@ cd ~/planets
 
 Open **http://localhost:8765** in your browser. With WSL2 that is your normal browser in Windows. Then:
 
-1. **Captures:** find your capture and click it. A Windows path such as `D:\Jupiter` can be typed into the field, then press Enter. Choose the planet, say whether the picture is mirrored, enter aperture and obstruction, and press *Prepare* (about a minute).
-2. **Check the list of numbers** that appears. The result rests on them. If something looks odd, the *Orientation* tab shows the calculated planet over your picture.
-3. **Solve:** press *Quick test* first if this is a new telescope or camera. It usually takes 3 to 10 minutes and shows a rough picture in green light on the same tab, only to see whether the settings are right. Then press *Start full run*.
+1. **Captures:** the list first shows the program's own folder. Type or paste the folder of your captures, for example `D:\Jupiter`, into the field above it and press Enter. Click a capture. Choose the planet (or *Moon, whole frame*), say whether the picture is mirrored, enter aperture and obstruction, and press *Prepare* (about a minute).
+2. **Check the list of numbers** that appears: aperture, obstruction, image scale, exposure, mirrored or not, direction of north. The result rests on them. Lines marked as odd need your attention. If something is wrong, the *Orientation* tab shows the calculated planet over your picture.
+3. **Solve:** press *Quick test* first if this is a new telescope or camera. It usually takes 3 to 10 minutes and shows a rough picture in green light on the same tab, only to see whether the settings are right. Then press *Start full run*. If the program asks whether to replace the solution of the quick test, answer *OK*.
 4. **Finish:** move the sliders until you like the picture, and press *Save*.
 5. **Report:** read what to change next time, and press *Make the folder* to get everything in one place.
 
-To end the application, press *Quit* in the page. A run goes on without it; start the application again to watch it.
+To end the application, press *Quit* in the page. A run goes on without it; start the application again to watch it. Keep the Ubuntu window open until the run has ended, and switch off the sleep mode of the computer meanwhile.
 
 ## The application, tab by tab
 
@@ -151,9 +162,9 @@ Only your own computer can open the page. Nothing is sent anywhere, except the q
 
 Choose one or more captures of one target from one night. The page shows their mean picture, single frames, exposure, time, camera and light level, and warns if they do not fit together.
 
-- **Is the picture mirrored?** *No* for a Newton, or for a Schmidt-Cassegrain or refractor without a diagonal. *Yes* for an odd number of mirrors (a Schmidt-Cassegrain or refractor with a star diagonal), or if the picture was flipped. The frames cannot tell this safely.
+- **Is the picture mirrored?** *No* for a Newton, or for a Schmidt-Cassegrain or refractor without a diagonal. *Yes* for an odd number of mirrors (a Schmidt-Cassegrain or refractor with a star diagonal), or if the picture was flipped. The frames cannot tell this safely. A test: compare with a planetarium program. If the picture only has to be turned to match, the answer is *No*; if it must be flipped, *Yes*.
 - **Obstruction** is the diameter of the secondary mirror divided by the aperture: 0 for a refractor, about 0.34 for a Schmidt-Cassegrain.
-- **Image scale** can stay empty for Jupiter, Saturn, Mars and Venus: it is measured. It is needed for Uranus, Neptune and the Moon: 206 × pixel size in µm / focal length in mm, Barlow included.
+- **Image scale** can stay empty for Jupiter and Saturn, and for Mars when it is large and almost fully lit (with a 200 mm telescope: a disk above about 8.5″): it is measured. Enter it for a small Mars, Venus, Mercury, Uranus, Neptune and the Moon: 206 × pixel size in µm / focal length in mm, Barlow included.
 - **Filter** is needed only for a camera without color filters.
 - *Used before* fills in a telescope from earlier settings. *Expert settings* holds what is rarely needed, such as exposure (if no text file tells it), a window on the sensor (*Draw it* with the mouse), the direction of north, or a *faster capture of the same night*, which helps with the slow exposures of Uranus and Neptune.
 
@@ -171,7 +182,8 @@ The calculated outline, night side, rings, north and satellites, drawn over the 
 
 *Start full run* does everything up to the finished picture and the report. While it works you see:
 
-- **Goodness of fit:** every start of the global search, as a line that falls. Many lines ending at the same lowest level mean a reliable solution. A sentence at the top says how clear it is.
+- **Goodness of fit**, with three views. *Global search*: every random start is a falling line; many lines ending at the same lowest level mean a reliable solution. *A few frames* and *All frames*: the later rounds, one line for each half of the frames; they fall, then stay level with small ups and downs.
+  A sentence at the top sums it up. "A clear minimum for 0 of 4 captures" is not an error: the raw frames then decide between the candidates.
 - **Parameters:** the numbers shared by all frames (errors of the telescope, seeing), with start value and present value.
 - **Wavefront of the telescope**, the **blur of single frames**, and the **picture so far**.
 
@@ -222,7 +234,7 @@ The default positions are a good start. Double click on a slider sets it back.
 | Control | Range, default | What it does |
 |---|---|---|
 | **Contrast, all sizes** | 0-1.5, 1 | raises the contrast of clouds and belts on all sizes at once and darkens the middle tones. 1 is about the contrast of the best amateur pictures. Only what both halves of the frames show is raised, so noise stays low |
-| **Color** | published color of the planet | *Published color of the planet:* the mean color measured by astronomers. *As in the finished picture:* no change. *White balance over the averaged planet:* the average becomes grey. *White of the camera:* colors as in sunlight, only if your settings file has a measured white |
+| **Color** | published color of the planet | *Published color of the planet* (Saturn: *globe and rings*): the mean color measured by astronomers. *Colors of the finished picture:* no change. *White balance over the averaged planet:* the average becomes grey. *White of the camera:* colors as in sunlight, only if your settings file has a measured white |
 | **Saturation** | 0-5, 2 | difference from the planet's average color. 1: unchanged. Jupiter needs 2-3 to look like most published pictures |
 | **Color noise allowed** | 0.1-2, 1 | lower: smoother colors |
 | **Remove ringing** | 0-1, 1 | takes out faint waves beside the outline of globe and rings |
@@ -249,20 +261,81 @@ Everything stays in the main folder of the program. `RUN` is the name you gave t
 | `out/advice_RUN.txt`, `out/physics_RUN.md` | the reports |
 | `scripts/fast/NAME.json` | settings files. Those that come with the program belong to the author's captures and are examples |
 | `data/` | solutions (`fast_RUN.npz`, needed by the later steps), positions, logs (`jobs/`) |
-| beside your capture | the result folder, unless you choose another place |
+| `results/` | the result folders. If your capture lies inside the program folder, the result folder is made beside it instead. The *Report* tab shows the place under *Where*, and you can change it there |
 
-Your captures are only read, never changed. With WSL2 you find the main folder in the Windows Explorer under *Linux*, *Ubuntu*, *home*.
+Your captures are only read, never changed. With WSL2 you find the main folder in the Windows Explorer under *Linux*, *Ubuntu*, *home*, then your user name and `planets`. Or type `explorer.exe out` in the main folder to open the pictures. After *Save* in the Finish tab, *Copy this path* gives the place of the file.
 
-## Recording good captures
+## How it works
 
-- **Raw frames:** SER, FITS cube, `.npy`, or a folder of single PNG, TIFF or FITS frames, 8 to 16 bit. For a color camera save the raw Bayer frames (RAW8 or RAW16). No AVI or other video, no debayering, stacking or sharpening.
-- **Many short exposures:** 5 to 30 ms, 10 000 frames or more for Jupiter and Saturn. A few thousand work too, with more noise or less detail.
-- **Fine image scale:** best 4 to 6 pixels per λ/D (the page shows this number), which is a focal ratio of about 7.5 to 11 times the pixel size in µm (f/22 to f/32 for 2.9 µm pixels). Coarser captures, down to about 3 pixels, work too but lose some detail.
-- **The whole-frame Moon** needs 4.4 to 8.3 pixels per λ/D (about 8.3 to 15 times), and SER or `.npy` files with 8-bit frames of a color camera, at least 150 frames of 512 rows.
-- **Keep the text file** of the capture program (SharpCap, FireCapture) beside the capture, with the same name. Exposure and time are read from it.
-- **Set the clock** of the computer. The time (UTC) is needed for rotation and satellites.
-- Keep the whole planet in the frame. It may wander over the sensor.
-- If you switched off the hot-pixel removal in the camera, say so under *Expert settings*.
+The physics, the equations and the numerical methods, with references and two worked examples (Saturn and the Moon), are in the white paper: **[paper/white_paper.pdf](paper/white_paper.pdf)**. In short:
+
+1. **Prepare:** measure the camera, the position of the target in every frame, scale and orientation.
+2. **Global search:** aberrations of the telescope and seeing, from many random starts at once. The picture need not be known for this.
+3. **Solution:** wavefront of every frame and the picture, in turns, first on some frames, then on all; separately for two halves of the frames. Green first, then red and blue.
+4. **Picture:** on a grid finer than the camera's, with only two rules: light is never negative, and neighbouring slopes are alike except at edges. As much detail as the allowed noise permits is then put back from the frames.
+
+A guard stops the solver if it opens anything but the raw captures and its own data. Detail finer than the telescope's limit can only come from the two rules, not from the frames; its share is measured and kept small.
+
+<details>
+<summary><b>Physical effects in the model</b></summary>
+
+| Where | Effect |
+|---|---|
+| Telescope | diffraction by the real pupil (aperture and central obstruction) over each color band; fixed aberrations (focus, astigmatism, coma, trefoil, spherical and higher), measured from the frames; what is left of them (a few nm) from the ringing beside a planet's limb |
+| Air | wavefront of every frame in 54 to 104 (depending on the aperture) statistically independent modes (Karhunen-Loève modes of von Kármán turbulence on the real pupil), smooth in time |
+| Air | finer turbulence that these modes leave out, as a computed correction |
+| Air | turbulence that changes during the exposure or differs across the target (partially coherent pupil) |
+| Air | different wavefronts in different directions: large targets are solved in small windows, each with its own wavefronts |
+| Air | image distortion by a distant layer, different at every point of the target |
+| Air | refraction that spreads the colors inside each color band (what the dispersion corrector leaves) |
+| Mount | image motion and vibration within the exposure; the frequencies are measured |
+| Camera | photon noise, gain, read noise with a tail of noisier reads, black level, clipping at zero, white-balance factors, 8-bit rounding |
+| Camera | the hot-pixel filter inside the camera, which changes about 15 % of all pixels |
+| Camera | Bayer mosaic and pixel size: every raw pixel is used where it is, without color interpolation |
+| Target | rotation of the globe during the captures, with the jets of Jupiter and Saturn; motion of satellites beside the planet and in front of it, and of their shadows on the globe |
+
+Not in the model: shadows of satellites on the rings, satellites behind the rings, and field rotation (see [Known limits](#known-limits)).
+
+</details>
+
+## Example: Saturn
+
+The same evening, a 200 mm telescope. Above: one capture, the best 25 % of 25 000 frames stacked with AutoStakkert!4 and sharpened with BlurXTerminator. Below: this program, all four captures (95 000 frames), post-processed, with grain.
+
+![Saturn, AutoStakkert!4 and BlurXTerminator](images/saturn_as4_bxt.png)
+
+![Saturn, this program](images/saturn_best.png)
+
+*Same non-linear brightness curve (asinh), color reference and scale.* The Cassini division is more than twice as deep, and the edges of rings and globe are sharper. The comparison is not quite equal: this program used more frames, and took about 30 minutes instead of about 30 seconds.
+
+## Known limits
+
+- **Slow exposures** (Uranus and Neptune at 200 ms): the frames alone cannot fix the blur. It is calibrated on the planet's known size, so the round outline is partly put in.
+- **Above 60 ms** the finest detail comes out too strong; below about 20 photons per pixel and frame contrast is lost.
+- **Faint bands or a faint glow** (about 1-3 %) can remain just inside or outside the limb of a planet and at the outer edges of Saturn's rings.
+- **Strongly enlarged pictures** can look painted, because there is no real texture below the telescope's limit. Grain hides this but adds no information.
+- **Moon:** detail is reliable to about 0.7" with a 200 mm telescope, not quite to its limit of 0.55".
+- **One focus position** cannot tell to which side the focus was off. The advice says so and tells you how to find out.
+- **Alt-azimuth mounts:** the field rotation is not modelled. Keep captures short.
+- **A second graphics card** is not used.
+- The last digits of a result, and so its noise, differ a little between graphics cards and versions.
+
+## If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| `wsl --install` reports that virtualization is off | switch on virtualization (Intel VT-x or AMD SVM) in the BIOS/UEFI of the computer |
+| `D:\...: no such folder` | the drive was probably plugged in after Ubuntu had started. Quit the application, run `wsl --shutdown` in PowerShell, open Ubuntu and start again |
+| `nvidia-smi` does not show the card | driver missing or too old. With WSL2 install it in Windows, then run `wsl --shutdown` in PowerShell and open Ubuntu again |
+| `nvcc not found` | the CUDA toolkit (step 4) is missing, or is not in `/usr/local/cuda/bin`; then add its folder to `PATH` |
+| `torch.cuda.is_available()` prints `False` | driver older than 580, or PyTorch was installed without the address in step 7 |
+| `uv: command not found` | open a new terminal window |
+| An old Python is reported | make the environment again: `uv venv --clear --python 3.12 .venv`, then repeat step 7 |
+| `Port 8765 is in use` | the application is probably running already: open the page. Or start it with another number: `app.py 8766` |
+| The page does not open in Windows | use `http://localhost:8765`, not `https`; the Ubuntu window must stay open |
+| *Prepare* asks for the direction of north | give a rough one under *Expert settings*, *Direction of celestial north*; 30 degrees are good enough |
+| The picture looks doubled or has a wrong outline | wrong scale, orientation or mirroring: check the *Orientation* tab, prepare again |
+| A run failed | the reason stands at the top of the *Solve* tab, the details under *Log* and in `data/jobs/` |
 
 ## Using the terminal
 
@@ -271,21 +344,21 @@ Every step also works without the page. Start the programs from the main folder,
 <details>
 <summary><b>Commands from raw frames to the picture</b></summary>
 
-Replace the words in capitals: `TARGET` (name of the settings), `TAG` (short name of a capture, a new one for each), `CAPTURE` (file or folder), `RUN` (name of the solution), `PICTURE` (name of the picture).
+Replace the words in capitals: `SETTINGS` (name of the settings), `TAG` (short name of a capture, a new one for each), `CAPTURE` (file or folder), `RUN` (name of the solution), `PICTURE` (name of the picture).
 
 ```bash
 # 1. settings file, camera, and the position of the target in every frame
-.venv/bin/python scripts/fast/newtarget.py TARGET --planet jupiter --D 0.2794 --eps 0.34 --mirrored no TAG=CAPTURE
+.venv/bin/python scripts/fast/newtarget.py SETTINGS --planet jupiter --D 0.2794 --eps 0.34 --mirrored no TAG=CAPTURE
 # 2. solution, search for satellites, and advice for the next night
-.venv/bin/python scripts/fast/solve.py scripts/fast/TARGET.json RUN
+.venv/bin/python scripts/fast/solve.py scripts/fast/SETTINGS.json RUN
 # 3. remaining aberrations, from the ringing beside the limb (planet and middle of the captures in UTC); not for Uranus and Neptune
 .venv/bin/python scripts/fast/aberr.py RUN RUN_c jupiter 2026-03-05T01:04:38
 # 4. picture for a noise of 0.44 %; use RUN instead of RUN_c if step 3 was left out or refused
 .venv/bin/python scripts/fast/render.py RUN_c 0.44 PICTURE
-# 5. finished picture in out/
+# 5. finished picture in out/ (here TARGET= stays as it is written; put your planet behind it)
 TARGET=jupiter .venv/bin/python scripts/fast/saturnfinal.py PICTURE
 # 6. report
-.venv/bin/python scripts/fast/physics.py RUN scripts/fast/TARGET.json
+.venv/bin/python scripts/fast/physics.py RUN scripts/fast/SETTINGS.json
 # 7. post-processing as a chain of steps
 .venv/bin/python scripts/fast/post.py PICTURE detail ringing halo edge saturation:amount=2 name=NEW image=tif16
 ```
@@ -317,101 +390,6 @@ The first lines of every program describe it. "FINDINGS" in the comments means l
 | `J`, `r0`, `extended` | wavefront modes per frame, first guess of the seeing (m), object larger than the sensor |
 
 </details>
-
-## How it works
-
-1. **Prepare:** measure the camera, the position of the target in every frame, scale and orientation.
-2. **Global search:** aberrations of the telescope and seeing, from many random starts at once. The picture need not be known for this.
-3. **Solution:** wavefront of every frame and the picture, in turns, first on some frames, then on all; separately for two halves of the frames. Green first, then red and blue.
-4. **Picture:** on a grid finer than the camera's, with only two rules: light is never negative, and neighbouring slopes are alike except at edges. As much detail as the allowed noise permits is then put back from the frames.
-
-A guard stops the solver if it opens anything but the raw captures and its own data. Detail finer than the telescope's limit can only come from the two rules, not from the frames; its share is measured and kept small.
-
-<details>
-<summary><b>Physical effects in the model</b></summary>
-
-| Where | Effect |
-|---|---|
-| Telescope | diffraction by the real pupil (aperture and central obstruction) over each color band; fixed aberrations (focus, astigmatism, coma, trefoil, spherical and higher), measured from the frames; what is left of them (a few nm) from the ringing beside a planet's limb |
-| Air | wavefront of every frame in 54 statistically independent modes (Karhunen-Loève modes of von Kármán turbulence on the real pupil), smooth in time |
-| Air | finer turbulence that these modes leave out, as a computed correction |
-| Air | turbulence that changes during the exposure or differs across the target (partially coherent pupil) |
-| Air | different wavefronts in different directions: large targets are solved in small windows, each with its own wavefronts |
-| Air | image distortion by a distant layer, different at every point of the target |
-| Air | refraction that spreads the colors inside each color band (what the dispersion corrector leaves) |
-| Mount | image motion and 16 Hz vibration within the exposure |
-| Camera | photon noise, gain, read noise with a tail of noisier reads, black level, clipping at zero, white-balance factors, 8-bit rounding |
-| Camera | the hot-pixel filter inside the camera, which changes about 15 % of all pixels |
-| Camera | Bayer mosaic and pixel size: every raw pixel is used where it is, without color interpolation |
-| Target | rotation of the globe during the captures, with the jets of Jupiter and Saturn; motion of satellites beside the planet and in front of it, and of their shadows on the globe |
-
-Not in the model: shadows of satellites on the rings, satellites behind the rings, and the field rotation of an alt-azimuth mount.
-
-</details>
-
-<details>
-<summary><b>Numerical methods</b></summary>
-
-- **Exact compression.** All that a frame says about its blur fits into about 2600 numbers and one matrix shared by all frames.
-  A wavefront is then fitted without touching an image, in a few microseconds per frame and step.
-- **Start without knowing the object.** The spectrum of one frame divided by the mean spectrum does not contain the object.
-  The statistics of these ratios give the aberrations and the seeing, by a global search from many random starts, all of them in one batch on the GPU.
-- **Draws instead of best fits.** Best-fit wavefronts absorb noise and make the object soft. Wavefronts, distortions and motion are
-  drawn from their probability instead (Hamiltonian Monte Carlo inside a stochastic EM iteration).
-- **Accelerated convergence.** Image and blur trade sharpness very slowly. The expected speed of each such direction is known, and
-  its step is lengthened accordingly.
-- **Exact pixel likelihood.** Clipped pixels and pixels changed by the hot-pixel filter count as what they are, not as measured values.
-- **Image step (ADMM).** Red, green and blue are solved together on a grid twice as fine as the camera's. Two rules only: light is never
-  negative, and neighbouring *slopes* are similar except at edges.
-- **Weak smoothing, then back to the frames** (`fade.py`). The rule is as weak as the noise budget allows, at its weakest what lets one half of the frames
-  predict the other half best. What it took away is then put back from the frames, frequency by frequency, until the budget is full.
-- **Edges no sharper than the rest** (`fade.py`). The smoothing rule can draw an edge finer than the telescope resolves, while texture that fine is
-  missing. Such a picture looks painted. The final beam is therefore widened until the rule alone adds at most 0.5 % of the fine detail.
-- **Ringing removed by its cause** (`aberr.py`). A leftover aberration of a few nm repeats every sharp edge as faint lines beside it. Its pattern is known
-  from physics for every color. 16 numbers, the same for all colors, are fitted in the empty sky beside the limb.
-- **Model error counts as noise.** What one wavefront per frame cannot describe is measured by scale and added to the noise of the wavefront fit.
-- **Honest noise.** Two independent halves of the frames go through the whole solution. Their difference gives the noise.
-- **CUDA kernels** for the pupil transform and its derivatives, the wavefront fit (batched L-BFGS), the distortion (Kaiser-Bessel interpolation), the pixel likelihood, the image step and the
-  stacking. All in one process and in single precision where the error was measured to be harmless.
-
-</details>
-
-## Example: Saturn
-
-The same evening, a 200 mm telescope. Above: one capture, the best 25 % of 25 000 frames stacked with AutoStakkert!4 and sharpened with BlurXTerminator. Below: this program, all four captures (95 000 frames), post-processed, with grain.
-
-![Saturn, AutoStakkert!4 and BlurXTerminator](images/saturn_as4_bxt.png)
-
-![Saturn, this program](images/saturn_best.png)
-
-*Same non-linear brightness curve (asinh), color reference and scale.* The Cassini division is more than twice as deep, and the edges of rings and globe are sharper. The comparison is not quite equal: this program used more frames, and took about 30 minutes instead of about 30 seconds.
-
-## Known limits
-
-- **Slow exposures** (Uranus and Neptune at 200 ms): the frames alone cannot fix the blur. It is calibrated on the planet's known size, so the round outline is partly put in.
-- **Above 60 ms** the finest detail comes out too strong; below about 20 photons per pixel and frame contrast is lost.
-- **Faint bands or a faint glow** (about 1-3 %) can remain just inside or outside the limb of a planet and at the outer edges of Saturn's rings.
-- **Strongly enlarged pictures** can look painted, because there is no real texture below the telescope's limit. Grain hides this but adds no information.
-- **Moon:** detail is reliable to about 0.7" with a 200 mm telescope, not quite to its limit of 0.55".
-- **One focus position** cannot tell to which side the focus was off. The advice says so and tells you how to find out.
-- **Alt-azimuth mounts:** the field rotation is not modelled. Keep captures short.
-- **A second graphics card** is not used.
-- The last digits of a result, and so its noise, differ a little between graphics cards and versions.
-
-## If something goes wrong
-
-| What you see | What to do |
-|---|---|
-| `nvidia-smi` does not show the card | driver missing or too old. With WSL2 install it in Windows, then run `wsl --shutdown` in PowerShell and open Ubuntu again |
-| `nvcc not found` | the CUDA toolkit (step 4) is missing, or is not in `/usr/local/cuda/bin`; then add its folder to `PATH` |
-| `torch.cuda.is_available()` prints `False` | driver older than 580, or PyTorch was installed without the address in step 7 |
-| `uv: command not found` | open a new terminal window |
-| An old Python is reported | make the environment again: `uv venv --clear --python 3.12 .venv`, then repeat step 7 |
-| `Port 8765 is in use` | the application is probably running already: open the page. Or start it with another number: `app.py 8766` |
-| The page does not open in Windows | use `http://localhost:8765`, not `https`; the Ubuntu window must stay open |
-| *Prepare* asks for the direction of north | give a rough one under *Expert settings*, *Direction of celestial north*; 30 degrees are good enough |
-| The picture looks doubled or has a wrong outline | wrong scale, orientation or mirroring: check the *Orientation* tab, prepare again |
-| A run failed | the reason stands at the top of the *Solve* tab, the details under *Log* and in `data/jobs/` |
 
 Changes between versions: [CHANGELOG.md](CHANGELOG.md).
 

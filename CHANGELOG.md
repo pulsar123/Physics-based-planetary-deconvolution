@@ -1,5 +1,16 @@
 # Change log
 
+## 2026-12-30, eleventh part: white paper
+
+### Added
+- `paper/white_paper.pdf`: the physics, the mathematics and the algorithms of the program, with tests, Saturn and the Moon as examples, and references. It replaces the section on numerical methods in the README.
+
+### Changed
+- README corrected after a second independent reading: where results are put, when the image scale must be typed in, what to do with AVI files, more help for problems, advice on recording placed earlier.
+
+### Fixed
+- **Captures** tab: the hint beside the image scale says for Venus, Mercury and Mars when it cannot be measured on the target.
+
 ## 2026-12-30, tenth part: first full-size test of the application
 
 ### Changed
