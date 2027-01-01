@@ -106,6 +106,7 @@ Everything described in the README works. It was tried on real captures of Jupit
 Open, roughly in order of use:
 - **Faint glow beside sharp edges** (1-3 % just outside the limb and at the outer edges of Saturn's rings). Simulated frames show it too: picture and wavefronts have not fully converged along the slowest directions. More rounds alone do not help.
 - **Targets that fill the sensor:** the start stage alone can find wrong aberrations. Until the cause is known, take the telescope from a planet of the same night (`turned.py`, `ref=` of `moonchain.py`).
+- **Rotation test** (`Solve.sense`): on a one-minute Jupiter it said "does not show", although the raw frames show the rotation clearly. Forcing it gave slightly more contrast but a slightly worse fit. The cause is not known; a pattern fixed to the sensor is one guess.
 - **The Moon** is reliable to about 0.7" with 200 mm, not quite to the limit of 0.55".
 - **Slow exposures** of Uranus and Neptune need the known size of the disk.
 - **Not modelled:** field rotation of alt-azimuth mounts, focus or dispersion corrector changed during a capture. The latter was left out on purpose: it would add much complexity for a case that should not occur.
