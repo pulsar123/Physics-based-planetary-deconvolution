@@ -105,9 +105,12 @@ def curve(P, v, m, top): import show; v, top = show.fit(np.asarray(v), top); p =
 def grained(P, p):          # p: finished picture 0..1 (H, W, colour); grain in proportion to the brightness of the place, full strength in the bright parts of the target (brightest quarter), so it fades towards the shaded edge and there is none on the dark sky
     if not getattr(P, 'grain_', None) or P.grain_[0] == 0: return p
     a, sz = P.grain_; q = getattr(P, 'noise_', None)
-    if q is None or q[0] != (sz, p.shape[:2]): n = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(p.shape[:2]), sz); q = P.noise_ = ((sz, p.shape[:2]), n/n.std())
+    if q is None or q[0] != (sz, p.shape[:2]): n = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(p.shape[:2], p.dtype if p.dtype == np.float32 else float), sz); q = P.noise_ = ((sz, p.shape[:2]), n/n.std())
     m = p.mean(-1); L = np.minimum(m, ndi.gaussian_filter(m, 3)); t = m[::2, ::2]; full = np.percentile(t[t > .25*np.percentile(t, 99.9)], 75)
-    import show; return show.under(p + (q[1]*a/100*np.clip(L/full, 0, 1))[..., None])
+    import show
+    if p.dtype != np.float32: return show.under(p + (q[1]*a/100*np.clip(L/full, 0, 1))[..., None])
+    for i in range(0, len(p), 256): p[i:i + 256] = show.under(p[i:i + 256] + (q[1][i:i + 256]*a/100*np.clip(L[i:i + 256]/full, 0, 1))[..., None])
+    return p
 def scale(P, v0): v = np.moveaxis(v0, 0, -1); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)          # brightness curve from the picture before all steps: before and after can be compared
 def lit(P):          # colours set, satellites beside the target made brighter
     import points; V = gained(P, P.v)
@@ -122,10 +125,24 @@ def scale_(P):          # the same for every position of the sliders: kept
     k = tuple(P.gain), len(P.cols)
     if getattr(P, 'scale__', (None,))[0] != k: P.scale__ = k, scale(P, (gained(P, P.first_) if len(P.cols) == 3 else P.first_).cpu().numpy())
     return P.scale__[1]
-def picture(P):          # curve() on the card
-    import show; v = beyond(P, lit(P)); m, top0 = scale_(P); v, top = show.fit(v, top0); P.dimmed = top/top0          # white: never below the brightest place of any colour, whatever the sliders have raised
+def frame(P):          # height and width of the picture as it was solved, with the satellites that have a window of their own
+    if getattr(P, 'frame_', None) is None: P.frame_ = tuple(beyond(P, P.v, (1., 1., 1.)).shape[1:]) if len(P.cols) == 3 else tuple(P.v.shape[1:])
+    return P.frame_
+def step_size(P, **q):          # size of the picture that is written: outsize.py
+    import outsize; h, w = P.frame() if hasattr(P, 'frame') else frame(P); p = outsize.plan(h, w, P.pix, P.lod, **outsize.args(q)); P.plan_ = p
+    if p is None: return f'{w} x {h} px, {P.pix:.4f} arcsec per pixel, as solved'
+    outsize.fits_in(p); return outsize.text(p, P.pix)
+def sized(P, v):          # v: (colours, y, x), linear
+    if not getattr(P, 'plan_', None): return v
+    import outsize; return outsize.apply(P.plan_, v)
+def pixel(P): return P.plan_['pixel'] if getattr(P, 'plan_', None) else P.pix
+def picture(P):          # curve() on the card, large pictures in strips
+    import show; v = sized(P, beyond(P, lit(P))); m, top0 = scale_(P); v, top = show.fit(v, top0); P.dimmed = top/top0          # white: never below the brightest place of any colour, whatever the sliders have raised
+    if getattr(P, 'plan_', None): o = np.empty((*v.shape[1:], 3), np.float32); [o.__setitem__(slice(i, i + 256), shade(P, v[:, i:i + 256].to(P.v.device), m, top)) for i in range(0, len(o), 256)]; return grained(P, o)
+    return grained(P, shade(P, v, m, top))
+def shade(P, v, m, top):          # (3, y, x) linear -> (y, x, 3), 0..1
     p = (torch.asinh(v.clamp(min=0)/(.5*m))/math.asinh(top/(.5*m))).clamp(0, 1) if not getattr(P, 'gamma', None) else (v/top).clamp(0, 1)**(1/P.gamma); k = getattr(P, 'deep', None) or 1.
     if k != 1: p = p*((p*p + SPARE**2)/(1 + SPARE**2))**((k - 1)/2)
-    return grained(P, p.permute(1, 2, 0).cpu().numpy())
+    return p.permute(1, 2, 0).cpu().numpy()
 def tag(P): return f'gamma{P.gamma:g}' if getattr(P, 'gamma', None) else 'asinh'
-STEPS = dict(color=step_color, detail=step_detail, saturation=step_saturation, satellites=step_satellites, gamma=step_gamma, dither=step_dither)
+STEPS = dict(size=step_size, color=step_color, detail=step_detail, saturation=step_saturation, satellites=step_satellites, gamma=step_gamma, dither=step_dither)

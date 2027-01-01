@@ -69,7 +69,7 @@ def reach(k):          # size of the detail that keeps 80 % and 50 % of its cont
     return ('In green ' if c == 'G' else '') + ', '.join(o) + ' (before the last processing steps).' if o else ''
 def about(k, cfg, F):          # what the run knows, in sentences
     t = cfg['telescope']; mo = F.get('motion') or {}; caps = cfg.get('all') or cfg['captures']; n = sum(c.get('frames') or (len(rawio.open_raw(look_path(c))) if look_path(c) else 0) for c in caps); cap = next((p for p in map(look_path, caps) if p), ''); cam = next((c.get('camera') for c in caps if c.get('camera')), '') or (rawio.camera_name(cap) if cap.lower().endswith('.ser') else ''); T = sorted({f'{c["texp"]:.2g}' for c in caps if c.get('texp')}, key=float); L = [f'{(k["planet"] or "target").capitalize()}, {k["utc"].replace("T", " ")[:19]} UT ({"middle of the capture" if len(caps) == 1 else "time that the picture belongs to"})' if k['utc'] else (k['planet'] or 'target').capitalize()]
-    L.append(f'Telescope {1000*t["D"]:.0f} mm' + (f' (central obstruction {100*t["eps"]:.3g} %)' if t.get('eps') else '') + (f', camera {cam}' if cam else '') + (f'; {n} frames' if n else '') + (f' of {", ".join(T)} ms' if T else '') + (f' in {len(caps)} captures' if len(caps) > 1 else '') + '.'); L.append(f'Image scale {results.info(k["source"])["pixscale"] or t["pix"]:.4f} arcsec per pixel of the picture; {t["pix"]:.4f} per pixel of the camera.' if k['kind'] == 'planet' else f'Image scale {t["pix"]:.4f} arcsec per pixel.')
+    L.append(f'Telescope {1000*t["D"]:.0f} mm' + (f' (central obstruction {100*t["eps"]:.3g} %)' if t.get('eps') else '') + (f', camera {cam}' if cam else '') + (f'; {n} frames' if n else '') + (f' of {", ".join(T)} ms' if T else '') + (f' in {len(caps)} captures' if len(caps) > 1 else '') + '.'); z = k.get('sized'); L.append(f'Picture size chosen by hand: {z["W"]} x {z["H"]} pixels, {z["pixel"]:.4f} arcsec per pixel; it was solved with {z["w"]} x {z["h"]} pixels, {z["old"]:.4f} arcsec per pixel.' if z else f'Image scale {results.info(k["source"])["pixscale"] or t["pix"]:.4f} arcsec per pixel of the picture; {t["pix"]:.4f} per pixel of the camera.' if k['kind'] == 'planet' else f'Image scale {t["pix"]:.4f} arcsec per pixel.')
     if mo.get('tilt') is not None: L.append(f'{k["planet"].capitalize()}\'s north pole is {turn(float(mo["tilt"]))}, {"not mirrored" if int(mo.get("mirror") or 1) == 1 else "mirrored"}.' + (' Rotation of the globe corrected.' if mo.get('rate') else ''))
     if k['kind'] == 'planet':
         try:
@@ -79,8 +79,18 @@ def about(k, cfg, F):          # what the run knows, in sentences
         L.append(f'Noise limit {k["level"]} % of the brightness.')
     else: L.append('Noise limit 0.44 % of the brightness. The detail comes from the green pixels; red and blue only give the colour.')
     r = reach(k); L += [r] if r else []
-    if k['recipe']: NAMES = dict(color='colour', detail='contrast', contrast='contrast', saturation='saturation', ringing='ringing taken out', halo='false rings around satellites taken out', limb='fall-off of the brightness towards the limb rebuilt', edge='outline softened', satellites='brightness of the satellites evened out', gamma='gamma curve', dither='grain'); L.append('Post-processing: ' + ', '.join(dict.fromkeys(NAMES.get(s['step'], s['step']) for s in json.load(open(k['recipe']))['steps'])) + '.')
+    if k['recipe']: NAMES = dict(color='colour', detail='contrast', contrast='contrast', saturation='saturation', ringing='ringing taken out', halo='false rings around satellites taken out', size='picture size', limb='fall-off of the brightness towards the limb rebuilt', edge='outline softened', satellites='brightness of the satellites evened out', gamma='gamma curve', dither='grain'); L.append('Post-processing: ' + ', '.join(dict.fromkeys(NAMES.get(s['step'], s['step']) for s in json.load(open(k['recipe']))['steps'])) + '.')
     return L
+def native(a, p):          # picture of another size (step size of post.py) -> as it was solved
+    s = p['scale']; M = np.float32([[s, 0, (.5 - p['w']/2)*s + p['W']/2 - .5], [0, s, (.5 - p['h']/2)*s + p['H']/2 - .5]]); a = a if s <= 1.5 else cv2.GaussianBlur(a, (0, 0), .4*s); return cv2.warpAffine(a, M, (p['w'], p['h']), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+def chosen(k, cfg):          # the size that the user chose, None: as solved
+    d = json.load(open(k['recipe'])) if k['recipe'] else {}; q = next((s['parameters'] for s in d.get('steps', []) if s['step'] == 'size'), None)
+    if not q: return None
+    import outsize; i = results.info(('moon:' if k['kind'] == 'moon' else '') + k['source']) if os.path.basename(k['source']) == k['source'] else None; h, w, x = (i['height'], i['width'], i['pixscale']) if i else (lambda g: (g['NAXIS2'], g['NAXIS1'], g.get('PIXSCALE') or cfg['telescope']['pix']))(fits.getheader(k['base']))
+    if k['kind'] == 'planet' and i:          # with satellites from windows of their own the picture is larger
+        S = onefile.sats(k['base'])
+        if S: import beside as b; h, w = b.paste(np.zeros((3, h, w), np.float32), S)[0].shape[1:]
+    return dict(outsize.plan(h, w, x, 99., **outsize.args(q)), old=x)
 def linear(k):          # linear data after the post-processing; repeated from the recipe if they were not saved
     if not k['recipe']: return None, None
     if os.path.exists(k['linear']) and os.path.getmtime(k['linear']) >= os.path.getmtime(k['recipe']) - 120: return k['linear'], None
@@ -90,6 +100,7 @@ def make(p, out, note=''):
     if k['kind'] == 'moon': cfg = json.load(open(k['settings'])); c = max(cfg.get('all') or cfg['captures'], key=lambda c: c.get('frames') or 0); F = {}; k.update(planet='moon', utc=(c.get('middle') or (look_path(c) and rawio.middle(look_path(c))) or '')); run = k['source']
     else:
         run = results.info(k['source'])['run']; F = dict(results.facts(run), run=run); assert F['settings'] and os.path.exists(at(F['settings'])), 'the settings file of this run is gone'; cfg = json.load(open(at(F['settings']))); mo = F['motion']; k.update(planet=str(mo.get('planet') or ''), utc=when(mo))
+    k['sized'] = chosen(k, cfg)
     tmp = out + '.part'; shutil.rmtree(tmp, ignore_errors=True); os.makedirs(tmp); w = lambda s: os.path.join(tmp, n + s); A_, F1 = [], []; lin, mine = linear(k)
     try:
         I = cv2.imread(k['picture'], cv2.IMREAD_UNCHANGED); deep = I.dtype == np.uint16; bits = 16 if deep else 8; cv2.imwrite(w('.png'), I); cv2.imwrite(w('.tif'), I); cv2.imwrite(w('.jpg'), (I/257.).round().astype('u1') if deep else I, [cv2.IMWRITE_JPEG_QUALITY, 95]); F1 += [('.png', f'finished picture, {bits} bit, full size'), ('.jpg', 'the same, small file for e-mail or the web'), ('.tif', f'the same as the .png, {bits} bit TIFF')]; print('   pictures', flush=True); name = n.replace('_', ' '); g = re.search(r'_gamma([\d.]+)\.\w+$', k['picture']); eye = 'linear brightness' if g and float(g[1]) == 1 else f'non-linear brightness (gamma {g[1]})' if g else 'non-linear brightness (asinh)'; own = w('_linear_before_post.fits' if k['recipe'] else '_linear.fits')
@@ -103,7 +114,8 @@ def make(p, out, note=''):
             if k['utc']: h['DATE-OBS'] = k['utc']
             fits.writeto(w('_linear.fits'), a, h); D1 = [('_linear.fits', 'finished data with LINEAR brightness, 32 bit, planes red, green, blue. For measuring and for your own processing'), ('_linear_before_post.fits', 'the same before the post-processing\n      ' + whole)]
         else: a = fits.getdata(own).astype(np.float32); D1 = [('_linear.fits', 'finished data with LINEAR brightness, 32 bit, planes red, green, blue. For measuring and for your own processing\n      ' + whole)]
-        print('   linear data', flush=True); q = np.moveaxis(a.astype(float), 0, -1); P = I[..., ::-1]/(65535. if deep else 255.); missing = []
+        print('   linear data', flush=True); big = np.float32 if k['sized'] else float; q = np.moveaxis(a.astype(big), 0, -1); P = (I[..., ::-1]/big(65535 if deep else 255)).astype(big); missing = []
+        if k['sized'] and q.shape == P.shape: q, P = native(q.astype(np.float32), k['sized']).astype(float), np.clip(native(P.astype(np.float32), k['sized']), 0, 1).astype(float)          # compared in the size in which it was solved
         if q.shape == P.shape: B, why = beside(k, q, P, cfg, F)
         else: B, why = None, 'picture and data differ in size'
         if B: cv2.imwrite(w('_before_after.png'), label(*B, eye)); F1.append(('_before_after.png', 'average of the frames beside the result' + (' (part of the picture)' if k['kind'] == 'moon' else '')))

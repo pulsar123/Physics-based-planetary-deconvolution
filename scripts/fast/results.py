@@ -64,7 +64,7 @@ def mean_(n, b, q, P):          # plain mean of the frames, moved and scaled to 
     if not B: raise ValueError('No average of the frames: ' + why)
     return np.clip(B[0], 0, 1)
 def alike(n):          # names of the pictures that can be laid over this one
-    if 'moon:' in n: q = moonone(n); return [p['name'] for p in moons() if p['source'] == q['source'] and p['name'] != n]
+    if 'moon:' in n: q = mooninfo(n); k = lambda i: (i['width'], i['height']); return [p['name'] for p in moons() if p['source'] == q['source'] and p['name'] != n and k(mooninfo(p['name'])) == k(q)]
     q = one(n); k = lambda p: (lambda h: (h['NAXIS1'], h['NAXIS2'], round(math.log(max(float(h.get('PIXSCALE') or 1), 1e-9))*100)))(head(p['name'], reference(p))); a = k(q); o = []
     for p in names():
         try: b = k(p) if p['planet'] == q['planet'] and p['name'] != n else None
@@ -114,8 +114,14 @@ def moonone(n):
     q = next((q for q in moons() if q['name'] == n), None)
     if not q: raise ValueError('This picture of the Moon is no longer there')
     return q
+def moonsize(n, h, pix):          # a picture made from it can have a size of its own (step size of post.py)
+    o = dict(height=h['NAXIS2'], width=h['NAXIS1'], pixscale=pix); f = at('out', f'post_{n.split(":")[-1]}_')
+    if n.startswith('post:'):
+        with open(f + 'asinh.png', 'rb') as g: b = g.read(24)
+        o.update(width=int.from_bytes(b[16:20], 'big'), height=int.from_bytes(b[20:24], 'big'), pixscale=json.load(open(f + 'recipe.json')).get('pixscale') or pix)
+    return o
 def mooninfo(n):
-    q = moonone(n); f = moonfile(q['source']); h = fits.getheader(f); t = json.load(open(os.path.join(HERE, f'{q["source"]}_full.json')))['telescope']; c = contrast(n.split(':')[-1], None); q.update(items=[dict(level='0.44', noise=None, beam=None, ringing=None, beyond=None, contrast=c, origin=[0, 0], satellites=[], solution=q['source'])], height=h['NAXIS2'], width=h['NAXIS1'], pixscale=t['pix'], D=t['D'], run=q['source'], corrected=False, halves=onefile.ours(f) == 'moon' and n.startswith('moon:')); return q
+    q = moonone(n); f = moonfile(q['source']); h = fits.getheader(f); t = json.load(open(os.path.join(HERE, f'{q["source"]}_full.json')))['telescope']; c = contrast(n.split(':')[-1], None); q.update(items=[dict(level='0.44', noise=None, beam=None, ringing=None, beyond=None, contrast=c, origin=[0, 0], satellites=[], solution=q['source'])], **moonsize(n, h, t['pix']), D=t['D'], run=q['source'], corrected=False, halves=onefile.ours(f) == 'moon' and n.startswith('moon:')); return q
 def moonview(n, view, lin=False):
     q = moonone(n)
     if view == 'all':

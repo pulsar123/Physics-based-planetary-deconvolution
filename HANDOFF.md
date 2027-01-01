@@ -45,7 +45,7 @@ Everything runs from the main folder with `.venv/bin/python`. The programs are i
 | Picture for a noise level | `render.py` (`image.py`, `fade.py`) | `out/s15/NAME_n0.44_*` |
 | Finished picture | `saturnfinal.py` (all planets, in spite of its name) | `out/final_PLANET_NAME_n0.44_asinh.png` |
 | Reports | `advise.py`, `physics.py`, `contrast.py` | `out/advice_*`, `out/physics_*`, `out/contrast_*` |
-| Post-processing | `post.py`, sliders `gui.py`, steps in `tone.py`, `detail.py`, `waves.py`, `halo.py`, `edgesoft.py`, `falloff.py` | `out/post_*` and a recipe |
+| Post-processing | `post.py`, sliders `gui.py`, size of the file `outsize.py`, steps in `tone.py`, `detail.py`, `waves.py`, `halo.py`, `edgesoft.py`, `falloff.py` | `out/post_*` and a recipe |
 | Result folder | `folder.py` | `results/` |
 | Whole-frame Moon, all steps | `moonchain.py` (`stack`, `mosaic`, `patches`, `joint`, `moonfinal`, `finish`) | `out/final_moon_full_*` |
 

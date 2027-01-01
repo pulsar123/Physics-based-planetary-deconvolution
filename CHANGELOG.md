@@ -4,6 +4,7 @@
 
 ### Added
 - **Switch *Stretch*** at the top of the application: off shows all pictures with linear brightness, from the raw frames to the finished picture, also while a run goes on. The *Finish* tab has *Linear, no stretch* as a brightness curve.
+- **Picture size by choice:** in the *Finish* tab (for the Moon in the *Picture* tab) and in the terminal (`size`), either the size of a pixel in arcsec, or width and height. The default stays: as solved. New module `outsize.py`.
 - **Warning about overexposed captures, color by color**, also when the camera or the capture program stopped counting below the upper limit of the file. In the *Captures* tab and in the list of numbers to check.
 - `HANDOFF.md`: where things are, rules, tests and open work, for people and AI agents who want to change the program.
 
