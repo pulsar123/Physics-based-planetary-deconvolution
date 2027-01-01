@@ -16,7 +16,7 @@ Steps (STEPS; a new one is a function step(P, **parameters) that changes P.v, P.
   ringing    amount = 0..1: leftover waves beside the outline, found by themselves and taken out (waves.py)
   halo       amount = 0..1: false rings around satellites and around their shadows on the planet (halo.py);  at=X/Y or X/Y+X/Y...: also around these places of the picture, px from the upper left corner
   limb       amount = 0..1: brightness towards the limb rebuilt from the scattering law (falloff.py); takes out wide bands along the limb; only when asked for
-  size       pixel = arcsec per pixel, or width and/or height in pixels: size of the picture and of the linear data that are written (outsize.py); without this step: as solved
+  size       percent = pixels per arcsec in % of the raw frames, or pixel = arcsec per pixel, or width and/or height in pixels: size of the picture and of the linear data that are written (outsize.py); without this step: as solved
   color, detail, saturation, satellites, gamma, dither: only for the picture to look at (tone.py).  color: without this step the published overall colour of the planet is set (color:to=start: colours of the finished picture).  detail: contrast on all sizes, the slider of the page
 Result: out/post_NAME_* : asinh or gamma2.2 .png/.jpg (the picture, non-linear brightness), recipe.json (source and all steps, to repeat them or to open the result again with the sliders), contrast.png (contrast against the size of the detail, before and after; only from the terminal).  linear.fits (only with image=...+fits).  The linear data before all steps stay in the files of render.py (self-contained), those after are marked: they cannot be processed twice
 Chosen by hand: GENTLE, STEEP, BESIDE, SOFT, LOCAL, AROUND, WORTH, MOST, ROLL (below)"""
@@ -61,7 +61,7 @@ class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W)
     def __init__(s, name, budget=.44):
         s.file = onefile.path(name, budget); s.far = s.file.startswith('/'); s.src = s.file if s.far else name; s.name, s.budget = onefile.label(s.file) if s.far else name, budget; s.parts, s.I = contrast.load(s.src, budget);          # far: opened by its place, all in one file
         s.T = contrast.table({c: [v] for c, v in s.parts.items()}, s.I); s.S = contrast.summary(s.T, s.I); s.cols = [c for c in 'RGB' if c in s.parts]
-        s.head = fits.getheader(s.file); s.v = torch.as_tensor(fits.getdata(s.file).astype(np.float64), device=dev); p = s.parts['G']; s.F = s.v.shape[1]//p.H; s.pix = s.I['pix']/s.F; s.lod = s.I['bands']['G'][0]*1e-9/s.I['D']*206264.8/s.pix
+        s.head = fits.getheader(s.file); s.v = torch.as_tensor(fits.getdata(s.file).astype(np.float64), device=dev); p = s.parts['G']; s.F = s.v.shape[1]//p.H; s.pix = s.I['pix']/s.F; s.lod = s.I['bands']['G'][0]*1e-9/s.I['D']*206264.8/s.pix; s.raw = onefile.rawscale(s.file, s.head)
         if len(s.cols) == 1: s.v = s.v[:1]
         s.half = []
         for i, c in enumerate(s.cols): q = s.parts[c]; r = torch.stack([s.finer(q.R[j] - q.R[0], q) for j in (1, 2)]); s.half.append(s.v[i] + r)          # half pictures on the fine grid: what differs from the whole is coarse enough for the camera's pixels
@@ -86,7 +86,7 @@ class Planet:          # v, half: (colour R G B, H, W), (even odd, colour, H, W)
 class Moon:          # whole-frame Moon: v = brightness of moonfinal.py; the correction is put together from all windows and goes into every colour alike
     dist = None; F = 1; cols = ['G']; budget = .44; planet = None; white = None; gain = (1., 1., 1.)
     def __init__(s, name, cfg=None):
-        import finish; s.src, s.file = name, onefile.moonfile(name); s.name = onefile.label(s.file) if name.lower().endswith(('.fits', '.fit')) else name; *t, band = onefile.mooninfo(name, cfg); t = dict(zip(('D', 'eps', 'pix'), t)); s.I = dict(D=t['D'], eps=t['eps'], pix=t['pix'], bands={c: band for c in 'RGB'}, planet=None, mono=True); s.pix = t['pix']; s.lod = band[0]*1e-9/t['D']*206264.8/s.pix
+        import finish; s.src, s.file = name, onefile.moonfile(name); s.name = onefile.label(s.file) if name.lower().endswith(('.fits', '.fit')) else name; *t, band = onefile.mooninfo(name, cfg); t = dict(zip(('D', 'eps', 'pix'), t)); s.I = dict(D=t['D'], eps=t['eps'], pix=t['pix'], bands={c: band for c in 'RGB'}, planet=None, mono=True); s.pix = s.raw = t['pix']; s.lod = band[0]*1e-9/t['D']*206264.8/s.pix
         P, _ = contrast.moon(name); s.T = contrast.table({'G': P}, s.I); s.S = contrast.summary(s.T, s.I); del P; z = onefile.moonread(name)[2]; L = torch.as_tensor(z['L'].astype(np.float64), device=dev); s.v, s.half, s.old = L[:1].clone(), L[1:, None].clone(), L[0].clone(); s.H, s.W = L.shape[1:]; s.top = float(z['peak'])
         def keep(p, y, x): s.k = p.k; s.box = (p.Hf, p.Wf, p.cut); b = p.B; e = (p.E*b).sum(0)/b.sum(0).clamp(min=1e-300); return y, x, p.soft[p.cut].to(f32), (torch.stack([e, p.E[0], p.E[1]]) - p.R).to(torch.complex64)
         s.win, _ = contrast.moon(name, most=10**9, each=keep); s.sum = torch.zeros(s.H, s.W, device=dev, dtype=f64)
@@ -234,7 +234,7 @@ def run(P, steps, name, log=print):          # steps: [(step, parameters)]
     R = []; steps = sorted(steps, key=lambda q: ORDER.index(q[0]))          # always in this order, whatever the order of the call: first what makes the picture, then the repairs (they also remove what the first ones made visible), then the display
     P.plan_ = None; steps = linked(steps); P.eye = [n for n, _ in steps if n in ('detail', 'saturation', 'edge')]
     for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
-    os.makedirs('out', exist_ok=True); o = P.out(name); k = getattr(P, 'dimmed', 1.); k > 1.005 and log(f'brightness x {1/k:.3f}, so that no colour is cut off at white'); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), pixscale=round(float(tone.pixel(P)), 6), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
+    os.makedirs('out', exist_ok=True); o = P.out(name); k = getattr(P, 'dimmed', 1.); k > 1.005 and log(f'brightness x {1/k:.3f}, so that no colour is cut off at white'); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), pixscale=round(float(tone.pixel(P)), 6), rawscale=P.raw and round(float(P.raw), 6), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
 if __name__ == '__main__':
     torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); opt = dict(v.split('=') for v in a if v.startswith(('image=', 'overwrite='))); a = [v for v in a if not v.startswith(('name=', 'image=', 'overwrite='))]; assert opt.get('image', 'png16').removesuffix('+fits') in IMAGES, 'image: ' + ', '.join(IMAGES) + ', each also with +fits'

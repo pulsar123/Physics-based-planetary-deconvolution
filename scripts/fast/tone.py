@@ -129,7 +129,7 @@ def frame(P):          # height and width of the picture as it was solved, with 
     if getattr(P, 'frame_', None) is None: P.frame_ = tuple(beyond(P, P.v, (1., 1., 1.)).shape[1:]) if len(P.cols) == 3 else tuple(P.v.shape[1:])
     return P.frame_
 def step_size(P, **q):          # size of the picture that is written: outsize.py
-    import outsize; h, w = P.frame() if hasattr(P, 'frame') else frame(P); p = outsize.plan(h, w, P.pix, P.lod, **outsize.args(q)); P.plan_ = p
+    import outsize; h, w = P.frame() if hasattr(P, 'frame') else frame(P); p = outsize.plan(h, w, P.pix, P.lod, **outsize.args(q), raw=P.raw); P.plan_ = p
     if p is None: return f'{w} x {h} px, {P.pix:.4f} arcsec per pixel, as solved'
     outsize.fits_in(p); return outsize.text(p, P.pix)
 def sized(P, v):          # v: (colours, y, x), linear

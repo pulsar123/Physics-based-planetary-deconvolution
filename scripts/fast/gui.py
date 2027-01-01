@@ -4,7 +4,7 @@ Only this computer can open it (127.0.0.1); nothing is sent anywhere.  Order of 
 import os, json, time, threading, numpy as np, torch, cv2; from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer; import tone, ringcolor, onefile, outsize; from astropy.io import fits
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'finish.html')          # the page; the application (app.py) shows the same one in its Finish tab
 def steps(q):          # sliders -> steps of post.py, in the order in which they are done
-    f = lambda k, d=0.: float(q.get(k, d)); z = outsize.args(dict(pixel=q.get('pixel')) if q.get('sizing') == 'pixel' else dict(width=q.get('wide'), height=q.get('high')) if q.get('sizing') == 'dims' else {}); o = [('size', z)] if z else []
+    f = lambda k, d=0.: float(q.get(k, d)); z = outsize.args({k: q.get(k) for k in [q.get('sizing')]} if q.get('sizing') in ('pixel', 'percent') else dict(width=q.get('wide'), height=q.get('high')) if q.get('sizing') == 'dims' else {}); o = [('size', z)] if z else []
     if q['color'] in ('start', 'published', 'average', 'camera'): o.append(('color', dict(to=q['color'])))
     if f('detail') > 0: o.append(('detail', dict(amount=f('detail'))))
     if f('saturation', 1) != 1 or f('noise', 1) < 1: o.append(('saturation', dict(amount=f('saturation', 1), noise=f('noise', 1))))
@@ -64,7 +64,7 @@ class Engine:          # finished picture + slider values -> picture to look at;
             if not old: S = steps(q); t = (s.quick(S) or []) if quick else s.chain(S); t += [f'{n}: {tone.STEPS[n](P, **a)}' for n, a in S if n not in FAST + REPAIR]
             if old: [tone.step_size(P, **a) for n, a in steps(q) if n == 'size']
             z = P.plan_; P.plan_ = None if z and z['H']*z['W'] > SEEN else z; p = tone.picture(P); note = 'before - '*bool(old) + ('non-linear brightness (asinh)' if not P.gamma else f'non-linear brightness (gamma {P.gamma:g})' if P.gamma != 1 else 'linear brightness, no stretch' + '; middle tones darkened by the contrast slider'*bool(P.deep)) + (f'; brightness x {1/P.dimmed:.2f}, so that no color is cut off' if P.dimmed > 1.005 else '') + ('; shown in the solved size, saved larger' if z and not P.plan_ else ''); return (255*p + .5).astype(np.uint8), note, '\n'.join(t)
-    def info(s): P = s.P; return dict(name=f'{P.name}' + (f' ({P.planet.capitalize()})' if P.planet else ''), level=P.budget_, save=P.name + '_mine', colors=['start'] + ['published']*(P.planet in tone.ALBEDO) + ['average'] + ['camera']*bool(P.white), found=s.found, rings=ringcolor.known(P), frame=dict(zip(('h', 'w'), tone.frame(P)), pix=P.pix, lod=P.lod))
+    def info(s): P = s.P; return dict(name=f'{P.name}' + (f' ({P.planet.capitalize()})' if P.planet else ''), level=P.budget_, save=P.name + '_mine', colors=['start'] + ['published']*(P.planet in tone.ALBEDO) + ['average'] + ['camera']*bool(P.white), found=s.found, rings=ringcolor.known(P), frame=dict(zip(('h', 'w'), tone.frame(P)), pix=P.pix, lod=P.lod, raw=P.raw))
     def save(s, q, n, image='png16', over=False):          # -> True: saved, False: not, None: files exist, the user must agree first (over); message
         import post, re; P = s.P
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', n): return False, 'Not saved: use letters, digits, _ and - in the name'
@@ -110,11 +110,11 @@ def which(f):          # any file of a result (out/s15/NAME_n0.44_..., out/post_
             if os.path.exists(p + '_fine.fits') and all(os.path.exists(q['file']) for q in json.load(open(p + '_inputs.json'))['files'] if 'statistics' in q['role']): return c, m[2], r if has else None
         except (OSError, KeyError, ValueError): pass
 def sliders(recipe):          # -> source, slider values, what has no slider
-    d = json.load(open(recipe)); v = dict(detail=0., ringing=0., halo=0., limb=0., width=1., edge=0., color='start', saturation=1., noise=1., moons=0., curve='asinh', gamma=2.2, grain=0., size=.45, sizing='auto', pixel='', wide='', high=''); rest = []
+    d = json.load(open(recipe)); v = dict(detail=0., ringing=0., halo=0., limb=0., width=1., edge=0., color='start', saturation=1., noise=1., moons=0., curve='asinh', gamma=2.2, grain=0., size=.45, sizing='auto', percent='', pixel='', wide='', high=''); rest = []
     P = dict(detail=dict(amount=('detail', 1)), ringing=dict(amount=('ringing', 1)), halo=dict(amount=('halo', 1)), limb=dict(amount=('limb', 1), width=('width', 1)), edge=dict(amount=('edge', 1)), saturation=dict(amount=('saturation', 2), noise=('noise', 1)), satellites=dict(level=('moons', 1)), gamma=dict(value=('gamma', 2.2)), dither=dict(amount=('grain', .8), size=('size', .45)))
     for s in d['steps']:
         n, a = s['step'], dict(s['parameters'])
-        if n == 'size': v.update(sizing='pixel' if 'pixel' in a else 'dims', **{{'width': 'wide', 'height': 'high'}.get(k, k): f'{float(x):.10g}' for k, x in a.items()}); continue
+        if n == 'size': v.update(sizing=next((k for k in ('percent', 'pixel') if k in a), 'dims'), **{{'width': 'wide', 'height': 'high'}.get(k, k): f'{float(x):.10g}' for k, x in a.items()}); continue
         if n == 'color': t = a.pop('to', 'auto'); v['color'] = {'start': 'start', 'camera': 'camera', 'auto': 'camera' if 'camera' in s['result'] else 'published'}.get(t, 'published'); v['color'] = 'average' if t == 'average' else v['color']; rest += [f'color {t}'] if t in ('planet', 'rings') else []
         elif n not in P: rest.append(n)
         a.pop('rings', None); a.pop('at', None) if n == 'detail' else None

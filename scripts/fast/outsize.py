@@ -1,4 +1,5 @@
 """outsize: size of the picture that is written (step "size" of post.py), chosen by the user.  Without it a picture keeps the size in which it was solved.
+  percent=200                 pixels per arcsec, in % of the camera's: 200 draws two pixels for every pixel of the raw frames (in each direction)
   pixel=0.05                  arcsec per pixel; width and height follow
   width=1920  or  height=1080 pixels; the other side and the size of a pixel follow
   width=1920,height=1080      both: the whole picture fits inside, never stretched or cut; what is left over is filled with the sky beside the target (black where there is no sky)
@@ -11,26 +12,28 @@ ROOM = 4.            # px per lambda/D of the new picture that the sinc needs: b
 MOST = 40e6          # pixels of the largest picture
 LEAST = 16           # shortest side, px
 FADE = 12            # px over which the edge of the picture goes over into the sky around it
-def args(q):          # {'pixel': .., 'width': .., 'height': ..} as text or numbers, empty ones left out -> checked numbers
+def args(q):          # {'percent': .., 'pixel': .., 'width': .., 'height': ..} as text or numbers, empty ones left out -> checked numbers
     o = {}
-    for k in ('pixel', 'width', 'height'):
-        v = str(q.get(k) if q.get(k) is not None else '').strip().replace(',', '.')
+    for k in ('percent', 'pixel', 'width', 'height'):
+        v = str(q.get(k) if q.get(k) is not None else '').strip().rstrip('%').strip().replace(',', '.')
         if not v: continue
-        try: x = float(v); assert math.isfinite(x) and x > 0 and (k == 'pixel' or x == int(x))
-        except (ValueError, AssertionError): raise ValueError('The size of a pixel must be a number above 0, in arcsec' if k == 'pixel' else f'The {k} must be a whole number of pixels')
-        o[k] = x if k == 'pixel' else int(x)
-    if 'pixel' in o and len(o) > 1: raise ValueError('Choose the size of a pixel or the dimensions of the picture, not both: one follows from the other')
+        try: x = float(v); assert math.isfinite(x) and x > 0 and (k in ('pixel', 'percent') or x == int(x))
+        except (ValueError, AssertionError): raise ValueError('The size of a pixel must be a number above 0, in arcsec' if k == 'pixel' else 'The percentage must be a number above 0' if k == 'percent' else f'The {k} must be a whole number of pixels')
+        o[k] = x if k in ('pixel', 'percent') else int(x)
+    if ('pixel' in o or 'percent' in o) and len(o) > 1: raise ValueError('Choose only one: the percentage, the size of a pixel, or the dimensions of the picture.  The others follow from it')
     return o
-def plan(h, w, pix, lod, pixel=None, width=None, height=None):          # h, w, pix (arcsec), lod (lambda/D, px): picture as it was solved -> what is to be made; None: as it is
+def plan(h, w, pix, lod, pixel=None, width=None, height=None, percent=None, raw=None):          # h, w, pix (arcsec), lod (lambda/D, px): picture as it was solved, raw: arcsec per pixel of the camera -> what is to be made; None: as it is
+    if percent and not raw: raise ValueError('The scale of the raw frames is not stored in this older picture: choose the size of a pixel instead')
+    if percent: pixel = 100*raw/percent
     if pixel: s = pix/pixel; H, W = round(h*s), round(w*s)
     elif width and height: s = min(width/w, height/h); H, W = height, width
     elif width or height: s = width/w if width else height/h; H, W = height or round(h*s), width or round(w*s)
     else: return None
     if min(H, W) < LEAST: raise ValueError(f'{W} x {H} pixels is too small: at least {LEAST} on each side')
     if H*W > MOST: raise ValueError(f'{W} x {H} pixels is too large: at most {MOST/1e6:.0f} million pixels (this picture was solved with {w} x {h})')
-    return dict(h=h, w=w, H=H, W=W, scale=s, pixel=pix/s, lod=lod*s)
+    return dict(h=h, w=w, H=H, W=W, scale=s, pixel=pix/s, lod=lod*s, percent=100*raw*s/pix if raw else None)
 def text(p, pix):
-    t = f'{p["W"]} x {p["H"]} px, {p["pixel"]:.4f} arcsec per pixel (solved with {p["w"]} x {p["h"]} px, {pix:.4f})'
+    t = f'{p["W"]} x {p["H"]} px, {p["pixel"]:.4f} arcsec per pixel{f", {p["percent"]:.4g} % of the raw scale" if p["percent"] else ""} (solved with {p["w"]} x {p["h"]} px, {pix:.4f})'
     return t + ('; such pixels are too coarse for the finest detail of this telescope' if p['lod'] < 2.5 else '; enlarged, so it shows no more detail' if p['scale'] > 1.001 else '')
 def fits_in(p):          # enough main memory?  picture, grain and file are made in single precision
     import memory; need = 75.*p['H']*p['W']
