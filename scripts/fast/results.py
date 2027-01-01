@@ -45,18 +45,18 @@ def halves(n, b):          # (3, 3, y, x): red, green, blue; all, even, odd fram
     if not os.path.exists(g.format('G')): return None
     G = fits.getdata(g.format('G')); return np.stack([fits.getdata(g.format(c)) if os.path.exists(g.format(c)) else G for c in 'RGB']).astype(np.float32)
 @functools.lru_cache(24)
-def _picture(n, b, view, stamp):
+def _picture(n, b, view, lin, stamp):
     q = one(n); m, top = scale(q); h = head(n, b); a = planes(n, b); mono = np.array_equal(a[0], a[1]); w = white(h, q['planet'], mono)
     if view in ('all', 'average'):
         S = onefile.sats(fine(n, b)); v = a/np.array([w[0], 1., w[1]], np.float32)[:, None, None]
         if S: import beside; v = beside.paste(v, [(d, p/np.array([w[0], 1., w[1]])[:, None, None]) for d, p in S])[0]
-        P = np.clip(show.curve(np.moveaxis(v, 0, -1), m, top, soft=.5), 0, 1)
+        P = show.curve(*(lambda q, t: (q, 0 if lin else m, t))(*show.fit(np.moveaxis(v, 0, -1), top)), soft=.5)
         return look.jpeg((255*(P if view == 'all' else mean_(n, b, np.moveaxis(v, 0, -1).astype(float), P)) + .5).astype(np.uint8), 94)
     H = halves(n, b)
     if H is None: raise ValueError('The two halves of this picture are not stored')
     v = H/np.array([w[0], 1., w[1]], np.float32)[:, None, None, None]
     if view == 'noise': return look.jpeg((255*np.clip(.5 + (v[:, 1] - v[:, 2]).transpose(1, 2, 0)/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 94)
-    return look.jpeg((255*show.curve(np.moveaxis(v[:, 1 if view == 'even' else 2], 0, -1), m, top, soft=.5) + .5).astype(np.uint8), 94)
+    v = v[:, 1 if view == 'even' else 2]; return look.jpeg((255*show.curve(*(lambda q, t: (q, 0 if lin else m, t))(*show.fit(np.moveaxis(v, 0, -1), top)), soft=.5) + .5).astype(np.uint8), 94)
 def mean_(n, b, q, P):          # plain mean of the frames, moved and scaled to the picture P with linear data q, in the same brightness curve
     import folder; I = info(n); F = dict(facts(I['run']), run=I['run']); miss = 'the settings file of this run is gone'
     if not F['settings'] or not os.path.exists(at(F['settings'])): raise ValueError('No average of the frames: ' + miss)
@@ -71,12 +71,12 @@ def alike(n):          # names of the pictures that can be laid over this one
         except (OSError, KeyError): b = None
         if b and b[:2] == a[:2] and abs(b[2] - a[2]) <= 1: o.append(p['name'])
     return o
-def picture(n, b, view='all'):
-    if 'moon:' in n: return moonview(n, view)
+def picture(n, b, view='all', lin=False):          # lin: linear brightness, no stretch
+    if 'moon:' in n: return moonview(n, view, lin)
     q = one(n)
     if b not in q['levels'] or view not in ('all', 'even', 'odd', 'noise', 'average'): raise ValueError('There is no such picture')
     r = reference(q)
-    with ONE: return _picture(n, b, view, (os.path.getmtime(fine(n, b)), os.path.getmtime(fine(n, r))))
+    with ONE: return _picture(n, b, view, lin, (os.path.getmtime(fine(n, b)), os.path.getmtime(fine(n, r))))
 def contrast(n, b):          # table of contrast.py: size of the detail (arcsec), contrast kept, its error, plain stack, perfect telescope (%); green
     f = at('out', f'contrast_{n}_n{b}.csv' if b else f'contrast_{n}.csv'); num = lambda v: float(v) if v else None
     try: R = [r for r in csv.reader(open(f)) if len(r) > 6]
@@ -94,6 +94,9 @@ def info(n):
 @functools.lru_cache(3)
 def _moonjpeg(f, stamp): import cv2; a = cv2.imread(f, cv2.IMREAD_UNCHANGED); return cv2.imencode('.jpg', (a/257. + .5).astype(np.uint8) if a.dtype == np.uint16 else a, [cv2.IMWRITE_JPEG_QUALITY, 93])[1].tobytes()
 def moonjpeg(f): return _moonjpeg(f, os.path.getmtime(f))
+@functools.lru_cache(3)
+def _moonlinear(n, f, stamp):          # the finished Moon without the brightness curve: the curve (finish.py, post.py: median 1, soft .6) is taken back from the 16-bit picture
+    import cv2; a = cv2.imread(f, cv2.IMREAD_UNCHANGED); V = fits.getdata(moonfile(n)); top = max(float(np.quantile(V[:, ::3, ::3], .9999)), 1.); v = np.sinh(a/float(np.iinfo(a.dtype).max)*math.asinh(top/.6)); return look.jpeg((255*show.curve(*(lambda q, t: (q, 0, t))(*show.fit(v, top))) + .5).astype(np.uint8)[..., ::-1], 93)
 def moons():          # like names(): finished pictures of the whole-frame Moon and what was made from them; newest first
     o = []
     for f in glob.glob(at('out', 'final_moon_full_*_asinh.png')):
@@ -113,16 +116,19 @@ def moonone(n):
     return q
 def mooninfo(n):
     q = moonone(n); f = moonfile(q['source']); h = fits.getheader(f); t = json.load(open(os.path.join(HERE, f'{q["source"]}_full.json')))['telescope']; c = contrast(n.split(':')[-1], None); q.update(items=[dict(level='0.44', noise=None, beam=None, ringing=None, beyond=None, contrast=c, origin=[0, 0], satellites=[], solution=q['source'])], height=h['NAXIS2'], width=h['NAXIS1'], pixscale=t['pix'], D=t['D'], run=q['source'], corrected=False, halves=onefile.ours(f) == 'moon' and n.startswith('moon:')); return q
-def moonview(n, view):
+def moonview(n, view, lin=False):
     q = moonone(n)
-    if view == 'all': return moonjpeg(at('out', f'post_{n.split(":")[-1]}_asinh.png' if n.startswith('post:') else f'final_moon_full_{q["source"]}_asinh.png'))
+    if view == 'all':
+        f = at('out', f'post_{n.split(":")[-1]}_asinh.png' if n.startswith('post:') else f'final_moon_full_{q["source"]}_asinh.png')
+        if not lin: return moonjpeg(f)
+        with ONE: return _moonlinear(q['source'], f, os.path.getmtime(f))
     f = moonfile(q['source'])
     if onefile.ours(f) != 'moon' or n.startswith('post:'): raise ValueError('The two halves of this picture are not stored')
-    with ONE: return _moonhalf(f, view, os.path.getmtime(f))
+    with ONE: return _moonhalf(f, view, lin, os.path.getmtime(f))
 @functools.lru_cache(3)
-def _moonhalf(f, view, stamp):          # green light, all | even | odd
+def _moonhalf(f, view, lin, stamp):          # green light, all | even | odd
     with fits.open(f) as H: L = H['MOON_L'].data.astype(np.float32)
-    top = float(np.percentile(L[0, ::4, ::4], 99.95)); return look.jpeg((255*np.clip(.5 + (L[1] - L[2])/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 92) if view == 'noise' else look.jpeg((255*np.clip(show.curve(np.repeat(L[1 if view == 'even' else 2][..., None], 3, -1), float(np.median(L[0, ::4, ::4])), top), 0, 1) + .5).astype(np.uint8), 92)
+    top = float(np.percentile(L[0, ::4, ::4], 99.95)); return look.jpeg((255*np.clip(.5 + (L[1] - L[2])/2/(2*GREY*top), 0, 1) + .5).astype(np.uint8), 92) if view == 'noise' else look.jpeg((255*show.curve(*(lambda q, t: (q, 0 if lin else float(np.median(L[0, ::4, ::4])), t))(*show.fit(np.repeat(L[1 if view == 'even' else 2][..., None], 3, -1), top))) + .5).astype(np.uint8), 92)
 # ---- report
 def saved():          # pictures of planets made with the sliders: name, level, picture they were made from
     o = []

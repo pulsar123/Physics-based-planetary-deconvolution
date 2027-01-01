@@ -1,6 +1,7 @@
 # captures, solutions and pictures stay on disk; the CUDA library is built by scripts/fast/build.sh
 /data/
 /out/
+/results/
 /room_*/
 /.venv/
 __pycache__/

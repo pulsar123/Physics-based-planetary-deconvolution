@@ -44,7 +44,7 @@ def spread(v, sg):          # Gaussian mean, sg in px
     n = 2*int(3*sg) + 1; t = torch.arange(n, device=dev, dtype=v.dtype) - n//2; g = torch.exp(-.5*(t/sg)**2); g = g/g.sum(); q = torch.nn.functional.pad(v[None, None], (n//2,)*4, mode='reflect'); return torch.nn.functional.conv2d(torch.nn.functional.conv2d(q, g[None, None, :, None]), g[None, None, None, :])[0, 0]
 IMAGES = dict(png16=('png', 16), tif16=('tif', 16), png8=('png', 8), jpg=('jpg', 8))
 def write(P, o, p):          # picture to look at, p: 0..1, RGB; P.image: kind of file
-    import cv2; e, n = IMAGES[getattr(P, 'image', 'png16').removesuffix('+fits')]; m = 2**n - 1; f = f'{o}{tone.tag(P)}.{e}'; assert cv2.imwrite(f, (np.clip(p, 0, 1)*m + .5).astype(np.uint16 if n == 16 else np.uint8)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444] if e == 'jpg' else []), f'{f} could not be written'; return f
+    import cv2, show; e, n = IMAGES[getattr(P, 'image', 'png16').removesuffix('+fits')]; m = 2**n - 1; f = f'{o}{tone.tag(P)}.{e}'; u = (np.clip(p, 0, 1)*m + .5).astype(np.uint16 if n == 16 else np.uint8); show.warn(u, f); assert cv2.imwrite(f, u[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444] if e == 'jpg' else []), f'{f} could not be written'; return f
 def linear(P, o, v):          # image=...+fits: the picture after all steps but colour, saturation, satellites' brightness, curve and grain; v: (R G B, H, W)
     if not getattr(P, 'image', '').endswith('+fits'): return
     h = fits.Header(); h['CONTENT'] = ('linear brightness', 'no curve, colours as the camera gave them')
@@ -96,8 +96,8 @@ class Moon:          # whole-frame Moon: v = brightness of moonfinal.py; the cor
     def filtered(s, D, w, c): n = 32; q = torch.nn.functional.pad(D.reshape(-1, 1, s.H, s.W), (n,)*4, mode='reflect'); h, l = q.shape[-2:]; k = torch.hypot(torch.fft.fftfreq(h, device=dev, dtype=f64)[:, None], torch.fft.rfftfreq(l, device=dev, dtype=f64)[None]); return torch.fft.irfft2(torch.fft.rfft2(q)*w(k), s=(h, l))[..., n:-n, n:-n].reshape(D.shape)
     def noise(s, i): return s.grain(((s.half[0, 0] - s.half[1, 0])/2).cpu().numpy(), s.quiet.cpu().numpy(), s.top)
     def out(s, name):
-        import cv2; D = (s.v[0] - s.old).cpu().numpy(); f = s.file; a = fits.getdata(f).astype(np.float64); h, w = a.shape[1:]; L = s.old.cpu().numpy(); g = a[1]; b = min(((float(np.std((g - L[y:y + h, x:x + w])[::7, ::7])), y, x) for y in range(0, s.H - h + 1, 4) for x in range(0, s.W - w + 1, 4))); assert b[0] < .2*float(np.std(g[::7, ::7])), f'{f} does not belong to moon_{s.name}.npz'; a = np.maximum(a + D[b[1]:b[1] + h, b[2]:b[2] + w], 0)
-        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); write(s, o, tone.grained(s, show.curve(v, 1., top) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top))); linear(s, o, a)
+        import show; D = (s.v[0] - s.old).cpu().numpy(); f = s.file; a = fits.getdata(f).astype(np.float64); h, w = a.shape[1:]; L = s.old.cpu().numpy(); g = a[1]; b = min(((float(np.std((g - L[y:y + h, x:x + w])[::7, ::7])), y, x) for y in range(0, s.H - h + 1, 4) for x in range(0, s.W - w + 1, 4))); assert b[0] < .2*float(np.std(g[::7, ::7])), f'{f} does not belong to moon_{s.name}.npz'; a = np.maximum(a + D[b[1]:b[1] + h, b[2]:b[2] + w], 0)
+        o = f'out/post_{name}_'; v = np.moveaxis(a, 0, -1); top = float(np.quantile(v[::3, ::3], .9999)); write(s, o, tone.grained(s, show.curve(*(lambda q, t: (q, 1., t))(*show.fit(v, top))) if not getattr(s, 'gamma', None) else tone.curve(s, v, 1., top))); linear(s, o, a)
         return o
     def check(s, name):
         s.win = None; b = s.I['bands']['G']; I = dict(D=s.I['D'], eps=s.I['eps'], pix=s.I['pix'], bands={c: tuple(b) for c in 'RGB'}, planet=None, mono=True)
@@ -230,7 +230,7 @@ def run(P, steps, name, log=print):          # steps: [(step, parameters)]
     R = []; steps = sorted(steps, key=lambda q: ORDER.index(q[0]))          # always in this order, whatever the order of the call: first what makes the picture, then the repairs (they also remove what the first ones made visible), then the display
     steps = linked(steps); P.eye = [n for n, _ in steps if n in ('detail', 'saturation', 'edge')]
     for n, a in steps: t = STEPS[n](P, **a); log(f'{n}: {t}'); R.append(dict(step=n, parameters=a, result=t))
-    os.makedirs('out', exist_ok=True); o = P.out(name); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
+    os.makedirs('out', exist_ok=True); o = P.out(name); k = getattr(P, 'dimmed', 1.); k > 1.005 and log(f'brightness x {1/k:.3f}, so that no colour is cut off at white'); json.dump(dict(source=getattr(P, 'src', P.name), budget=P.budget, image=getattr(P, 'image', 'png16'), steps=R), open(o + 'recipe.json', 'w'), indent=1); return o
 def parse(a): n, _, q = a.partition(':'); assert n in STEPS, f'{n}: no step; known: {" ".join(STEPS)}'; return n, dict(v.split('=') for v in q.split(',') if v)
 if __name__ == '__main__':
     torch.set_grad_enabled(False); t0 = time.time(); a = sys.argv[1:]; name = next((v[5:] for v in a if v.startswith('name=')), None); opt = dict(v.split('=') for v in a if v.startswith(('image=', 'overwrite='))); a = [v for v in a if not v.startswith(('name=', 'image=', 'overwrite='))]; assert opt.get('image', 'png16').removesuffix('+fits') in IMAGES, 'image: ' + ', '.join(IMAGES) + ', each also with +fits'

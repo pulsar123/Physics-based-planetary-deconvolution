@@ -72,19 +72,20 @@ def planet(p):          # by the words in the name of the file, then of its fold
 def info(path):
     p, A = opened(path); N, H, W = A.shape; s = rawio.settings(p); b = 8*A.dtype.itemsize; ix = np.unique(np.linspace(0, N - 1, 16).astype(int)); q = np.stack([np.asarray(A[int(i)])[:H//2*2, :W//2*2] for i in ix]); top = float(q.max()); depth = 8 if b == 8 else (rawio.header(p)['depth'] if p.lower().endswith('.ser') else 16); unit = 2.**depth - 1
     if top > unit: unit = 65535.
-    m = q > .3*np.percentile(q, 99.9); c = rawio.pattern(p, '') if p.lower().endswith('.ser') else ''; W_ = []; clip = float((q >= .998*unit).sum()/max(m.sum(), 1))
-    if clip > 1e-3: W_.append(f'{100*clip:.1f} % of the target is overexposed: that light is lost')
+    m = q > .3*np.percentile(q, 99.9); c = rawio.pattern(p, '') if p.lower().endswith('.ser') else ''; W_ = []; clip = rawio.said(rawio.overexposed(q, c or 'MMMM', unit))
+    if clip: W_.append(clip)
     if 'texp' not in s: W_.append('No exposure time found beside the capture: enter it under Expert settings, or it is taken from the time stamps')
     if s.get('texp', 0) > 60: W_.append('Long exposures average over the air: less detail can be found')
     if s.get('gaps', 0) > .02: W_.append(f'{100*s["gaps"]:.0f} % of the frames came late (dropped frames)')
     mid = rawio.middle(p); pl = planet(p) or 'moon'*bool(re.search(MOON, os.path.basename(p).lower()) or re.search(MOON, os.path.basename(os.path.dirname(p)).lower())); W_ += [] if mid else ['No date and time found: enter the middle of the capture (UTC)']
     return dict(path=p, name=os.path.basename(p), tag=tag(p), frames=N, height=H, width=W, bits=b, depth=depth, pattern=c, camera=rawio.camera_name(p) or s.get('camera', ''), pixel_um=rawio.pixel_um(p) if p.lower().endswith('.ser') else None, texp=s.get('texp'), dt=s.get('dt'), filter=s.get('filter', ''), middle=mid, planet=pl, level=top/unit, warnings=W_, textfile=os.path.basename(rawio.textfile(p).get('[file]', '')))
 def jpeg(a, q=90): return cv2.imencode('.jpg', a[..., ::-1] if a.ndim == 3 else a, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
-def show(a, faint=False):          # non-linear brightness (asinh); faint: what is a few thousandths of the target
-    g = a.mean(-1) if a.ndim == 3 else a; lo = np.percentile(g, 3); top = max(np.percentile(ndi.uniform_filter(g, 3), 99.9) - lo, 1e-9); k = 2000. if faint else 6.; x = np.clip((a - lo)/top, 0, 1); return (255*np.arcsinh(k*x)/np.arcsinh(k)).astype(np.uint8)
-def frame(path, i):
+def show(a, faint=False, lin=False):          # non-linear brightness (asinh), lin: linear, no stretch; faint: what is a few thousandths of the target
+    g = a.mean(-1) if a.ndim == 3 else a; lo = np.percentile(g, 3); top = max(np.percentile(ndi.uniform_filter(g, 3), 99.9) - lo, 1e-9); k = 2000. if faint else 6.; import show as sh; _, top = sh.fit(cv2.blur(a, (3, 3)) - lo, top); x, top = sh.fit(a - lo, top); x = np.clip(x/top, 0, 1)          # white: the brightest place of any colour
+    return (255*(x if lin and not faint else np.arcsinh(k*x)/np.arcsinh(k)) + .5).astype(np.uint8)
+def frame(path, i, lin=False):
     p, A = opened(path); a = np.asarray(A[int(np.clip(i, 0, len(A) - 1))]).astype(np.float32); c = rawio.pattern(p, '') if p.lower().endswith('.ser') else ''
-    return jpeg(show(a if c == 'MMMM' else cv2.blur(a, (2, 2))))          # 2 x 2 px together: the colour filters would show as a chequered pattern
+    return jpeg(show(a if c == 'MMMM' else cv2.blur(a, (2, 2)), lin=lin))          # 2 x 2 px together: the colour filters would show as a chequered pattern
 @functools.lru_cache(4)
 def _mean(p, stamp, reg, bayer):
     A = _open(p, stamp); N, H, W = A.shape; n = int(np.clip(1.3e8/(H*W), 12, 64)); ix = np.unique(np.linspace(0, N - 1, n).astype(int)); F = lambda i: np.asarray(A[int(i)]); m = np.zeros((3, H, W), np.float32)
@@ -106,7 +107,7 @@ def mean(path):
         try: c = next((q['bayer'] for q in json.load(open(f))['captures'] if q.get('bayer') and (q['tag'] == t or full(q.get('path', f'data/{q["tag"]}.npy')) == p)), c)
         except (OSError, ValueError, KeyError, TypeError): pass
     with ONE: return _mean(p, os.path.getmtime(p), r if os.path.exists(r) else None, c)
-def picture(path, faint=False): return jpeg(show(mean(path), faint))
+def picture(path, faint=False, lin=False): return jpeg(show(mean(path), faint, lin))
 def about(path):          # -> size of the picture, centre of light of the target (px y, x), axis (degrees clockwise from up, either end), its half-width
     g = mean(path)[..., 1]; a = ndi.gaussian_filter(g, 2); m = a > .3*np.percentile(a[::2, ::2], 99.8); l, n = ndi.label(m); m = l == 1 + np.argmax(ndi.sum(m, l, range(1, n + 1))); y, x = np.nonzero(m); c = ndi.center_of_mass(m); return dict(height=g.shape[0], width=g.shape[1], y=float(c[0]), x=float(c[1]), axis=float(ls.axis(g)), reach=float(np.percentile(np.hypot(y - c[0], x - c[1]), 99.5)), edge=bool(m[0].any() or m[-1].any() or m[:, 0].any() or m[:, -1].any()))
 def geometry(name, when):

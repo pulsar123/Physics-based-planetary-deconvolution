@@ -1,5 +1,16 @@
 # Change log
 
+## 2027-01-01
+
+### Added
+- **Switch *Stretch*** at the top of the application: off shows all pictures with linear brightness, from the raw frames to the finished picture, also while a run goes on. The *Finish* tab has *Linear, no stretch* as a brightness curve.
+- **Warning about overexposed captures, color by color**, also when the camera or the capture program stopped counting below the upper limit of the file. In the *Captures* tab and in the list of numbers to check.
+- `HANDOFF.md`: where things are, rules, tests and open work, for people and AI agents who want to change the program.
+
+### Fixed
+- **Colors cut off at white.** White was set from all colors together, so a strong color, mostly red, could go beyond it on up to 1 % of the disk. White now always lies above the brightest place of every color, in every picture shown or saved. The picture can be a few percent darker than before; where only a few small spots are far brighter than the rest, as on the Moon, these spots are compressed instead; the Finish tab says by how much. Every saved picture is checked, and a warning is given if something is cut off after all.
+- Result folders from linear pictures are described as linear.
+
 ## 2026-12-31
 
 ### Added

@@ -7,7 +7,7 @@ Turns raw video frames of a planet or the Moon into a sharp picture, by modellin
 *Saturn with its satellites Enceladus and Tethys, 200 mm telescope. Non-linear brightness (asinh, a curve that lifts dark areas); contrast raised, and both satellites shown much brighter than they are.*
 
 **Contents:** [What it does](#what-it-does) · [What you need](#what-you-need) · [Recording good captures](#recording-good-captures) · [Installation](#installation) · [Quick start](#quick-start) · [The application, tab by tab](#the-application-tab-by-tab) · [The sliders](#the-sliders-of-the-finish-tab) ·
-[Your files](#where-your-files-are) · [How it works](#how-it-works) · [Example](#example-saturn) · [Limits](#known-limits) · [Problems](#if-something-goes-wrong) · [Terminal](#using-the-terminal) · [White paper](paper/white_paper.pdf)
+[Your files](#where-your-files-are) · [How it works](#how-it-works) · [Example](#example-saturn) · [Limits](#known-limits) · [Problems](#if-something-goes-wrong) · [Terminal](#using-the-terminal) · [White paper](paper/white_paper.pdf) · [For developers](HANDOFF.md)
 
 ## What it does
 
@@ -156,6 +156,8 @@ To end the application, press *Quit* in the page. A run goes on without it; star
 
 What is running stands at the top of every tab, with a *Stop* button. A planet run that is stopped begins again from the start; a Moon run goes on where it was. One run at a time: each needs the whole graphics card, so the sliders of the Finish tab rest meanwhile and keep their positions. A run started while another one is busy waits in a queue.
 
+**Stretch**, the switch at the top right, sets how all pictures on all tabs are shown. On (the default): a non-linear curve (asinh) that lifts dark parts, so that limb, shadows and rings are seen. Off: linear brightness, with the contrast that the camera recorded. Solutions and finished files do not change, but the Finish tab saves what it shows. The text below each picture names the kind of brightness. Your choice is remembered.
+
 Only your own computer can open the page. Nothing is sent anywhere, except the questions about satellites described [below](#satellites).
 
 ### Captures
@@ -253,9 +255,11 @@ The default positions are a good start. Double click on a slider sets it back.
 | **Width of the zone at the limb** | 0.4-3, 1 | how far in from the limb the rebuilding reaches |
 | **Soften the edge** | 0-2, 1 | makes the outline no sharper than the detail inside, so that the disk does not look cut out |
 | **Brightness, evened out** (satellites) | 0-1, 0 | 0: true ratios between the satellites. To the right: brighter and more alike |
-| **Brightness** | asinh curve | *Asinh curve:* lifts dark areas, keeps bright ones from burning out. *Gamma:* the usual power law, with a slider of its own (0.5-4, 2.2) |
+| **Brightness** | asinh curve | *Asinh curve:* lifts dark areas, keeps bright ones from burning out. *Linear:* no stretch; saved files end in `gamma1`. For strictly linear brightness also set *Contrast* to 0, because it darkens the middle tones. *Gamma:* the usual power law, with a slider of its own (0.5-4, 2.2) |
 | **Grain, %** and **Grain size, px** | 0-3, 0 and 0.3-1.5, 0.45 | fine random grain, made by the computer. Hides that an enlarged picture has no texture below the telescope's limit. Carries no information; try 1.6 for a large Jupiter |
 | **File type** | PNG 16 bit | PNG or TIFF with 16 bit, PNG or JPEG with 8 bit. *And linear FITS* also saves the data with linear brightness |
+
+No color is cut off at white: if saturation or contrast push a color beyond the range of the file, the whole picture is made a little darker, and the line below the picture says by how much.
 
 A note below a slider says when it has no effect on this picture. *What the steps did*, below the sliders, lists every step with numbers. These steps are for the eye: **for measuring, use the file from before the post-processing.**
 
@@ -345,6 +349,7 @@ The same evening, a 200 mm telescope. Above: one capture, the best 25 % of 25 00
 | The page does not open in Windows | use `http://localhost:8765`, not `https`; the Ubuntu window must stay open |
 | *Prepare* asks for the direction of north | give a rough one under *Expert settings*, *Direction of celestial north*; 30 degrees are good enough |
 | The picture looks doubled or has a wrong outline | wrong scale, orientation or mirroring: check the *Orientation* tab, prepare again |
+| A color is flat in the brightest parts of the picture | that color was overexposed in the capture. The *Captures* tab warns about it. Lower the gain or the exposure next time; the lost light cannot be brought back |
 | A run failed | the reason stands at the top of the *Solve* tab, the details under *Log* and in `data/jobs/` |
 
 ## Using the terminal
@@ -415,7 +420,7 @@ The first lines of every program describe it. "FINDINGS" in the comments means l
 
 </details>
 
-Changes between versions: [CHANGELOG.md](CHANGELOG.md).
+Changes between versions: [CHANGELOG.md](CHANGELOG.md). To change the program, also with an AI coding agent, start with [HANDOFF.md](HANDOFF.md).
 
 ## Acknowledgements
 

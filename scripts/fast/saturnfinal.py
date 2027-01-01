@@ -12,8 +12,8 @@ def far(n, v):          # with the satellites that were solved in windows of the
     if not S: return v
     a = fits.getdata(f).astype(float); w = np.array([float(np.sum(v[..., i]*a[i])/np.sum(a[i]**2)) for i in range(3)]); return np.moveaxis(beside.paste(np.moveaxis(v, -1, 0), [(d, q*w[:, None, None]) for d, q in S])[0], 0, -1)
 def scale(ref): v = colour(ref); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)
-def eye(n, ref=None, soft=.5): m, top = scale(ref or n); return show.curve(far(n, colour(n)), m, top, soft=soft)
+def eye(n, ref=None, soft=.5): m, top = scale(ref or n); v, top = show.fit(far(n, colour(n)), top); return show.curve(v, m, top, soft=soft)
 if __name__ == '__main__':
     if len(sys.argv) < 2: sys.exit(__doc__)
-    n = sys.argv[1]; f = '{}_n{}_'.format(*split(n)); o = 'out/final_' + (os.environ['TARGET'] + '_' if os.environ.get('TARGET') else '') + f; p = eye(n, *sys.argv[2:3]); G = float(os.environ.get('GRAIN', 0)); [cv2.imwrite(o + t, (65535*q + .5).astype(np.uint16)[..., ::-1]) for t, q in [('asinh.png', p)] + ([('asinh_grain.png', show.dither(p, G))] if G else [])]
+    n = sys.argv[1]; f = '{}_n{}_'.format(*split(n)); o = 'out/final_' + (os.environ['TARGET'] + '_' if os.environ.get('TARGET') else '') + f; p = eye(n, *sys.argv[2:3]); G = float(os.environ.get('GRAIN', 0)); [(show.warn(u := (65535*q + .5).astype(np.uint16), o + t), cv2.imwrite(o + t, u[..., ::-1])) for t, q in [('asinh.png', p)] + ([('asinh_grain.png', show.dither(p, G))] if G else [])]
     print('wrote', o + 'asinh.png' + (' and asinh_grain.png' if G else ''))

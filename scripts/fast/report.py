@@ -31,13 +31,16 @@ def progress(done, total, what=''):
     if due('progress', .5) or done >= total: emit('progress', part=done/max(total, 1), what=what)
 def png(a):          # (H, W) or (H, W, 3), 8 bit -> PNG
     a = np.ascontiguousarray(a, np.uint8); h, w = a.shape[:2]; c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d)); return b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2 if a.ndim == 3 else 0, 0, 0, 0)) + c(b'IDAT', zlib.compress(b''.join(b'\0' + r.tobytes() for r in a), 3)) + c(b'IEND', b'')
-def eye(a, soft=.12):          # non-linear brightness (asinh), 8 bit
-    a = np.asarray(a, float); t = max(float(np.percentile(a, 99.8)), 1e-12); return (255*np.arcsinh(np.clip(a/t, 0, 1)/soft)/math.asinh(1/soft)).astype(np.uint8)
+def eye(a, soft=.12):          # non-linear brightness (asinh), 8 bit; soft=0: linear
+    a = np.asarray(a, float); t = max(float(np.percentile(a, 99.8)), 1.01*float(a.max()), 1e-12)
+    if not soft: return (255*np.clip(a/t, 0, 1) + .5).astype(np.uint8)
+    return (255*np.arcsinh(np.clip(a/t, 0, 1)/soft)/math.asinh(1/soft)).astype(np.uint8)
 @safe
-def picture(name, a, **v):
-    N[0] += 1; f = f'{name}_{os.getpid()}_{N[0]:04d}.png'
-    with open(os.path.join(DIR, f), 'wb') as o: o.write(png(a))
-    emit('picture', name=name, file=f, **v)          # after the file is complete
+def picture(name, a, **v):          # a: function that gives the picture for a stretch, see eye(); both kinds are kept, the page chooses
+    N[0] += 1; f = f'{name}_{os.getpid()}_{N[0]:04d}.png'; g = f'{name}linear_{os.getpid()}_{N[0]:04d}.png'
+    for q, s in ((f, .12), (g, 0)):
+        with open(os.path.join(DIR, q), 'wb') as o: o.write(png(a(s)))
+    emit('picture', name=name, file=f, linear=g, **v)          # after the file is complete
 # --- the global search of the start (speckle.py)
 @safe
 def search(tag, model):
@@ -64,5 +67,5 @@ def round_(P, name, number, total, misfit, acceptance=None, frames=None, **v):
     import torch
     with torch.no_grad():
         emit('round', stage=name, number=number, total=total, misfit=[float(q) for q in misfit], captures=shared(P), acceptance=acceptance, frames=frames, **v); H, W = P.pack[2:]; y, x = P.g.py, P.g.px
-        half = [q.float().cpu().numpy()[y:y + H, x:x + W] for q in P.x]; picture('object', eye((half[0] + half[1])/2), stage=name, number=number)
-        if getattr(P, 'S', None) and due('blur', 5): s = P.S[0][0]; n = min(8, s.n); i = torch.linspace(0, s.n - 1, n).long().to(s.c.device); p = P.o.psf(s.c[i]).float().cpu().numpy(); r = p.shape[-1]//2; p = np.fft.fftshift(p, axes=(1, 2)) if p[0, 0, 0] > p[0, r, r] else p; k = min(24, r); picture('blur', np.concatenate([eye(q[r - k:r + k, r - k:r + k]) for q in p], 1), stage=name, count=n)
+        half = [q.float().cpu().numpy()[y:y + H, x:x + W] for q in P.x]; picture('object', lambda s: eye((half[0] + half[1])/2, s), stage=name, number=number)
+        if getattr(P, 'S', None) and due('blur', 5): s = P.S[0][0]; n = min(8, s.n); i = torch.linspace(0, s.n - 1, n).long().to(s.c.device); p = P.o.psf(s.c[i]).float().cpu().numpy(); r = p.shape[-1]//2; p = np.fft.fftshift(p, axes=(1, 2)) if p[0, 0, 0] > p[0, r, r] else p; k = min(24, r); picture('blur', lambda s: np.concatenate([eye(q[r - k:r + k, r - k:r + k], s) for q in p], 1), stage=name, count=n)

@@ -12,8 +12,8 @@ def main(name, out, budget=.44, crop=None, white=0., fine=0.):
     while grain(beam(d, f), m, peak) > budget and f < 5: f = f*1.05 if f else .8
     V = np.moveaxis(beam(L[0], f)[None] + C, 0, -1); V = np.maximum(V, 0); top = white or float(np.quantile(V[::3, ::3], .9999)); u = lambda a: (np.clip(a, 0, 1)*65535 + .5).astype(np.uint16)
     print('brightness noise %.2f %% of the peak (before softening %.2f %%), beam %.1f px; darkest %.3f, deepest shadow in the data %.3f of the median; white at %.1f' % (grain(beam(d, f), m, peak), grain(d, m, peak), f, V[..., 1].min(), float(z['floor']) if 'floor' in z else float('nan'), top))
-    p = show.curve(V, 1., top); cv2.imwrite(f'out/{out}_asinh_grain.png', u(show.dither(p, fine))[..., ::-1]) if fine > 0 else None
-    cv2.imwrite(f'out/{out}_asinh.png', u(p)[..., ::-1]); os.makedirs('out/s15', exist_ok=True); fits.writeto(f'out/s15/{out}_linear.fits', np.moveaxis(V, -1, 0).astype(np.float32), overwrite=True); print(f'written out/{out}_asinh.png', V.shape); return V
+    p = show.curve(V, 1., top) if white else show.curve(*(lambda v, t: (v, 1., t))(*show.fit(V, top))); cv2.imwrite(f'out/{out}_asinh_grain.png', u(show.dither(p, fine))[..., ::-1]) if fine > 0 else None
+    show.warn(u(p), f'out/{out}_asinh.png'); cv2.imwrite(f'out/{out}_asinh.png', u(p)[..., ::-1]); os.makedirs('out/s15', exist_ok=True); fits.writeto(f'out/s15/{out}_linear.fits', np.moveaxis(V, -1, 0).astype(np.float32), overwrite=True); print(f'written out/{out}_asinh.png', V.shape); return V
 if __name__ == '__main__':
     if len(sys.argv) < 3: sys.exit(__doc__)
     a = dict(v.split('=') for v in sys.argv[3:]); main(sys.argv[1], sys.argv[2], float(a.get('budget', .44)), [int(v) for v in a['crop'].split(',')] if 'crop' in a else None, float(a.get('white', 0)), float(a.get('grain', 0)))

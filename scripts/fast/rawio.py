@@ -47,6 +47,15 @@ def stamps(path):
 def ticks(s): u = np.diff(np.unique(np.round(s, 7))); d = np.diff(s); return float(np.percentile(u, 5))*1e3 if len(u) > 2 and (d < 1e-6).mean() > .02 else 0.          # step of the clock behind the time stamps (ms), 0: fine enough (frames that share a stamp give a coarse one away)
 def notes(path):                    # free text in the header: observer, camera, telescope
     with open(path, 'rb') as f: return ' '.join(f.read(178)[42:162].decode('latin1').replace('\0', ' ').split())
+def overexposed(q, pat, unit):          # q: a few frames (n, y, x), pat: colour pattern -> [(colour, share of its pixels on the target in %, value)] where light was cut off: at the end of the range, or in a heap at a lower highest value (camera or program stopped counting before)
+    o = []
+    for c in dict.fromkeys(pat):
+        a = np.concatenate([q[:, k//2::2, k % 2::2].ravel() for k in range(4) if pat[k] == c]); m = float(a.max()); on = max(int((a > .3*np.percentile(a, 99.9)).sum()), 1); n = int((a >= .998*m).sum()); below = int(((a >= .994*m) & (a < .998*m)).sum()) if m > 1000 else int((a == np.max(a[a < m], initial=0)).sum())
+        if m >= .998*unit and n > 1e-3*on or m > .5*unit and n > 5e-3*on and n > 3*below: o.append((dict(R='red', G='green', B='blue').get(c, ''), 100*n/on, m))
+    return o
+def cut(path, n=16):          # the same for a capture, and as a sentence; '' if nothing was cut off
+    A = open_raw(path); H, W = A.shape[1:]; q = np.stack([np.asarray(A[int(i)])[:H//2*2, :W//2*2] for i in np.unique(np.linspace(0, len(A) - 1, n).astype(int))]); b = 8*A.dtype.itemsize; unit = 2.**(8 if b == 8 else header(path)['depth'] if path.lower().endswith('.ser') else 16) - 1; return said(overexposed(q, pattern(path, 'MMMM'), 65535. if q.max() > unit else unit))
+def said(o): return ', '.join(f'{v:.1f} % of the target' + (f' in {c}' if c else '') for c, v, _ in o) + ' is overexposed: that light is lost, and the finished picture will be flat there' if o else ''
 def pattern(path, default='GRBG'):          # Bayer pattern stored in a SER file; MMMM: no colour filters
     if not path.lower().endswith('.ser'): return default
     return {0: 'MMMM', 8: 'RGGB', 9: 'GRBG', 10: 'GBRG', 11: 'BGGR'}.get(header(path)['col'], default)

@@ -101,13 +101,13 @@ def saturate(P, amount, most):          # changes P.v and P.half (kept in the co
         if i == 0: P.v = n_
         else: P.half[i - 1] = n_
     return a, sd(f), p
-def curve(P, v, m, top): import show; p = show.curve(v, m, top, soft=.5) if not getattr(P, 'gamma', None) else np.clip(np.asarray(v)/top, 0, 1)**(1/P.gamma); k = getattr(P, 'deep', None) or 1.; return p if k == 1 else p*((p*p + SPARE**2)/(1 + SPARE**2))**((k - 1)/2)          # k: darker middle tones of step detail, about p^k; the darkest ones (Saturn's C ring) are spared
+def curve(P, v, m, top): import show; v, top = show.fit(np.asarray(v), top); p = show.curve(v, m, top, soft=.5) if not getattr(P, 'gamma', None) else np.clip(np.asarray(v)/top, 0, 1)**(1/P.gamma); k = getattr(P, 'deep', None) or 1.; return p if k == 1 else p*((p*p + SPARE**2)/(1 + SPARE**2))**((k - 1)/2)          # k: darker middle tones of step detail, about p^k; the darkest ones (Saturn's C ring) are spared
 def grained(P, p):          # p: finished picture 0..1 (H, W, colour); grain in proportion to the brightness of the place, full strength in the bright parts of the target (brightest quarter), so it fades towards the shaded edge and there is none on the dark sky
     if not getattr(P, 'grain_', None) or P.grain_[0] == 0: return p
     a, sz = P.grain_; q = getattr(P, 'noise_', None)
     if q is None or q[0] != (sz, p.shape[:2]): n = ndi.gaussian_filter(np.random.default_rng(1).standard_normal(p.shape[:2]), sz); q = P.noise_ = ((sz, p.shape[:2]), n/n.std())
     m = p.mean(-1); L = np.minimum(m, ndi.gaussian_filter(m, 3)); t = m[::2, ::2]; full = np.percentile(t[t > .25*np.percentile(t, 99.9)], 75)
-    return np.clip(p + (q[1]*a/100*np.clip(L/full, 0, 1))[..., None], 0, 1)
+    import show; return show.under(p + (q[1]*a/100*np.clip(L/full, 0, 1))[..., None])
 def scale(P, v0): v = np.moveaxis(v0, 0, -1); g = v[..., 1]; top = 1.03*np.percentile(v, 99.95); return float(np.median(v[g > .3*top])), float(top)          # brightness curve from the picture before all steps: before and after can be compared
 def lit(P):          # colours set, satellites beside the target made brighter
     import points; V = gained(P, P.v)
@@ -123,7 +123,8 @@ def scale_(P):          # the same for every position of the sliders: kept
     if getattr(P, 'scale__', (None,))[0] != k: P.scale__ = k, scale(P, (gained(P, P.first_) if len(P.cols) == 3 else P.first_).cpu().numpy())
     return P.scale__[1]
 def picture(P):          # curve() on the card
-    v = beyond(P, lit(P)); m, top = scale_(P); p = (torch.asinh(v.clamp(min=0)/(.5*m))/math.asinh(top/(.5*m))).clamp(0, 1) if not getattr(P, 'gamma', None) else (v/top).clamp(0, 1)**(1/P.gamma); k = getattr(P, 'deep', None) or 1.
+    import show; v = beyond(P, lit(P)); m, top0 = scale_(P); v, top = show.fit(v, top0); P.dimmed = top/top0          # white: never below the brightest place of any colour, whatever the sliders have raised
+    p = (torch.asinh(v.clamp(min=0)/(.5*m))/math.asinh(top/(.5*m))).clamp(0, 1) if not getattr(P, 'gamma', None) else (v/top).clamp(0, 1)**(1/P.gamma); k = getattr(P, 'deep', None) or 1.
     if k != 1: p = p*((p*p + SPARE**2)/(1 + SPARE**2))**((k - 1)/2)
     return grained(P, p.permute(1, 2, 0).cpu().numpy())
 def tag(P): return f'gamma{P.gamma:g}' if getattr(P, 'gamma', None) else 'asinh'

@@ -10,7 +10,7 @@ def steps(q):          # sliders -> steps of post.py, in the order in which they
     if f('saturation', 1) != 1 or f('noise', 1) < 1: o.append(('saturation', dict(amount=f('saturation', 1), noise=f('noise', 1))))
     o += [(n, dict(amount=f(n))) for n in ('ringing', 'halo') if f(n) > 0]; o += [('limb', dict(amount=f('limb'), width=f('width', 1)))]*(f('limb') > 0) + [('edge', dict(amount=f('edge')))]*(f('edge') > 0)
     if f('moons') > 0: o.append(('satellites', dict(level=f('moons'))))
-    if q['curve'] == 'gamma': o.append(('gamma', dict(value=f('gamma', 2.2))))
+    if q['curve'] in ('gamma', 'linear'): o.append(('gamma', dict(value=f('gamma', 2.2) if q['curve'] == 'gamma' else 1.)))
     if f('grain') > 0: o.append(('dither', dict(amount=f('grain'), size=f('size', .45))))
     import post; return post.linked(o)
 BIG = 4e6          # pixels
@@ -61,7 +61,7 @@ class Engine:          # finished picture + slider values -> picture to look at;
         with s.lock, torch.no_grad():
             s.clean(); t = []
             if not old: S = steps(q); t = (s.quick(S) or []) if quick else s.chain(S); t += [f'{n}: {tone.STEPS[n](P, **a)}' for n, a in S if n not in FAST + REPAIR]
-            p = tone.picture(P); note = 'before - '*bool(old) + ('non-linear brightness (asinh)' if not P.gamma else f'non-linear brightness (gamma {P.gamma:g})' if P.gamma != 1 or P.deep else 'linear brightness'); return (255*p + .5).astype(np.uint8), note, '\n'.join(t)
+            p = tone.picture(P); note = 'before - '*bool(old) + ('non-linear brightness (asinh)' if not P.gamma else f'non-linear brightness (gamma {P.gamma:g})' if P.gamma != 1 else 'linear brightness, no stretch' + '; middle tones darkened by the contrast slider'*bool(P.deep)) + (f'; brightness x {1/P.dimmed:.2f}, so that no color is cut off' if P.dimmed > 1.005 else ''); return (255*p + .5).astype(np.uint8), note, '\n'.join(t)
     def info(s): P = s.P; return dict(name=f'{P.name}' + (f' ({P.planet.capitalize()})' if P.planet else ''), level=P.budget_, save=P.name + '_mine', colors=['start'] + ['published']*(P.planet in tone.ALBEDO) + ['average'] + ['camera']*bool(P.white), found=s.found, rings=ringcolor.known(P))
     def save(s, q, n, image='png16', over=False):          # -> True: saved, False: not, None: files exist, the user must agree first (over); message
         import post, re; P = s.P
@@ -117,10 +117,10 @@ def sliders(recipe):          # -> source, slider values, what has no slider
         a.pop('rings', None); a.pop('at', None) if n == 'detail' else None
         if n == 'satellites' and 'boost' in a: rest.append(f'satellites boost={a.pop("boost")} (this slider works in another way now)'); a['level'] = 0.
         for k, (to, first) in P.get(n, {}).items(): v[to] = float(a.pop(k, first))
-        if n == 'gamma': v['curve'] = 'gamma'
+        if n == 'gamma': v['curve'] = 'gamma' if v['gamma'] != 1 else 'linear'; v['gamma'] = v['gamma'] if v['gamma'] != 1 else 2.2
         rest += [f'{n} {k}={x}' for k, x in a.items()]
     return d['source'], v, rest
-def tone_tag(q): return f"gamma{float(q['gamma']):g}" if q['curve'] == 'gamma' else 'asinh'
+def tone_tag(q): return f"gamma{float(q['gamma']):g}" if q['curve'] == 'gamma' else 'gamma1' if q['curve'] == 'linear' else 'asinh'
 def folders(d=''):          # folders and FITS files in a folder, for the page
     d = os.path.abspath(os.path.expanduser(d or ('External_data' if os.path.isdir('External_data') else '.')))
     if not os.path.isdir(d): raise ValueError(f'{d}: no such folder')

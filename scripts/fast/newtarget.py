@@ -78,6 +78,10 @@ def checklist(caps, opt, src, mir, turn):          # the numbers that everything
     if lod < 2.6: W.append(f'only {lod:.1f} px per lambda/D: the camera saw less than the telescope can show (4 to 6 are good)')
     if lod > 9: W.append(f'{lod:.1f} px per lambda/D: far more pixels than needed; if --pix is right, everything works but slowly')
     if any(q['texp'] > 60 for q in caps): W.append('exposures longer than some 30 ms average over the air: less detail can be found')
+    for q in caps:
+        try: s = rawio.cut(q.get('path') or (src if len(caps) == 1 else f'data/{q["tag"]}.npy'))
+        except Exception as e: s = ''; print(f'   (overexposure not checked: {type(e).__name__}: {e})')
+        if s: W.append(f'{q["tag"]}: {s}')
     if sum(q['frames'] for q in caps) < 1500: W.append('few frames: the noise limit will cost detail')
     print('\nPLEASE CHECK: the result rests on these numbers'); [print(f'   {a:12s} {b}' + (f'   ({c_})' if c_ else '')) for a, b, c_ in L]; [print(f'   ODD: {w}') for w in W]; print()
 if __name__ == '__main__':
